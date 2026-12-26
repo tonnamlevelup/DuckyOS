@@ -16,6 +16,7 @@ use crate::tasks::{self, AsUser, Exit, Outcome};
 use crate::users::{self, Cred, User};
 use alloc::sync::Arc;
 use crate::fs::FS;
+use crate::shell::{Link, Piece};
 use crate::gfx::{glyph_char, is_combining, next_cluster, prev_char, prev_cluster, str_cells, to_glyph, Canvas, Glyph, Rect, Rgb};
 
 const BLANK: Glyph = b' ' as Glyph; // ช่องว่าง
@@ -111,18 +112,18 @@ fn shade(n: u16) -> Rgb {
 const HELP: &str = "Commands:
   help              show this list
   clear             clear the screen
-  echo TEXT         print TEXT   (echo TEXT > FILE writes, >> appends)
+  echo TEXT         print TEXT
   ls [-l] [-a] [DIR] list a folder (-l sizes, -a hidden too)
   cd DIR, pwd       go into a folder (cd .. = up, cd = top) / show where
-  mkdir, rmdir DIR  make a folder / delete an empty folder
-  mv OLD NEW        rename, or move into a folder (mv a.txt docs)
-  cp [-r] FROM TO   copy a file (-r: a whole folder)
+  mkdir, rmdir DIR... make folders / delete empty folders
+  mv OLD NEW        rename, or move into a folder (mv *.txt docs)
+  cp [-r] FROM... TO copy files (-r: whole folders)
   ln -s TARGET NAME make a shortcut (ln FILE NAME: a second name for the same file)
   trash [empty]     list the trash / empty it (Files app can restore)
   files [DIR]       open the Files app here
   cat FILE...       print files
-  touch FILE        create an empty file
-  rm [-r] FILE      delete a file (-r: a folder and all inside)
+  touch FILE...     create empty files
+  rm [-r] FILE...   delete files (-r: folders and all inside), not to the Trash
   date              show date and time (from the PC clock)
   uptime            time since the computer started
   free, mem, df     memory use / memory map / disk use
@@ -130,6 +131,9 @@ const HELP: &str = "Commands:
   whoami            who you are
   history           commands you typed before
   exit              close this terminal
+  A && B, A || B, A ; B   then B: if A worked / if A failed / always
+  *.txt  x?  [ab]*  names that match, e.g. rm *.txt     'a b': one name with a space
+  COMMAND > FILE    write what it prints into a file (>> adds to the end)
   reboot            restart the computer
   poweroff          turn off the computer
   int3, crash       test CPU exceptions (crash stops the OS!)
@@ -195,12 +199,23 @@ fn needs_shell(line: &str, command: &str) -> bool {
             (Some(_), _) => {}
             (None, '"' | '\'') => quote = Some(c),
             (None, '|') => return true,
-            (None, '*') => special |= command != "find", // find . -name *.txt: find อยากได้ * เอง
+            (None, '*' | '?' | '[') => special |= command != "find", // find . -name *.txt: find อยากได้ * เอง
             (None, '>' | '<' | ';' | '&' | '$') => special = true,
             _ => {}
         }
     }
     special && !COMMANDS.contains(&command) && tool(command).is_some()
+}
+
+// คำสั่งในตัวที่พิมพ์ผลออกมาแล้วจบเลย: ผลของมันลงไฟล์ด้วย > ได้
+const PRINTS: &[&str] = &[
+    "echo", "ls", "cat", "ps", "df", "free", "mem", "date", "uptime", "uname", "whoami", "id", "groups", "users", "history", "cal", "help", "pwd", "tools", "cores", "gpu",
+    "volume", "ifconfig", "mount", "calc", "quota", "repquota", "trash",
+];
+
+// คำสั่งนี้ shell จริงทำแทนได้ไหม (ไม่ได้ = ต้องเป็นเราทำ เช่น cd ของ Terminal นี้ หรือคำสั่งที่มีแต่ใน OS นี้)
+fn a_shell_knows(command: &str, has: impl Fn(&str) -> bool) -> bool {
+    !matches!(command, "cd" | "exit" | "su" | "sudo" | "debian") && (command.contains('/') || has(command) || matches!(command, "echo" | "true" | "false" | "test" | "printf" | "read" | "wait"))
 }
 
 // คำสั่งที่เราไม่มีเอง แต่มีในห้อง Debian
@@ -305,6 +320,10 @@ pub struct Terminal {
     pub files_changed: bool,   // มีการแก้ไฟล์ ให้ desktop วาดแอป Files ใหม่
     pub request: Option<Request>,
     jobs: Vec<(u32, String)>,  // งานเบื้องหลังที่สั่งจาก terminal นี้: (pid, คำสั่ง)
+    queue: Vec<Piece>,         // คำสั่งที่เหลือของบรรทัดเดียวกัน (a && b ; c)
+    failed: bool,              // คำสั่งล่าสุดล้มเหลว (&& กับ || ดูตัวนี้)
+    waiting: Option<u32>,      // คำสั่งถัดไปรองานเบื้องหลังตัวนี้ให้จบก่อน
+    capture: Option<String>,   // ผลของคำสั่งนี้ลงไฟล์ (>) ไม่ขึ้นจอ
     then: Option<(u32, String, crate::users::Cred)>, // งานนี้เสร็จแล้วรันบรรทัดนี้ในห้อง Debian ในนามคนที่สั่ง (debian get)
     select: Option<((usize, usize), (usize, usize))>, // ลากเมาส์เลือกข้อความบนจอ: (จุดเริ่ม, จุดปลาย) แบบ (แถวนับแต่เปิดหน้าต่าง, ช่อง) เลื่อนจอแล้วยังชี้ที่เดิม
     cwd: String,               // โฟลเดอร์ปัจจุบัน (path เต็ม "" = ราก) แต่ละ terminal มีของตัวเอง แบบ shell ของ Unix
@@ -355,6 +374,10 @@ impl Terminal {
             files_changed: false,
             request: None,
             jobs: Vec::new(),
+            queue: Vec::new(),
+            failed: false,
+            waiting: None,
+            capture: None,
             then: None,
             select: None,
             foreground: None,
@@ -389,6 +412,16 @@ impl Terminal {
 
     // prompt แบบ Linux: tom@myos:~/docs$   (~ = บ้าน, # = กำลังเป็น root)
     fn prompt(&mut self) {
+        if !self.queue.is_empty() {
+            // บรรทัดเดิมยังไม่หมด (a && b): ทำต่อก่อน ยังไม่ขึ้น prompt | ทุกทางที่คำสั่งจบมาที่นี่เสมอ
+            let cred = self.cred();
+            let _as = AsUser::new(cred);
+            self.request_cred = cred;
+            self.step();
+            if self.busy() || self.wants_close {
+                return;
+            }
+        }
         let user = self.user().clone();
         self.color = if user.uid == 0 { Color::Red } else { Color::Green };
         let _ = write!(self, "{}@myos", user.name);
@@ -442,6 +475,10 @@ impl Terminal {
         let mut i = 0;
         while i < self.jobs.len() {
             let (pid, _) = self.jobs[i];
+            if self.waiting.is_some_and(|w| w != pid) {
+                i += 1; // บรรทัดคำสั่งยังทำไม่จบ: ข่าวของงานอื่นรอก่อน
+                continue;
+            }
             match tasks::collect(pid) {
                 Outcome::Running => i += 1,
                 outcome => {
@@ -451,6 +488,13 @@ impl Terminal {
                         self.after_prepare(outcome);
                         continue;
                     }
+                    // ผลของงานเป็นข้อความ: "wget: สาเหตุ" หรือ "... failed" = ไม่สำเร็จ
+                    let wrong = match &outcome {
+                        Outcome::Ended { exit: Exit::Finished, result: Some(text), .. } => text.contains(" failed") || text.starts_with(&alloc::format!("{}:", command.split(' ').next().unwrap_or(""))),
+                        Outcome::Ended { exit: Exit::Finished, .. } => false,
+                        _ => true,
+                    };
+                    let stopped = matches!(outcome, Outcome::Ended { exit: Exit::Stopped, .. });
                     let (text, color) = match outcome {
                         Outcome::Ended { exit: Exit::Finished, result, .. } => {
                             (alloc::format!("[{}] Done     {}: {}", pid, command, result.unwrap_or_default()), Color::Green)
@@ -464,10 +508,25 @@ impl Terminal {
                         ),
                         _ => (alloc::format!("[{}] gone   {}", pid, command), Color::Yellow),
                     };
-                    self.notify(&text, color);
                     printed = true;
+                    if self.waiting.take().is_some() {
+                        self.failed = wrong;
+                        if stopped {
+                            self.queue.clear();
+                        }
+                        self.color = color;
+                        let _ = writeln!(self, "{}", text);
+                        self.color = Color::Normal;
+                        self.prompt(); // ทำคำสั่งถัดไปของบรรทัด
+                    } else {
+                        self.notify(&text, color);
+                    }
                 }
             }
+        }
+        if !self.queue.is_empty() && !self.busy() {
+            self.prompt(); // desktop รับคำขอเปิดหน้าต่างไปแล้ว: ทำต่อได้
+            printed = true;
         }
         printed
     }
@@ -495,6 +554,7 @@ impl Terminal {
         match key {
             Key::Ctrl('c') => {
                 let _ = writeln!(self, "^C");
+                self.queue.clear();
                 self.prompt();
                 return;
             }
@@ -711,8 +771,9 @@ impl Terminal {
     // chmod [-R] MODE FILE...  (MODE = 644, 1777 หรือ u+x, go-rwx, a=r ...)
     // chown [-R] USER[:GROUP] FILE...   chgrp [-R] GROUP FILE...
     fn change_meta(&mut self, command: &str, args: &str) {
-        let recursive = args.split_whitespace().any(|w| w == "-R");
-        let words: Vec<&str> = args.split_whitespace().filter(|w| *w != "-R").collect();
+        let all = self.words(args);
+        let recursive = all.iter().any(|w| w == "-R");
+        let words: Vec<&str> = all.iter().map(|w| w.as_str()).filter(|w| *w != "-R").collect();
         if words.len() < 2 {
             self.error(match command {
                 "chmod" => "usage: chmod [-R] MODE FILE   (644, +x, u+w, go-r ...)",
@@ -856,6 +917,7 @@ impl Terminal {
             _ => String::from("!it was stopped"),
         };
         if let Some(why) = result.strip_prefix('!') {
+            self.failed = true;
             self.notify(&alloc::format!("Nothing was installed: {}", why), Color::Red);
             return;
         }
@@ -1197,6 +1259,14 @@ impl Terminal {
         if self.col > 0 {
             self.put_char('\n');
         }
+        let code = match &outcome {
+            Outcome::Ended { exit: Exit::Finished, result, .. } => result.as_ref().and_then(|r| r.rsplit(' ').next()?.parse::<i32>().ok()).unwrap_or(0),
+            _ => 1,
+        };
+        self.failed = code != 0;
+        if code == 130 || matches!(outcome, Outcome::Ended { exit: Exit::Stopped, .. }) {
+            self.queue.clear(); // Ctrl+C = เลิกทั้งบรรทัด
+        }
         let (color, text) = match outcome {
             Outcome::Ended { exit: Exit::Finished, result, .. } => (Color::Green, alloc::format!("[{}] {} {}", pid, name, result.unwrap_or_default())),
             Outcome::Ended { exit: Exit::Stopped, .. } => (Color::Yellow, alloc::format!("[{}] {} stopped", pid, name)),
@@ -1374,6 +1444,10 @@ impl Terminal {
     // ---------- แสดงผลลงตาราง ----------
 
     fn put_char(&mut self, c: char) {
+        if let Some(out) = &mut self.capture {
+            out.push(c);
+            return;
+        }
         if c == '\n' {
             self.new_line();
             return;
@@ -1572,6 +1646,17 @@ impl Terminal {
             }
         }
         self.select = None; // แป้นอื่น = เลิกเลือก
+        if !self.queue.is_empty() && self.foreground.is_none() && !self.waiting_password() {
+            if key == Key::Ctrl('c') {
+                self.queue.clear();
+                let _ = writeln!(self, "^C");
+                match self.waiting {
+                    Some(pid) => drop(tasks::stop(pid)), // prompt ขึ้นเมื่องานจบจริง
+                    None => self.prompt(),
+                }
+            }
+            return;
+        }
         if self.waiting_password() {
             self.password_key(key);
             return;
@@ -1718,7 +1803,8 @@ impl Terminal {
         // rfind = หาจากด้านหลัง: ช่องว่างตัวสุดท้ายอยู่ไหน คำที่กำลังพิมพ์เริ่มถัดจากนั้น
         let start = self.line.rfind(' ').map(|i| i + 1).unwrap_or(0);
         let word = String::from(&self.line[start..]);
-        let first_word = self.line[..start].trim().is_empty();
+        let before = self.line[..start].trim_end();
+        let first_word = before.is_empty() || before.ends_with([';', '|']) || before.ends_with("&&") || before == "sudo";
         let candidates: Vec<String> = if first_word {
             let mut all: Vec<String> = COMMANDS.iter().map(|c| String::from(*c)).chain(crate::apps::commands().into_iter().map(|(n, _)| n)).collect();
             all.retain(|c| c.starts_with(word.as_str()));
@@ -1780,11 +1866,141 @@ impl Terminal {
 
     // ---------- shell: แยกคำสั่งแล้วทำงาน ----------
 
+    // กำลังทำอะไรค้างอยู่ คำสั่งถัดไปของบรรทัดต้องรอ
+    fn busy(&self) -> bool {
+        self.foreground.is_some() || self.waiting_password() || self.waiting.is_some() || !self.queue.is_empty() && (self.then.is_some() || self.request.is_some())
+    }
+
+    // หนึ่งบรรทัด: แบ่งเป็นคำสั่ง ๆ ที่ ; && || (shell.rs) แล้วทำทีละคำสั่ง
     fn run(&mut self, line: &str) {
+        let line = line.trim();
+        if crate::shell::is_script(line) {
+            return self.real_shell(line);
+        }
+        match crate::shell::split(line) {
+            Err(why) => self.error(why),
+            Ok(pieces) => match &pieces[..] {
+                [] => {}
+                [one] => self.run_one(&one.text),
+                // มีตัวแปรหรือลูปอยู่กลางบรรทัด (cd x; A=5; echo $A): ทั้งบรรทัดเป็นเรื่องของ shell จริง
+                _ if pieces.iter().any(|p| crate::shell::is_script(&p.text)) => self.real_shell(line),
+                _ => {
+                    self.queue = pieces;
+                    self.step();
+                }
+            },
+        }
+    }
+
+    // ทำคำสั่งในคิวไปเรื่อย ๆ จนหมด หรือจนเจอตัวที่ต้องรอ (prompt จะพากลับมาทำต่อ)
+    fn step(&mut self) {
+        while !self.queue.is_empty() && !self.busy() && !self.wants_close {
+            let skip = match self.queue[0].link {
+                Link::Then => false,
+                Link::And => self.failed,
+                Link::Or => !self.failed,
+            };
+            if skip {
+                self.queue.remove(0);
+                continue;
+            }
+            // ที่เหลือทั้งหมดเป็นคำสั่งของ shell จริง: ให้มันทำทั้งก้อน (gcc a.c && ./a.out ต้องอยู่ในห้องเดียวกัน)
+            let command = |p: &Piece| String::from(p.text.split_whitespace().next().unwrap_or(""));
+            let first = command(&self.queue[0]);
+            let whole = if only_in_debian(&first) {
+                self.queue.iter().all(|p| a_shell_knows(&command(p), crate::debian::has))
+            } else {
+                !COMMANDS.contains(&first.as_str()) && tool(&first).is_some() && self.queue.iter().all(|p| a_shell_knows(&command(p), |c| tool(c).is_some()))
+            };
+            let line = if whole {
+                crate::shell::join(&core::mem::take(&mut self.queue))
+            } else {
+                self.queue.remove(0).text
+            };
+            let before = self.jobs.len();
+            self.run_one(&line);
+            if !self.queue.is_empty() && self.jobs.len() > before {
+                self.waiting = self.jobs.last().map(|j| j.0).filter(|&pid| self.then.as_ref().is_none_or(|t| t.0 != pid));
+            }
+        }
+    }
+
+    // ลูป เงื่อนไข ตัวแปร ท่อ: ให้ shell จริงทำทั้งบรรทัด
+    fn real_shell(&mut self, line: &str) {
+        self.failed = false;
+        match tool("sh") {
+            Some(shell) => {
+                // ส่งทั้งบรรทัดให้ sh เป็นคำเดียว: ครอบด้วย '...' และแปลง ' ข้างในเป็น '\\''
+                let script = alloc::format!("sh -c '{}'", line.replace('\'', "'\\''"));
+                self.start_program(&shell, &script);
+                self.quiet = true;
+            }
+            None if crate::debian::is_installed() => self.in_debian(line),
+            None => self.error("pipes (|), loops and variables need Linux Tools: open the App Store (store) and install it"),
+        }
+    }
+
+    // คำในคำสั่ง: เครื่องหมายคำพูดถูกเอาออก * ? [ab] กลายเป็นชื่อไฟล์ที่ตรง
+    fn words(&self, args: &str) -> Vec<String> {
+        let variable = |name: &str| match name {
+            "HOME" => alloc::format!("/{}", self.user().home),
+            "PWD" => alloc::format!("/{}", self.cwd),
+            "USER" => self.user().name.clone(),
+            _ => String::new(),
+        };
+        crate::shell::expand(&crate::shell::words(args, variable), |dir| {
+            let dir = self.path(dir);
+            FS.lock().list_dir(&dir).into_iter().map(|e| (e.name, e.is_dir)).collect()
+        })
+    }
+
+    // คำสั่งที่รับชื่อเดียว: ชื่อมีช่องว่างแต่ไม่ได้ครอบก็ยังเข้าใจ (cd My Folder)
+    fn one_name(&self, args: &str) -> String {
+        let mut words = self.words(args);
+        if words.len() == 1 { words.remove(0) } else { String::from(args) }
+    }
+
+    // หลายชื่อ: "rm My File.txt" ที่มีไฟล์ชื่อนั้นจริง และไม่มีไฟล์ชื่อ My = หมายถึงไฟล์เดียว
+    fn names(&self, args: &str) -> Vec<String> {
+        let words = self.words(args);
+        if words.len() > 1 {
+            let there = |n: &str| { let path = self.path(n); FS.lock().exists(&path) };
+            if there(args) && !words.iter().any(|w| there(w)) {
+                return vec![String::from(args)];
+            }
+        }
+        words
+    }
+
+    // ผลของคำสั่งลงไฟล์ (>> = ต่อท้าย)
+    fn save_output(&mut self, text: &str, append: bool, name: &str) {
+        let shown = self.one_name(name);
+        if shown.is_empty() {
+            return self.error("a file name is missing after >");
+        }
+        let path = self.path(&shown);
+        let result = if crate::fs::is_mounted(&path) {
+            // ดิสก์ FAT: ต่อท้าย = อ่านของเดิมมาต่อ แล้วเขียนทั้งไฟล์ใหม่
+            let mut data = if append { crate::fs::read_any(&path).unwrap_or_default() } else { Vec::new() };
+            data.extend_from_slice(text.as_bytes());
+            crate::fs::write_any(&path, &data)
+        } else {
+            FS.lock().write(&path, text.as_bytes(), append)
+        };
+        self.files_changed = true;
+        if let Err(e) = result {
+            self.fs_error(">", &shown, e);
+        }
+    }
+
+    fn run_one(&mut self, line: &str) {
         let line = line.trim();
         if line.is_empty() {
             return;
         }
+        self.failed = false;
+        let expanded;
+        let mut line = line;
         // split_once(' ') = แยกที่ช่องว่างแรก ได้ (ชื่อคำสั่ง, ส่วนที่เหลือ)
         let (command, args) = match line.split_once(' ') {
             Some((c, a)) => (c, a.trim()),
@@ -1799,16 +2015,24 @@ impl Terminal {
             return;
         }
         if !debian && needs_shell(line, command) {
-            match tool("sh") {
-                Some(shell) => {
-                    // ส่งทั้งบรรทัดให้ sh เป็นคำเดียว: ครอบด้วย '...' และแปลง ' ข้างในเป็น '\''
-                    let script = alloc::format!("sh -c '{}'", line.replace('\'', "'\\''"));
-                    self.start_program(&shell, &script);
-                    self.quiet = true;
-                }
-                None => self.error("pipes (|) need Linux Tools: open the App Store (store) and install it"),
+            return self.real_shell(line);
+        }
+        if let (false, (plain, Some((append, name)))) = (command == "sudo" || command == "debian", crate::shell::redirect(line)) {
+            if !PRINTS.contains(&command) {
+                return self.error(&alloc::format!("{}: what this command prints cannot go into a file", command));
+            }
+            self.capture = Some(String::new());
+            self.run_one(plain);
+            let text = self.capture.take().unwrap_or_default();
+            if !self.failed {
+                self.save_output(&text, append, name);
             }
             return;
+        }
+        // โปรแกรม (ไม่ใช่คำสั่งในตัว) ได้ชื่อไฟล์ที่แปลง * แล้ว
+        if !COMMANDS.contains(&command) && crate::shell::words(args, |_| String::new()).iter().any(|w| w.is_pattern()) {
+            expanded = self.words(args).iter().fold(String::from(command), |line, w| alloc::format!("{} {}", line, quoted(w)));
+            line = &expanded;
         }
 
         match command {
@@ -1834,7 +2058,7 @@ impl Terminal {
             "unzip" => self.unzip(args),
             "trash" => self.trash(args),
             "files" => {
-                let dir = self.path(args);
+                let dir = self.path(&self.one_name(args));
                 if FS.lock().is_dir(&dir) {
                     self.request = Some(Request::Files(dir));
                 } else {
@@ -1918,18 +2142,21 @@ impl Terminal {
                 if args.is_empty() {
                     self.error("usage: edit FILE");
                 } else {
-                    let path = self.path(args);
+                    let path = self.path(&self.one_name(args));
                     self.request = Some(Request::Edit(path));
                 }
             }
             "view" => {
                 if args.is_empty() {
                     self.error("usage: view PICTURE   (PNG, JPEG or BMP)");
-                } else if !FS.lock().exists(&self.path(args)) {
-                    self.error("view: no such file");
                 } else {
-                    let path = self.path(args);
-                    self.request = Some(Request::View(path));
+                    let path = self.path(&self.one_name(args));
+                    let there = FS.lock().exists(&path);
+                    if there {
+                        self.request = Some(Request::View(path));
+                    } else {
+                        self.error("view: no such file");
+                    }
                 }
             }
             "calc" => {
@@ -2274,9 +2501,7 @@ impl Terminal {
             _ if command.contains('/') => self.start_program(command, line), // ./ไฟล์ หรือ /ที่/อยู่ แบบ Unix
             _ if crate::apps::installed().iter().any(|a| a.id == command) => self.request = Some(Request::App(String::from(command))),
             _ => {
-                self.color = Color::Red;
-                let _ = writeln!(self, "{}: command not found", command);
-                self.color = Color::Normal;
+                self.error(&alloc::format!("{}: command not found", command));
             }
         }
     }
@@ -2311,42 +2536,17 @@ impl Terminal {
     }
 
     fn error(&mut self, message: &str) {
+        self.failed = true;
+        let held = self.capture.take(); // คำเตือนขึ้นจอเสมอ ไม่ลงไฟล์
         self.color = Color::Red;
         let _ = writeln!(self, "{}", message);
         self.color = Color::Normal;
+        self.capture = held;
     }
 
-    // echo TEXT, echo TEXT > FILE, echo TEXT >> FILE
     fn echo(&mut self, args: &str) {
-        let Some(pos) = args.find('>') else {
-            // let ... else = ถ้าไม่ตรงรูปแบบ ให้ทำบล็อก else (ซึ่งต้องออกจากฟังก์ชัน)
-            let _ = writeln!(self, "{}", args);
-            return;
-        };
-        let text = args[..pos].trim();
-        let rest = &args[pos..];
-        let (append, name) = match rest.strip_prefix(">>") {
-            Some(name) => (true, name.trim()),
-            None => (false, rest[1..].trim()),
-        };
-        let path = self.path(name);
-        let name = path.as_str();
-        let result = if crate::fs::is_mounted(name) {
-            // ดิสก์ FAT: ต่อท้าย = อ่านของเดิมมาต่อ แล้วเขียนทั้งไฟล์ใหม่
-            let mut data = if append { crate::fs::read_any(name).unwrap_or_default() } else { Vec::new() };
-            data.extend_from_slice(text.as_bytes());
-            data.push(b'\n');
-            crate::fs::write_any(name, &data)
-        } else {
-            let mut fs = FS.lock();
-            fs.write(name, text.as_bytes(), append).and_then(|_| fs.write(name, b"\n", true))
-        }; // ปลดล็อก FS ตรงนี้ ก่อนเขียนข้อความลง terminal
-        self.files_changed = true;
-        if let Err(e) = result {
-            let mut msg: StrBuf<80> = StrBuf::new();
-            let _ = write!(msg, "echo: {}: {}", name, e);
-            self.error(msg.as_str());
-        }
+        let text = self.words(args).join(" ");
+        let _ = writeln!(self, "{}", text);
     }
 
     // แปลงสิ่งที่พิมพ์เป็น path เต็ม (นับจากโฟลเดอร์ปัจจุบัน)
@@ -2366,43 +2566,56 @@ impl Terminal {
 
     // ls [-l] [DIR]: โฟลเดอร์แสดงเป็นสีฟ้ามี / ต่อท้าย (แบบ ls --color ของ Linux)
     fn ls(&mut self, args: &str) {
-        let mut long = false;
-        let mut all = false;
-        let mut target = "";
-        for word in args.split_whitespace() {
-            match word {
-                "-l" => long = true,
-                "-a" => all = true,
-                "-la" | "-al" => {
-                    long = true;
-                    all = true;
+        let (mut long, mut all, mut itself) = (false, false, false);
+        let mut targets = Vec::new();
+        for word in self.names(args) {
+            match word.strip_prefix('-') {
+                Some(flags) if !flags.is_empty() && flags.chars().all(|c| "la1hd".contains(c)) => {
+                    long |= flags.contains('l');
+                    itself |= flags.contains('d'); // ตัวโฟลเดอร์เอง ไม่ใช่ข้างใน
+                    all |= flags.contains('a');
                 }
-                _ => target = word,
+                _ => targets.push(word),
             }
         }
-        let dir = self.path(target);
-        let refused = FS.lock().check(&dir, crate::fs::R).err().filter(|e| matches!(e, crate::fs::FsError::Denied));
-        if let Some(e) = refused {
-            self.fs_error("ls", if target.is_empty() { "." } else { target }, e);
-            return;
-        }
-        // ก๊อปรายชื่อออกมาก่อน แล้วค่อยปลดล็อก FS (ระหว่างถือล็อกห้ามทำงานนาน)
-        let entries = {
-            let fs = FS.lock();
-            if !fs.is_dir(&dir) {
-                fs.stat(&dir).ok().filter(|_| !target.is_empty()).map(|e| vec![e]) // ls ไฟล์เดียว
-            } else {
-                let mut entries = fs.list_dir(&dir);
-                if !all {
-                    entries.retain(|e| !e.name.starts_with('.')); // ชื่อขึ้นต้นด้วยจุด = ซ่อน (แบบ Unix)
-                }
-                Some(entries)
+        // ls *.txt docs = ไฟล์ก่อน แล้วค่อยข้างในของแต่ละโฟลเดอร์
+        let (dirs, files): (Vec<String>, Vec<String>) = targets.iter().cloned().partition(|t| { let path = self.path(t); !itself && FS.lock().is_dir(&path) });
+        let mut entries = Vec::new();
+        for name in &files {
+            let path = self.path(name);
+            let found = FS.lock().stat(&path);
+            match found {
+                Ok(e) => entries.push(crate::fs::Entry { name: name.clone(), ..e }),
+                Err(e) => self.fs_error("ls", name, if matches!(e, crate::fs::FsError::NotFound) { crate::fs::FsError::NoFolder } else { e }),
             }
-        };
-        let Some(entries) = entries else {
-            self.fs_error("ls", target, crate::fs::FsError::NoFolder);
-            return;
-        };
+        }
+        if !entries.is_empty() {
+            self.show_entries(&entries, long);
+        }
+        let titles = targets.len() > 1;
+        for dir in if targets.is_empty() { vec![String::new()] } else { dirs } {
+            let path = self.path(&dir);
+            // ก๊อปรายชื่อออกมาก่อน แล้วค่อยปลดล็อก FS (ระหว่างถือล็อกห้ามทำงานนาน)
+            let listed = {
+                let fs = FS.lock();
+                fs.check(&path, crate::fs::R).map(|_| fs.list_dir(&path))
+            };
+            match listed {
+                Err(e) => self.fs_error("ls", if dir.is_empty() { "." } else { &dir }, e),
+                Ok(mut entries) => {
+                    if !all {
+                        entries.retain(|e| !e.name.starts_with('.')); // ชื่อขึ้นต้นด้วยจุด = ซ่อน (แบบ Unix)
+                    }
+                    if titles {
+                        let _ = writeln!(self, "{}:", dir);
+                    }
+                    self.show_entries(&entries, long);
+                }
+            }
+        }
+    }
+
+    fn show_entries(&mut self, entries: &[crate::fs::Entry], long: bool) {
         let count = entries.len();
         if long {
             let _ = writeln!(self, "total {}", count);
@@ -2417,6 +2630,9 @@ impl Terminal {
             if long {
                 let (owner, group) = (users::name_of(e.meta.uid), users::group_name(e.meta.gid));
                 let _ = write!(self, "{}{} {:<8} {:<8} {:7} {} ", if e.link.is_some() { 'l' } else if e.is_dir { 'd' } else { '-' }, e.meta.text(), owner, group, e.link.as_ref().map_or(e.size, |t| t.len()), when(e.mtime));
+            } else if self.capture.is_some() {
+                let _ = writeln!(self, "{}", shown); // ลงไฟล์ = บรรทัดละชื่อ แบบ Linux
+                continue;
             } else if self.col + str_cells(&shown) + 2 > self.cols && self.col > 0 {
                 // หลายชื่อต่อบรรทัด ขึ้นบรรทัดใหม่ถ้าไม่พอ
                 self.put_char('\n');
@@ -2439,7 +2655,7 @@ impl Terminal {
 
     fn cd(&mut self, args: &str) {
         // cd เฉย ๆ = กลับบ้าน
-        let dir = if args.is_empty() { self.user().home.clone() } else { self.path(args) };
+        let dir = if args.is_empty() { self.user().home.clone() } else { self.path(&self.one_name(args)) };
         let enter = FS.lock().check(&dir, crate::fs::X); // เข้าโฟลเดอร์ = ต้องมีสิทธิ์ x
         if let Err(e @ crate::fs::FsError::Denied) = enter {
             self.fs_error("cd", args, e);
@@ -2450,11 +2666,31 @@ impl Terminal {
         }
     }
 
+    // mkdir [-p] NAME... (-p = สร้างโฟลเดอร์แม่ให้ด้วย มีอยู่แล้วไม่ว่าอะไร)
     fn mkdir(&mut self, args: &str) {
-        if args.is_empty() {
-            self.error("usage: mkdir NAME");
-            return;
+        let mut names = self.words(args);
+        let parents = names.iter().position(|n| n == "-p").map(|i| names.remove(i)).is_some();
+        if names.is_empty() {
+            return self.error("usage: mkdir [-p] NAME...");
         }
+        for name in names {
+            if parents {
+                for (i, _) in name.match_indices('/').filter(|(i, _)| *i > 0) {
+                    let path = self.path(&name[..i]);
+                    if !FS.lock().is_dir(&path) {
+                        self.make_folder(&name[..i]);
+                    }
+                }
+                let path = self.path(&name);
+                if FS.lock().is_dir(&path) {
+                    continue;
+                }
+            }
+            self.make_folder(&name);
+        }
+    }
+
+    fn make_folder(&mut self, args: &str) {
         let path = self.path(args);
         let result = crate::fs::mkdir_any(&path);
         self.files_changed = true;
@@ -2464,10 +2700,14 @@ impl Terminal {
     }
 
     fn rmdir(&mut self, args: &str) {
-        if args.is_empty() {
-            self.error("usage: rmdir NAME   (the folder must be empty)");
-            return;
+        let names = self.names(args);
+        if names.is_empty() {
+            return self.error("usage: rmdir NAME...   (the folders must be empty)");
         }
+        names.iter().for_each(|n| self.remove_folder(n));
+    }
+
+    fn remove_folder(&mut self, args: &str) {
         let path = self.path(args);
         let result = if crate::fs::is_mounted(&path) { crate::fs::remove_any(&path) } else { FS.lock().rmdir(&path) };
         self.files_changed = true;
@@ -2484,13 +2724,27 @@ impl Terminal {
 
     // cp [-r] FROM TO: ถ้า TO เป็นโฟลเดอร์ที่มีอยู่ = ก๊อปเข้าไปข้างใน (ชื่อเดิม)
     fn cp(&mut self, args: &str) {
-        let recursive = args.split_whitespace().any(|w| w == "-r");
-        let names: Vec<&str> = args.split_whitespace().filter(|w| *w != "-r").collect();
-        let [from, to] = names[..] else {
-            // [a, b] = names[..] : แยก slice ที่มี 2 ตัวพอดี ไม่ใช่ 2 ตัว → else
-            self.error("usage: cp [-r] FROM TO   (TO can be a folder)");
-            return;
-        };
+        let mut names = self.words(args);
+        let count = names.len();
+        names.retain(|w| !matches!(w.as_str(), "-r" | "-R" | "-a"));
+        let recursive = names.len() < count;
+        self.to_target("cp", "usage: cp [-r] FROM... TO   (TO can be a folder)", &names, |t, from, to| t.copy_one(from, to, recursive));
+    }
+
+    // ต้นทางหลายตัว ปลายทางตัวสุดท้าย (หลายตัว = ปลายทางต้องเป็นโฟลเดอร์)
+    fn to_target(&mut self, command: &str, usage: &str, names: &[String], mut each: impl FnMut(&mut Terminal, &str, &str)) {
+        let [from @ .., to] = names else { return self.error(usage) };
+        if from.is_empty() {
+            return self.error(usage);
+        }
+        let path = self.path(to);
+        if from.len() > 1 && !FS.lock().is_dir(&path) {
+            return self.fs_error(command, to, crate::fs::FsError::NoFolder);
+        }
+        from.iter().for_each(|f| each(self, f, to));
+    }
+
+    fn copy_one(&mut self, from: &str, to: &str, recursive: bool) {
         let old = self.path(from);
         let mut new = self.path(to);
         if crate::fs::is_mounted(&old) || crate::fs::is_mounted(&new) || crate::fs::size_of(&old) > crate::fs::QUICK {
@@ -2530,7 +2784,7 @@ impl Terminal {
 
     // zip NAME.zip FILES... = บีบ  unzip FILE.zip [-d DIR] = แตก  unzip -l FILE.zip = ดูรายชื่อ
     fn zip(&mut self, args: &str) {
-        let words = crate::linux::split_words(args);
+        let words = self.words(args);
         let [out, files @ ..] = &words[..] else { return self.error("usage: zip NAME.zip FILES...") };
         if files.is_empty() {
             return self.error("usage: zip NAME.zip FILES...");
@@ -2555,7 +2809,7 @@ impl Terminal {
     }
 
     fn unzip(&mut self, args: &str) {
-        let mut words = crate::linux::split_words(args);
+        let mut words = self.words(args);
         let list = words.iter().position(|w| w == "-l").map(|i| words.remove(i)).is_some();
         let dir = match words.iter().position(|w| w == "-d") {
             Some(i) if i + 1 < words.len() => {
@@ -2578,8 +2832,9 @@ impl Terminal {
 
     // ln -s TARGET NAME = ทางลัด (จำแค่ path), ln FILE NAME = ชื่อที่สองของไฟล์เดิม (hard link)
     fn ln(&mut self, args: &str) {
-        let soft = args.split_whitespace().any(|w| w == "-s");
-        let names: Vec<&str> = args.split_whitespace().filter(|w| *w != "-s").collect();
+        let words = self.words(args);
+        let soft = words.iter().any(|w| w == "-s");
+        let names: Vec<&str> = words.iter().map(|w| w.as_str()).filter(|w| *w != "-s").collect();
         let [target, name] = names[..] else {
             self.error("usage: ln -s TARGET NAME   (shortcut)   |   ln FILE NAME   (second name)");
             return;
@@ -2620,11 +2875,11 @@ impl Terminal {
 
     // mv OLD NEW: ถ้า NEW เป็นโฟลเดอร์ที่มีอยู่ = ย้ายเข้าไปข้างใน (ชื่อเดิม) ไม่งั้น = เปลี่ยนชื่อ
     fn mv(&mut self, args: &str) {
-        let mut words = args.split_whitespace();
-        let (Some(from), Some(to), None) = (words.next(), words.next(), words.next()) else {
-            self.error("usage: mv OLD NEW   (NEW can be a folder)");
-            return;
-        };
+        let names = self.words(args);
+        self.to_target("mv", "usage: mv OLD... NEW   (NEW can be a folder)", &names, |t, from, to| t.move_one(from, to));
+    }
+
+    fn move_one(&mut self, from: &str, to: &str) {
         let old = self.path(from);
         let mut new = self.path(to);
         if crate::fs::is_mounted(&old) || crate::fs::is_mounted(&new) {
@@ -2667,7 +2922,8 @@ impl Terminal {
             self.error("usage: cat FILE...");
             return;
         }
-        for name in args.split_whitespace() {
+        for name in self.names(args) {
+            let name = name.as_str();
             // ก๊อปเนื้อหาออกมาเป็น String ก่อน แล้วค่อยปลดล็อก FS
             // from_utf8_lossy = แปลงไบต์เป็นข้อความ ตัวที่ไม่ใช่ UTF-8 แทนด้วยเครื่องหมาย ? แทนที่จะ error
             let path = self.path(name);
@@ -2889,10 +3145,14 @@ impl Terminal {
     }
 
     fn touch(&mut self, args: &str) {
-        if args.is_empty() {
-            self.error("usage: touch FILE");
-            return;
+        let names = self.words(args);
+        if names.is_empty() {
+            return self.error("usage: touch FILE...");
         }
+        names.iter().for_each(|n| self.touch_one(n));
+    }
+
+    fn touch_one(&mut self, args: &str) {
         let path = self.path(args);
         let result = if crate::fs::is_mounted(&path) {
             if FS.lock().exists(&path) { Ok(()) } else { crate::fs::write_any(&path, &[]) }
@@ -2910,15 +3170,30 @@ impl Terminal {
         }
     }
 
+    // rm [-r] [-f] FILE... (-f = ไม่มีไฟล์ก็ไม่ว่าอะไร)
     fn rm(&mut self, args: &str) {
-        if args.is_empty() {
-            self.error("usage: rm [-r] FILE");
-            return;
+        let (mut rest, mut recursive, mut force) = (args, false, false);
+        while let Some((flags, more)) = rest.strip_prefix('-').map(|r| r.split_once(' ').unwrap_or((r, ""))) {
+            if flags.is_empty() || !flags.chars().all(|c| "rRf".contains(c)) {
+                break;
+            }
+            recursive |= flags.contains(['r', 'R']);
+            force |= flags.contains('f');
+            rest = more.trim_start();
         }
-        let (recursive, name) = match args.strip_prefix("-r ") {
-            Some(rest) => (true, rest.trim()),
-            None => (false, args),
-        };
+        let names = self.names(rest);
+        if names.is_empty() {
+            return self.error("usage: rm [-r] FILE...");
+        }
+        for name in &names {
+            let path = self.path(name);
+            if !(force && !FS.lock().exists(&path)) {
+                self.remove_one(name, recursive);
+            }
+        }
+    }
+
+    fn remove_one(&mut self, name: &str, recursive: bool) {
         let path = self.path(name);
         let result = if crate::fs::is_mounted(&path) {
             if recursive { crate::fs::remove_tree_any(&path).map(|_| ()) } else if FS.lock().is_dir(&path) { Err(crate::fs::FsError::IsFolder) } else { crate::fs::remove_any(&path) }
@@ -2933,7 +3208,7 @@ impl Terminal {
         }
         if let Err(e) = result {
             let mut msg: StrBuf<80> = StrBuf::new();
-            let _ = write!(msg, "rm: {}: {}", args, e);
+            let _ = write!(msg, "rm: {}: {}", name, e);
             self.error(msg.as_str());
         }
     }

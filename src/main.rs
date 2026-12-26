@@ -42,6 +42,7 @@ mod wobble;
 mod jobs;
 mod taskman;
 mod settings;
+mod shell;
 mod desktop;
 mod display;
 mod dock;
