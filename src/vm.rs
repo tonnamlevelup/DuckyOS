@@ -134,6 +134,22 @@ impl SharedMemory {
         object
     }
 
+    // หน้าครบทุกหน้าตั้งแต่ต้นและอยู่ที่เดิมตลอด: การ์ดจออ่าน/เขียนตรง ๆ จึงไม่อยู่ในรายชื่อที่ยกลง swap ได้
+    pub fn fixed(count: usize) -> Option<Arc<SharedMemory>> {
+        let object = Arc::new(SharedMemory::default());
+        for i in 0..count {
+            let frame = crate::heap::take_frame(RESERVE)?; // ไม่พอ: ที่ได้มาแล้วคืนเองเมื่อ object หายไป
+            unsafe { core::ptr::write_bytes(frame as *mut u8, 0, PAGE as usize) };
+            object.pages.lock().insert(i as u64, frame);
+        }
+        Some(object)
+    }
+
+    // ที่อยู่จริงของทุกหน้าตามลำดับ (ใช้กับ fixed)
+    pub fn frames(&self) -> Vec<u64> {
+        self.pages.lock().values().copied().collect()
+    }
+
     // ย้ายหน้าที่ไม่มีโปรแกรมไหนวางไว้แล้ว (evict ถอดออกเพราะไม่ได้ใช้) ลง swap คืนจำนวน
     fn swap_out(&self) -> usize {
         let mut pages = self.pages.lock(); // ถือไว้ตลอด: ใครแตะหน้าเหล่านี้ต้องรอจนเขียนเสร็จ

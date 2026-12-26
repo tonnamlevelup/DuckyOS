@@ -79,6 +79,8 @@ mod pty;
 mod cage;
 #[path = "linux_sound.rs"]
 mod sound;
+#[path = "linux_dri.rs"]
+mod dri;
 
 const PAGE: u64 = 4096;
 const MOST_STACK: u64 = 8 << 20; // stack โตเองได้ถึงเท่านี้ (เท่า Linux)
@@ -167,6 +169,8 @@ enum Object {
     Null,
     Sound(Arc<sound::Pcm>), // /dev/snd/pcmC0D0p
     SoundCard,              // /dev/snd/controlC0
+    Card(Arc<dri::Card>),   // /dev/dri/renderD128
+    Picture(Arc<crate::render::Picture>), // ภาพในการ์ดจอที่ส่งต่อกันได้ (dma-buf)
     Map(u8), // /proc/self/uid_map, gid_map, setgroups ที่เปิดไว้เขียน (cage::write_map)
     Zero,
     Random,
@@ -2265,7 +2269,7 @@ fn read_bytes(fd: u64, object: Object, out: &mut [u8], at: Option<u64>) -> i64 {
         }
         Object::Folder { .. } => -EISDIR,
         Object::Null => 0,
-        Object::Map(_) | Object::Sound(_) | Object::SoundCard => -EINVAL,
+        Object::Map(_) | Object::Sound(_) | Object::SoundCard | Object::Card(_) | Object::Picture(_) => -EINVAL,
         Object::Zero | Object::Full => {
             out.fill(0);
             out.len() as i64
@@ -2369,7 +2373,7 @@ fn write_bytes(fd: u64, object: &Object, bytes: &[u8], at: Option<u64>) -> i64 {
         }
         Object::Null | Object::Zero | Object::Random => bytes.len() as i64,
         Object::Map(which) => cage::write_map(*which, bytes),
-        Object::Sound(_) | Object::SoundCard => -EINVAL,
+        Object::Sound(_) | Object::SoundCard | Object::Card(_) | Object::Picture(_) => -EINVAL,
         Object::Full => -28, // ENOSPC
         Object::Socket(s) => {
             let data = bytes[..bytes.len().min(1 << 20)].to_vec();
@@ -2515,6 +2519,7 @@ fn seek(fd: u64, offset: i64, whence: u64) -> i64 {
             offset.max(0)
         }
         Some(Object::Null | Object::Zero | Object::Full) => 0,
+        Some(Object::Picture(p)) if offset == 0 && matches!(whence, 0 | 2) => if whence == 2 { p.size as i64 } else { 0 }, // ถามขนาด
         Some(_) => -ESPIPE,
         None => -EBADF,
     }
@@ -2611,6 +2616,8 @@ fn stat_object(object: Object) -> Result<Stat, i64> {
         Object::Unix(s) => Stat { inode: Arc::as_ptr(&s) as u64 >> 4, ..own(0o140777, 0, "") },
         Object::Map(_) => own(0o100644, 0, "proc/self/uid_map"),
         Object::Sound(_) | Object::SoundCard => Stat { device, uid: 0, gid: 0, ..own(0o020666, 0, "dev/snd") },
+        Object::Card(_) => Stat { device, uid: 0, gid: 0, ..own(0o020666, 0, "dev/dri/renderD128") },
+        Object::Picture(p) => Stat { inode: p.id as u64, ..own(0o100600, p.size as u64, "") },
         Object::Event(_) | Object::Epoll(_) | Object::Timer(_) | Object::Signals(_) | Object::Process(_) => own(0o600, 0, "anon"),
     })
 }
@@ -2739,6 +2746,8 @@ fn control(fd: u64, request: u64, argument: u64) -> i64 {
         (Some(Object::Pty(p, master)), _) if !matches!(request, 0x5421 | 0x5450 | 0x5451) => p.control(master, request, argument),
         (Some(Object::Sound(p)), _) if !matches!(request, 0x5421 | 0x5450 | 0x5451) => p.control(fd, request, argument),
         (Some(Object::SoundCard), _) if !matches!(request, 0x5421 | 0x5450 | 0x5451) => sound::card_control(request, argument),
+        (Some(Object::Card(c)), _) if !matches!(request, 0x5421 | 0x5450 | 0x5451) => c.control(request, argument),
+        (Some(Object::Picture(_)), _) if !matches!(request, 0x5421 | 0x5450 | 0x5451) => dri::picture_control(request),
         // FIONBIO: ไม่ต้องรอเวลาอ่าน/เขียน
         (Some(_), 0x5421) => match user_slice(argument, 4).and_then(|b| u32_at(&b, 0)) {
             Some(on) => {
@@ -2941,6 +2950,10 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
             Some(Object::Zero) => empty(),
             Some(Object::Sound(p)) => match p.ring(offset, length) {
                 Ok(handle) => Kind::File { handle, offset: 0, name: Arc::from("dev/snd/pcmC0D0p") },
+                Err(e) => return e,
+            },
+            Some(Object::Card(c)) if shared => match c.map(offset, length) {
+                Ok(object) => Kind::Shared { object, offset: 0 },
                 Err(e) => return e,
             },
             Some(_) => return -ENODEV,

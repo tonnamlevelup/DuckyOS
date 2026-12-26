@@ -6,6 +6,8 @@
 //   ข้อความหนึ่งอัน = หมายเลข 4 ไบต์, (ความยาว << 16 | เลขคำสั่ง) 4 ไบต์, แล้วตามด้วยค่าต่าง ๆ ทีละ 4 ไบต์
 // - ภาพไม่ได้ส่งทาง socket: โปรแกรมส่ง fd ของหน่วยความจำร่วมมาครั้งเดียว (wl_shm) วาดลงในนั้น แล้วบอกว่า "commit"
 //   เราอ่านจาก RAM ก้อนเดียวกันตรง ๆ
+// - โปรแกรมที่วาดด้วยการ์ดจอส่ง fd ของภาพในการ์ดมาแทน (dma-buf, linux_dri.rs) ภาพนั้นไม่เคยผ่าน RAM หรือ CPU:
+//   desktop สั่งให้การ์ดก๊อปลงหน้าต่างเอง โปรแกรมวาดทับภาพนั้นได้อีกเมื่อเราบอก release
 // - ทุกอย่างของหน้าต่างเปลี่ยนพร้อมกันตอน commit เท่านั้น (ขนาดใหม่กับภาพใหม่ไม่มีวันไม่ตรงกัน) จึงไม่มีภาพขาด
 // - จังหวะ: โปรแกรมขอ "บอกฉันเมื่อควรวาดเฟรมต่อไป" (frame callback) เราบอกหลัง desktop หยิบภาพไปแล้ว
 //   หน้าต่างที่ย่ออยู่ไม่ได้รับ โปรแกรมจึงหยุดวาดเอง ไม่กิน CPU
@@ -15,12 +17,13 @@
 // ความปลอดภัย: ข้อมูลทุกอย่างมาจากโปรแกรม เชื่อไม่ได้ ผิดกติกา = ตัดสาย โปรแกรมเห็นได้แค่หน้าต่างของตัวเอง
 //   ได้แป้นพิมพ์และคลิปบอร์ดเฉพาะตอนที่ผู้ใช้กำลังใช้หน้าต่างของมัน
 //
-// ยังไม่มี: ลากของข้ามโปรแกรม, ภาพจากการ์ดจอ (dmabuf), จอความละเอียดสูง (scale), ช่องพิมพ์แบบ IME
+// ยังไม่มี: ลากของข้ามโปรแกรม, จอความละเอียดสูง (scale), ช่องพิมพ์แบบ IME
 
 use super::unix::{Local, Who};
 use super::*;
 use crate::gfx::Rect;
-use crate::usergfx::{self, Pointer, Style, Want};
+use crate::render::{self, Picture};
+use crate::usergfx::{self, CardPart, CardPicture, Image, Plain, Pointer, Style, Want};
 use alloc::collections::{BTreeMap, VecDeque};
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -36,7 +39,7 @@ const MOST_SOURCES: usize = 200;
 const TOO_MANY: &str = "too many of these at once";
 
 // สิ่งที่เรามีให้: (ชื่อ, รุ่นสูงสุดที่รองรับ) ลำดับ + 1 = เลขใน registry
-const GLOBALS: [(&str, u32); 12] = [
+const GLOBALS: [(&str, u32); 13] = [
     ("wl_compositor", 5),
     ("wl_subcompositor", 1),
     ("wl_shm", 1),
@@ -49,7 +52,15 @@ const GLOBALS: [(&str, u32); 12] = [
     ("wp_cursor_shape_manager_v1", 1),
     ("zwp_primary_selection_device_manager_v1", 1),
     ("xdg_wm_dialog_v1", 1),
+    (CARD_PICTURES, 4), // เฉพาะเมื่อการ์ดจอวาดให้โปรแกรมได้
 ];
+const CARD_PICTURES: &str = "zwp_linux_dmabuf_v1";
+
+// รูปแบบสีของภาพในการ์ดที่เรารับ: (ชื่อแบบ DRM, ไม่มีความทึบ) ตัวอักษรสี่ตัวเรียงกลับหลัง
+const FORMATS: [(&[u8; 4], bool); 4] = [(b"AR24", false), (b"XR24", true), (b"AB24", false), (b"XB24", true)];
+// และในภาษาของการ์ด (virgl): น้ำเงินก่อน / แดงก่อน มีและไม่มีความทึบ
+const CARD_FORMATS: [u32; 4] = [1, 2, 67, 134];
+const ANY_LAYOUT: [u32; 2] = [0x00FF_FFFF, 0xFFFF_FFFF]; // "การ์ดเรียงจุดในหน่วยความจำยังไงก็ได้" (DRM_FORMAT_MOD_INVALID)
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static DOORS: SpinLock<Vec<(u32, Arc<Local>)>> = SpinLock::new(Vec::new()); // ผู้ใช้คนไหน → socket ที่รอรับสาย
@@ -124,12 +135,16 @@ fn first_settings() {
     }
 }
 
-// ตัวแปรที่บอกโปรแกรมว่ามีหน้าต่างให้ใช้ และเราไม่มีการ์ดจอให้มัน (วาดด้วย CPU)
+// ตัวแปรที่บอกโปรแกรมว่ามีหน้าต่างให้ใช้ และวาดด้วยอะไร
+// การ์ดจอวาดให้ไม่ได้: บอก Mesa ให้วาดด้วย CPU เลย ไม่ต้องลองหาการ์ด
 // GSETTINGS_BACKEND: โปรแกรม GNOME เก็บค่าที่ตั้งไว้ลงไฟล์ตรง ๆ ไม่ต้องมี D-Bus
 pub fn environment(uid: u32) -> Vec<String> {
     let mut vars = alloc::vec![format!("XDG_RUNTIME_DIR=/{}", runtime_dir(uid)), format!("WAYLAND_DISPLAY={}", DISPLAY)];
-    for v in ["XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=MyRustOS", "GDK_BACKEND=wayland", "QT_QPA_PLATFORM=wayland", "GSK_RENDERER=cairo", "LIBGL_ALWAYS_SOFTWARE=1", "MOZ_ENABLE_WAYLAND=1", "GSETTINGS_BACKEND=keyfile"] {
+    for v in ["XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=MyRustOS", "GDK_BACKEND=wayland", "QT_QPA_PLATFORM=wayland", "GSK_RENDERER=cairo", "MOZ_ENABLE_WAYLAND=1", "GSETTINGS_BACKEND=keyfile"] {
         vars.push(String::from(v));
+    }
+    if !render::offered() {
+        vars.push(String::from("LIBGL_ALWAYS_SOFTWARE=1"));
     }
     if !crate::theme::light() {
         vars.push(String::from("GTK_THEME=Adwaita:dark"));
@@ -192,6 +207,7 @@ fn serve() -> String {
             c.desktop_events();
             c.clipboard();
             c.frames();
+            c.release_pictures();
             c.flush();
         }
         clients.retain(|c| !c.dead);
@@ -298,6 +314,9 @@ enum Thing {
     PrimarySource,
     Dialogs,
     Dialog(u32),
+    CardPictures,
+    NewPicture(Option<Option<Arc<Picture>>>), // ภาพที่กำลังจะกลายเป็น Buffer (Some(None) = ส่งของที่ใช้ไม่ได้มา)
+    CardAdvice,
 }
 
 // หน่วยความจำร่วมที่โปรแกรมส่งมา: จำชิ้นของ page cache ไว้ อ่านตรงจาก RAM ก้อนที่โปรแกรมเขียน
@@ -306,14 +325,75 @@ struct Pool {
     size: AtomicUsize,
 }
 
+enum Source {
+    Memory(Arc<Pool>),
+    Card(Arc<Picture>),
+    Plain(Arc<Plain>), // สำเนาที่เราทำเอง
+}
+
+impl Source {
+    fn copy(&self, last: &mut Option<(u32, Arc<fs::Pin>)>, at: usize, out: &mut [u32]) {
+        match self {
+            Source::Memory(pool) => pool.copy(last, at, out),
+            Source::Plain(p) => match p.pixels.get(at / 4..at / 4 + out.len()) {
+                Some(row) => out.copy_from_slice(row),
+                None => out.fill(0),
+            },
+            Source::Card(_) => out.fill(0), // ต้องผ่าน readable ก่อน
+        }
+    }
+}
+
 struct Buffer {
-    pool: Arc<Pool>,
+    source: Source,
+    using: Arc<()>, // desktop ถือสำเนาของตัวนี้ระหว่างที่ยังใช้ภาพอยู่ (CardPart)
+    flip: bool,     // แถวแรกอยู่ล่างสุด
     id: u32,
     offset: usize,
     width: i32,
     height: i32,
     stride: usize,
     opaque: bool, // XRGB: ไม่มีความทึบต่อจุด
+}
+
+impl Buffer {
+    fn new(source: Source, id: u32, size: (i32, i32), opaque: bool) -> Buffer {
+        Buffer { source, using: Arc::new(()), flip: false, id, offset: 0, width: size.0, height: size.1, stride: size.0 as usize * 4, opaque }
+    }
+
+    fn on_card(&self) -> bool {
+        matches!(self.source, Source::Card(_))
+    }
+
+    // สำเนาทั้งภาพใน RAM (ภาพธรรมดาที่ต้องไปอยู่รวมกับภาพในการ์ด หรือภาพในการ์ดที่ CPU ต้องอ่าน)
+    fn snapshot(&self) -> Option<Arc<Plain>> {
+        let mut pixels = match &self.source {
+            Source::Card(p) => p.read_back(self.width as usize, self.height as usize)?,
+            _ => {
+                let mut pixels = usergfx::blank((self.width, self.height))?;
+                let mut last = None;
+                pixels.chunks_exact_mut(self.width as usize).enumerate().for_each(|(y, row)| self.source.copy(&mut last, self.offset + y * self.stride, row));
+                pixels
+            }
+        };
+        if self.flip {
+            let w = self.width as usize;
+            for y in 0..self.height as usize / 2 {
+                let (top, rest) = pixels.split_at_mut((self.height as usize - 1 - y) * w);
+                top[y * w..(y + 1) * w].swap_with_slice(&mut rest[..w]);
+            }
+        }
+        Some(Arc::new(Plain { pixels, width: self.width as usize, height: self.height as usize }))
+    }
+
+    // แบบที่ CPU อ่านได้ (การ์ดไม่ได้ประกอบ desktop แล้ว หรือเป็นรูปลูกศร): ช้า ต้องรอการ์ดส่งภาพกลับมา
+    fn readable(self: Arc<Buffer>) -> Arc<Buffer> {
+        if !self.on_card() {
+            return self;
+        }
+        let Some(plain) = self.snapshot() else { return self };
+        Arc::new(Buffer::new(Source::Plain(plain), self.id, (self.width, self.height), self.opaque))
+    }
 }
 
 impl Pool {
@@ -449,6 +529,7 @@ struct Surf {
     pending: Pending,
     buffer: Option<Arc<Buffer>>,
     held: bool, // ยังไม่ได้คืน buffer ให้โปรแกรม
+    plain: Option<Arc<Plain>>, // สำเนาของภาพธรรมดาในหน้าต่างที่มีภาพจากการ์ดด้วย
     scale: i32,
     damage: Rect2,       // ที่ยังไม่ได้วาดลงหน้าต่าง
     frames: Vec<u32>,    // รอบอกว่าวาดเฟรมต่อไปได้
@@ -466,7 +547,7 @@ struct Surf {
 
 impl Surf {
     fn new() -> Surf {
-        Surf { role: Role::None, pending: Pending::default(), buffer: None, held: false, scale: 1, damage: Rect2::default(), frames: Vec::new(), below: Vec::new(), above: Vec::new(), input: None, geometry: None, window: None, xdg: 0, framed: false, version: 1, serial: 0, waiting: false }
+        Surf { role: Role::None, pending: Pending::default(), buffer: None, held: false, plain: None, scale: 1, damage: Rect2::default(), frames: Vec::new(), below: Vec::new(), above: Vec::new(), input: None, geometry: None, window: None, xdg: 0, framed: false, version: 1, serial: 0, waiting: false }
     }
 
     fn size(&self) -> (i32, i32) {
@@ -530,6 +611,7 @@ struct Client {
     selection: Option<u32>, // แหล่งข้อมูลที่โปรแกรมนี้คัดลอกไว้
     reading: Option<(Arc<Pipe>, Vec<u8>)>, // กำลังรับข้อความที่คัดลอก
     offered: u64,           // คลิปบอร์ดรุ่นที่บอกโปรแกรมนี้ไปแล้ว
+    leaving: Vec<Arc<Buffer>>, // ภาพในการ์ดที่เลิกแสดงแล้ว รอ desktop วางมือค่อยคืนโปรแกรม
 }
 
 fn milliseconds() -> u32 {
@@ -571,6 +653,7 @@ impl Client {
             selection: None,
             reading: None,
             offered: 0,
+            leaving: Vec::new(),
         }
     }
 
@@ -696,7 +779,7 @@ impl Client {
                 1 => {
                     let registry = a.u()?;
                     self.add(registry, Thing::Registry)?;
-                    for (i, (name, version)) in GLOBALS.iter().enumerate() {
+                    for (i, (name, version)) in GLOBALS.iter().enumerate().filter(|(_, g)| g.0 != CARD_PICTURES || render::offered()) {
                         self.tell(registry, 0, &[U(i as u32 + 1), S(name), U(*version)]);
                     }
                 }
@@ -757,7 +840,8 @@ impl Client {
                     if format > 1 {
                         return Err("unknown picture format");
                     }
-                    self.add(new, Thing::Buffer(Arc::new(Buffer { pool, id: new, offset: offset as usize, width, height, stride: stride as usize, opaque: format == 1 })))?;
+                    let buffer = Buffer { offset: offset as usize, stride: stride as usize, ..Buffer::new(Source::Memory(pool), new, (width, height), format == 1) };
+                    self.add(new, Thing::Buffer(Arc::new(buffer)))?;
                 }
                 1 => self.drop_thing(id),
                 2 => {
@@ -1011,6 +1095,56 @@ impl Client {
                     self.drop_thing(id);
                 }
             }
+            Thing::CardPictures => match code {
+                0 => self.drop_thing(id),
+                1 => {
+                    let new = a.u()?;
+                    self.add(new, Thing::NewPicture(None))?
+                }
+                // ทั้งจอและทุกหน้าต่างใช้การ์ดใบเดียวกัน: คำแนะนำเหมือนกันหมด
+                2 | 3 => {
+                    let new = a.u()?;
+                    self.add(new, Thing::CardAdvice)?;
+                    self.advise(new)?;
+                }
+                _ => return Err(UNKNOWN),
+            },
+            Thing::CardAdvice => self.drop_thing(id),
+            Thing::NewPicture(kept) => match code {
+                0 => self.drop_thing(id),
+                1 => {
+                    let fd = self.fds.pop_front().ok_or("no file came with it")?;
+                    let picture = if let Object::Picture(p) = &fd.object.0 { Some(p.clone()) } else { None };
+                    close_fd(fd);
+                    let (plane, offset) = (a.u()?, a.u()?);
+                    if plane > 3 || kept.is_some() && plane == 0 {
+                        return Err("bad plane");
+                    }
+                    *kept = Some(picture.filter(|p| plane == 0 && offset == 0 && p.shape.target == 2));
+                }
+                2 | 3 => {
+                    let picture = kept.take().ok_or("no picture was given")?;
+                    let new = if code == 3 { a.u()? } else { 0 };
+                    let (width, height, format, flags) = (a.i()?, a.i()?, a.u()?, a.u()?);
+                    let format = FORMATS.iter().find(|f| u32::from_le_bytes(*f.0) == format);
+                    let fits = |p: &Arc<Picture>| width > 0 && height > 0 && width as u32 <= p.shape.width && height as u32 <= p.shape.height && CARD_FORMATS.contains(&p.shape.format);
+                    match (picture.filter(fits), format) {
+                        (Some(p), Some((_, opaque))) => {
+                            let new = if code == 3 { new } else { self.next_id += 1; self.next_id - 1 };
+                            let buffer = Arc::new(Buffer { flip: flags & 1 != 0, ..Buffer::new(Source::Card(p), new, (width, height), *opaque) });
+                            if code == 3 {
+                                self.add(new, Thing::Buffer(buffer))?;
+                            } else {
+                                self.things.insert(new, Thing::Buffer(buffer));
+                                self.tell(id, 0, &[U(new)]);
+                            }
+                        }
+                        _ if code == 3 => return Err("this picture cannot be shown"),
+                        _ => self.tell(id, 1, &[]),
+                    }
+                }
+                _ => return Err(UNKNOWN),
+            },
             Thing::PrimaryDevice => if code == 1 { self.drop_thing(id) },
             Thing::PrimarySource => if code == 1 { self.drop_thing(id) },
         }
@@ -1051,8 +1185,48 @@ impl Client {
             }
             "wp_cursor_shape_manager_v1" => self.add(new, Thing::CursorShapes),
             "xdg_wm_dialog_v1" => self.add(new, Thing::Dialogs),
+            CARD_PICTURES if !render::offered() => Err("no such global"),
+            CARD_PICTURES => {
+                self.add(new, Thing::CardPictures)?;
+                if version < 4 {
+                    for (name, _) in FORMATS {
+                        let format = u32::from_le_bytes(*name);
+                        self.tell(new, 0, &[U(format)]);
+                        if version == 3 {
+                            self.tell(new, 1, &[U(format), U(ANY_LAYOUT[0]), U(ANY_LAYOUT[1])]);
+                        }
+                    }
+                }
+                Ok(())
+            }
             _ => self.add(new, Thing::PrimaryManager),
         }
+    }
+
+    // บอกโปรแกรมว่าควรวาดด้วยการ์ดใบไหน และภาพแบบไหนที่เรารับ
+    fn advise(&mut self, id: u32) -> Res<()> {
+        static TABLE: SpinLock<Option<Arc<fs::Handle>>> = SpinLock::new(None);
+        let handle = {
+            let mut kept = TABLE.lock();
+            if kept.is_none() {
+                let rows: Vec<u8> = FORMATS.iter().flat_map(|f| [u32::from_le_bytes(*f.0), 0, ANY_LAYOUT[1], ANY_LAYOUT[0]]).flat_map(u32::to_le_bytes).collect();
+                let new = fs::open_nameless().ok().filter(|h| h.write(Some(0), &rows).is_ok()).ok_or("no memory")?;
+                *kept = Some(Arc::new(new));
+            }
+            kept.clone().ok_or("no memory")?
+        };
+        let seals = Some(Arc::new(AtomicU32::new(more::SEAL_SEAL | more::SEAL_SHRINK | more::SEAL_GROW | more::SEAL_WRITE)));
+        let file = File { path: String::from("memfd"), handle, pos: 0, readable: true, writable: false, append: false, seals };
+        self.out_fds.push(Fd::new(Object::File(Arc::new(SpinLock::new(file))), 0));
+        let card = [(dri::MAJOR << 8 | dri::RENDER) as u32, 0];
+        self.tell(id, 1, &[U(FORMATS.len() as u32 * 16)]);
+        self.tell(id, 2, &[A(&card)]);
+        self.tell(id, 4, &[A(&card)]);
+        self.tell(id, 6, &[U(0)]);
+        self.tell(id, 5, &[A(&[1 << 16, 2 | 3 << 16])]); // แถวที่ 0-3 ของตาราง (เลข 16 บิต)
+        self.tell(id, 3, &[]);
+        self.tell(id, 0, &[]);
+        Ok(())
     }
 
     // จอ: ตำแหน่ง, ขนาดเป็นมิลลิเมตร (คิดว่า 96 จุดต่อนิ้ว), ความละเอียด
@@ -1224,7 +1398,7 @@ impl Client {
         if let Some(buffer) = pending.buffer {
             let same = matches!((&buffer, &s.buffer), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
             if s.held && !same {
-                free = s.buffer.as_ref().map(|b| b.id);
+                free = s.buffer.clone();
             }
             s.held = buffer.is_some();
             s.buffer = buffer;
@@ -1251,7 +1425,7 @@ impl Client {
         }
         let children: Vec<u32> = s.below.iter().chain(&s.above).copied().collect();
         if let Some(b) = free {
-            self.free(b);
+            self.give_back(b);
         }
         for child in children {
             let mut kept = None;
@@ -1268,6 +1442,50 @@ impl Client {
                 self.repaint(id);
             }
         }
+    }
+
+    // ภาพนี้เลิกแสดงแล้ว: ภาพใน RAM คืนได้เลย (ก๊อปไปแล้ว) ภาพในการ์ดต้องรอ desktop เลิกใช้
+    fn give_back(&mut self, buffer: Arc<Buffer>) {
+        if buffer.on_card() { self.leaving.push(buffer) } else { self.free(buffer.id) }
+    }
+
+    fn release_pictures(&mut self) {
+        let mut i = 0;
+        while i < self.leaving.len() {
+            if Arc::strong_count(&self.leaving[i].using) > 1 {
+                i += 1;
+                continue;
+            }
+            let b = self.leaving.swap_remove(i);
+            let same = |x: &Option<Arc<Buffer>>| x.as_ref().is_some_and(|x| Arc::ptr_eq(x, &b));
+            let shown = self.surfaces.values().any(|s| same(&s.buffer)); // โปรแกรมแนบภาพเดิมกลับมาอีก
+            if !shown && matches!(self.things.get(&b.id), Some(Thing::Buffer(now)) if Arc::ptr_eq(now, &b)) {
+                self.free(b.id);
+            }
+        }
+    }
+
+    // ภาพทุกชั้นของหน้าต่างที่มีภาพจากการ์ดอยู่ด้วย: การ์ดเป็นคนวางซ้อนกัน
+    fn card_picture(&mut self, list: &[(u32, i32, i32)], area: Rect) -> CardPicture {
+        let mut parts = Vec::new();
+        for &(c, x, y) in list {
+            let Some(s) = self.surfaces.get_mut(&c) else { continue };
+            let Some(b) = s.buffer.clone() else { continue };
+            let (image, (w, h)) = match &b.source {
+                Source::Card(p) => (Image::Card(p.clone()), (p.shape.width, p.shape.height)),
+                _ => {
+                    if s.plain.is_none() {
+                        s.plain = b.snapshot();
+                    }
+                    let Some(p) = &s.plain else { continue };
+                    (Image::Plain(p.clone()), (b.width as u32, b.height as u32))
+                }
+            };
+            let (right, bottom) = (b.width as f32 / w as f32, b.height as f32 / h as f32);
+            let from = if b.flip && b.on_card() { [0.0, bottom, right, 0.0] } else { [0.0, 0.0, right, bottom] };
+            parts.push(CardPart { image, rect: Rect::new(x - area.x, y - area.y, b.width / s.scale, b.height / s.scale), from, opaque: b.opaque, _using: b.using.clone() });
+        }
+        CardPicture { size: (area.w, area.h), parts }
     }
 
     // คืน buffer ให้โปรแกรมวาดใหม่ได้
@@ -1327,6 +1545,7 @@ impl Client {
             if let Some(s) = self.surfaces.get_mut(&c) {
                 let d = core::mem::take(&mut s.damage).0;
                 if !d.is_empty() {
+                    s.plain = None;
                     let (w, h) = s.size();
                     // ใหญ่กว่าตัวมันเอง = "ทั้งบาน" (มีอะไรย้าย/หายไป)
                     let d = if d.w >= 32768 { Rect::new(-16384, -16384, 32768, 32768) } else { d.intersect(Rect::new(0, 0, w, h)) };
@@ -1348,10 +1567,17 @@ impl Client {
                 }
             }
         }
+        let on_card = layers.iter().any(|l| l.0.on_card());
+        let card = (on_card && render::offered()).then(|| self.card_picture(&list, area));
+        let layers = if on_card && card.is_none() { layers.into_iter().map(|(b, x, y, scale)| (b.readable(), x, y, scale)).collect() } else { layers };
         match mapped {
             Some(w) => {
                 if let Some(style) = self.popup_style(id) {
                     usergfx::set_style(w, style);
+                }
+                if let Some(picture) = card {
+                    usergfx::paint_card(w, damage, picture);
+                    return;
                 }
                 let few = layers.len() <= 4;
                 if !usergfx::paint(w, size, damage, few, |pixels, width, part| draw(&layers, pixels, width, part, see_through)) {
@@ -1360,9 +1586,11 @@ impl Client {
             }
             None => {
                 let windows = self.surfaces.values().filter(|s| s.window.is_some()).count();
-                let pixels = usergfx::blank(size).filter(|_| windows < MOST_WINDOWS);
+                let pixels = if card.is_some() { Some(Vec::new()) } else { usergfx::blank(size) }.filter(|_| windows < MOST_WINDOWS);
                 let Some(mut pixels) = pixels else { return self.fail(id, "too many or too large windows") };
-                draw(&layers, &mut pixels, size.0 as usize, Rect::new(0, 0, size.0, size.1), see_through);
+                if card.is_none() {
+                    draw(&layers, &mut pixels, size.0 as usize, Rect::new(0, 0, size.0, size.1), see_through);
+                }
                 let framed = self.surfaces.get(&id).is_some_and(|s| s.framed);
                 let (style, title, limits) = match self.surfaces.get(&id).map(|s| &s.role) {
                     Some(Role::Toplevel(t)) => (if framed { Style::Framed } else { Style::Bare }, t.title.clone(), t.limits),
@@ -1372,7 +1600,7 @@ impl Client {
                     }
                     _ => return,
                 };
-                let new = usergfx::Linux { pid: self.who.pid, size, title: &title, style, see_through, limits, owner: self.owner(id), pixels };
+                let new = usergfx::Linux { pid: self.who.pid, size, title: &title, style, see_through, limits, owner: self.owner(id), pixels, card };
                 let Some(w) = usergfx::create_linux(new) else { return };
                 if let Some(s) = self.surfaces.get_mut(&id) {
                     s.window = Some(w);
@@ -1390,7 +1618,7 @@ impl Client {
             }
         }
         // ไม่มีภาพลูก: ก๊อปไปแล้ว คืน buffer ได้เลย (มีภาพลูก = ต้องเก็บไว้วาดซ้ำเมื่อลูกขยับ)
-        if layers.len() == 1 {
+        if layers.len() == 1 && !on_card {
             let mut free = None;
             if let Some(s) = self.surfaces.get_mut(&id).filter(|s| s.held) {
                 s.held = false;
@@ -1432,7 +1660,7 @@ impl Client {
         }
         if let Some(s) = self.surfaces.remove(&id) {
             if let Some(b) = s.buffer.filter(|_| s.held) {
-                self.free(b.id);
+                self.give_back(b);
             }
             // callback ที่ไม่มีวันถึงเวลา: บอกว่าเลขใช้ใหม่ได้
             for f in s.frames.into_iter().chain(s.pending.frames) {
@@ -1965,7 +2193,7 @@ impl Client {
         s.damage = Rect2::default();
         let side = crate::virtio_gpu::POINTER_SIZE;
         let mut pixels = alloc::vec![0u32; side * side];
-        draw(&[(b.clone(), 0, 0, scale)], &mut pixels, side, Rect::new(0, 0, side as i32, side as i32), true);
+        draw(&[(b.clone().readable(), 0, 0, scale)], &mut pixels, side, Rect::new(0, 0, side as i32, side as i32), true);
         let picture = usergfx::add_pointer(usergfx::PointerPicture { pixels, hot: (hot.x, hot.y) });
         self.show_pointer(Pointer::Picture(picture));
         self.free(b.id);
@@ -2102,7 +2330,7 @@ fn draw(layers: &[(Arc<Buffer>, i32, i32, i32)], pixels: &mut [u32], width: usiz
             let from = b.offset + ((row - y) * scale) as usize * b.stride + ((r.x - x) * scale) as usize * 4;
             let out = &mut pixels[row as usize * width + r.x as usize..][..n];
             if *scale == 1 && (i == 0 || b.opaque) {
-                b.pool.copy(&mut last, from, out);
+                b.source.copy(&mut last, from, out);
                 if b.opaque && see_through {
                     out.iter_mut().for_each(|p| *p |= 0xFF00_0000);
                 }
@@ -2110,11 +2338,11 @@ fn draw(layers: &[(Arc<Buffer>, i32, i32, i32)], pixels: &mut [u32], width: usiz
             }
             let line = &mut line[..n];
             if *scale == 1 {
-                b.pool.copy(&mut last, from, line);
+                b.source.copy(&mut last, from, line);
             } else {
                 // ภาพละเอียดกว่าจอ: หยิบจุดเว้นจุด
                 wide.resize(n * *scale as usize, 0);
-                b.pool.copy(&mut last, from, &mut wide);
+                b.source.copy(&mut last, from, &mut wide);
                 line.iter_mut().zip(wide.iter().step_by(*scale as usize)).for_each(|(d, s)| *d = *s);
             }
             for (d, s) in out.iter_mut().zip(line.iter()) {

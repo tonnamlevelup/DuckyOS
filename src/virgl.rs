@@ -210,6 +210,27 @@ impl Texture {
         t
     }
 
+    // ภาพที่ต้นฉบับอยู่ใน RAM แต่การ์ดวาดทับได้ด้วย (หน้าต่างของโปรแกรมที่วาดด้วยการ์ดจอ)
+    pub fn both(list: &mut List, format: u32, width: usize, height: usize, memory: *const u8) -> Texture {
+        let t = Texture::make(list, format, SOURCE | TARGET, width, height, 0);
+        let at = memory as u64;
+        virtio_gpu::post(ATTACH_BACKING, &[t.id, 1, at as u32, (at >> 32) as u32, (width * height * t.bytes) as u32, 0], None);
+        t
+    }
+
+    // ภาพของโปรแกรม (render.rs) ที่ desktop ขอใช้เป็นต้นฉบับ: ผูกกับ context ของเราเอง ไม่ได้เป็นเจ้าของ
+    pub fn borrow(list: &mut List, id: u32, format: u32, width: usize, height: usize) -> Texture {
+        let t = Texture { id, view: number(), surface: 0, width, height, bytes: 4, screen: false };
+        virtio_gpu::post(CONTEXT_ATTACH, &[id, 0], None);
+        list.add(CREATE_OBJECT, SAMPLER_VIEW, &[t.view, id, format, 0, 0, 1 << 3 | 2 << 6 | 3 << 9]);
+        t
+    }
+
+    // เลิกยืม (ตัวภาพเป็นเรื่องของเจ้าของ)
+    pub fn stop_borrowing(self, list: &mut List) {
+        list.add(DESTROY_OBJECT, SAMPLER_VIEW, &[self.view]);
+    }
+
     // ภาพที่การ์ดวาดเอง (screen = เอาขึ้นจอได้)
     pub fn target(list: &mut List, width: usize, height: usize, screen: bool) -> Texture {
         let (bind, flags) = if screen { (TARGET | SOURCE | SCANOUT, 1) } else { (TARGET | SOURCE, 0) }; // flag 1 = แถวแรกคือบนสุดของจอ

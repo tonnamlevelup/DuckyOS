@@ -159,12 +159,41 @@ fn parse_menus(text: &str) -> Vec<Menu> {
     menus
 }
 
+// ---------- ภาพที่อยู่ในการ์ดจอ ----------
+
+// เนื้อหน้าต่างของโปรแกรมที่วาดด้วยการ์ดจอ: ไม่มีจุดสีใน RAM มีแต่รายการว่าภาพไหนอยู่ตรงไหน (ล่างขึ้นบน)
+// compose.rs สั่งให้การ์ดก๊อปลงภาพของหน้าต่าง
+pub struct CardPicture {
+    pub size: (i32, i32),
+    pub parts: Vec<CardPart>,
+}
+
+pub struct CardPart {
+    pub image: Image,
+    pub rect: Rect,     // ตรงไหนของหน้าต่าง
+    pub from: [f32; 4], // ส่วนไหนของภาพ (u0, v0, u1, v1)
+    pub opaque: bool,
+    pub _using: Arc<()>, // ยังถืออยู่ = โปรแกรมยังวาดทับภาพนี้ไม่ได้
+}
+
+pub enum Image {
+    Card(Arc<crate::render::Picture>),
+    Plain(Arc<Plain>), // ชั้นที่โปรแกรมวาดด้วย CPU
+}
+
+pub struct Plain {
+    pub pixels: Vec<u32>,
+    pub width: usize,
+    pub height: usize,
+}
+
 struct Surface {
     id: u32,
     pid: u32,
     w: i32,
     h: i32,
     pixels: Arc<Vec<u32>>, // desktop ยืมไปวาดได้โดยไม่ต้องถือกุญแจ (หลายคอร์วาดพร้อมกัน โปรแกรมไม่ต้องรอ)
+    card: Option<Arc<CardPicture>>, // มี = เนื้อจริงอยู่ในการ์ด (pixels ว่าง)
     title: String,
     title_changed: bool,
     app: String, // ชื่อโปรแกรม (Linux) แสดงบนแถบเมนู
@@ -208,6 +237,7 @@ pub fn create(pid: u32, w: i32, h: i32, title: &str, fixed: bool) -> i64 {
         w,
         h,
         pixels: Arc::new(vec![0xFFFFFF; (w * h) as usize]),
+        card: None,
         title: String::from(title),
         title_changed: false,
         app: String::new(),
@@ -243,11 +273,12 @@ pub struct Linux<'a> {
     pub limits: [(i32, i32); 2],
     pub owner: Option<Owner>,
     pub pixels: Vec<u32>,
+    pub card: Option<CardPicture>, // มี = pixels ว่างได้
 }
 
 pub fn create_linux(new: Linux) -> Option<u32> {
     let (w, h) = new.size;
-    if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) || new.pixels.len() != (w * h) as usize {
+    if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) || new.card.is_none() && new.pixels.len() != (w * h) as usize {
         return None;
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -257,6 +288,7 @@ pub fn create_linux(new: Linux) -> Option<u32> {
         w,
         h,
         pixels: Arc::new(new.pixels),
+        card: new.card.map(Arc::new),
         title: new.title.chars().take(80).collect(),
         title_changed: false,
         app: String::new(),
@@ -309,7 +341,8 @@ pub fn blank(size: (i32, i32)) -> Option<Vec<u32>> {
 pub fn paint(id: u32, size: (i32, i32), area: Rect, quick: bool, draw: impl FnOnce(&mut [u32], usize, Rect)) -> bool {
     let (w, h) = size;
     let whole = Rect::new(0, 0, w, h);
-    let Some(old) = with(id, |s| (s.w, s.h)) else { return true };
+    // เนื้อเดิมอยู่ในการ์ด: ต้องวาดใหม่ทั้งบาน
+    let Some(old) = with(id, |s| if s.card.take().is_some() { (0, 0) } else { (s.w, s.h) }) else { return true };
     let area = if old == size { area.intersect(whole) } else { whole };
     if area.is_empty() {
         return true;
@@ -333,7 +366,7 @@ pub fn paint(id: u32, size: (i32, i32), area: Rect, quick: bool, draw: impl FnOn
     let spare = spare.and_then(|mut p| Arc::get_mut(&mut p).is_some().then_some(p));
     let Some(mut pixels) = spare.or_else(|| blank(size).map(Arc::new)) else { return false };
     if let Some(p) = Arc::get_mut(&mut pixels) {
-        if area != whole {
+        if area != whole && now.len() == p.len() {
             p.copy_from_slice(&now);
         }
         draw(p, w as usize, area);
@@ -345,6 +378,38 @@ pub fn paint(id: u32, size: (i32, i32), area: Rect, quick: bool, draw: impl FnOn
         s.dirty = if s.dirty.is_empty() || old != size { area } else { s.dirty.union(area) };
     });
     true
+}
+
+// ภาพใหม่ที่อยู่ในการ์ด (area = ส่วนที่เปลี่ยน)
+pub fn paint_card(id: u32, area: Rect, picture: CardPicture) {
+    let (w, h) = picture.size;
+    if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) {
+        return;
+    }
+    let picture = Arc::new(picture);
+    let old = with(id, |s| {
+        let same = s.card.is_some() && (s.w, s.h) == (w, h);
+        let area = area.intersect(Rect::new(0, 0, w, h));
+        s.dirty = if same { if s.dirty.is_empty() { area } else { s.dirty.union(area) } } else { Rect::new(0, 0, w, h) };
+        (s.w, s.h) = (w, h);
+        let ram = (core::mem::replace(&mut s.pixels, Arc::new(Vec::new())), s.spare.take());
+        (s.card.replace(picture), ram)
+    });
+    drop(old); // นอกกุญแจ: อาจเป็นคนสุดท้ายที่ถือภาพหลาย MB
+}
+
+// หน้าต่างของโปรแกรม Linux: (เนื้ออยู่ในการ์ดกี่บาน, ทั้งหมด)
+pub fn card_windows() -> (usize, usize) {
+    let all = SURFACES.lock();
+    (all.iter().filter(|s| s.card.is_some()).count(), all.iter().filter(|s| s.raw).count())
+}
+
+// เนื้อของหน้าต่างนี้ที่อยู่ในการ์ด (รวมบานที่โปรแกรมเพิ่งปิดไป)
+pub fn card(id: u32) -> Option<Arc<CardPicture>> {
+    if let Some(found) = with(id, |s| s.card.clone()) {
+        return found;
+    }
+    LAST.lock().iter().find(|l| l.id == id).and_then(|l| l.card.clone())
 }
 
 pub fn set_wish(id: u32, want: Want) {
@@ -518,13 +583,14 @@ struct LastPicture {
     id: u32,
     size: (i32, i32),
     pixels: Arc<Vec<u32>>,
+    card: Option<Arc<CardPicture>>,
     see_through: bool,
 }
 
 fn take_away(which: impl Fn(&Surface) -> bool) {
     let mut surfaces = SURFACES.lock();
     let framed = surfaces.iter().filter(|s| which(s) && s.shown && !s.unframed);
-    let last: Vec<LastPicture> = framed.map(|s| LastPicture { id: s.id, size: (s.w, s.h), pixels: s.pixels.clone(), see_through: s.see_through }).collect();
+    let last: Vec<LastPicture> = framed.map(|s| LastPicture { id: s.id, size: (s.w, s.h), pixels: s.pixels.clone(), card: s.card.clone(), see_through: s.see_through }).collect();
     LAST.lock().extend(last);
     surfaces.retain(|s| !which(s));
 }
@@ -631,6 +697,8 @@ pub fn draw(id: u32, c: &mut crate::gfx::Canvas, x: i32, y: i32, limit: Rect, la
     let found = SURFACES.lock().iter().find(|s| s.id == id).map(|s| (s.w, s.h, s.pixels.clone(), s.see_through));
     let found = found.or_else(|| LAST.lock().iter().find(|l| l.id == id).map(|l| (l.size.0, l.size.1, l.pixels.clone(), l.see_through)));
     match found {
+        // เนื้ออยู่ในการ์ด: การ์ดวางทับตรงนี้เอง (compose.rs)
+        Some((w, h, pixels, _)) if pixels.len() < (w * h) as usize => c.fill_rect(limit, crate::gfx::Rgb(24, 24, 28)),
         Some((w, h, pixels, true)) if !layer => c.blend(x, y, w, h, &pixels, limit),
         Some((w, h, pixels, _)) => {
             c.blit(x, y, w, h, &pixels, limit);

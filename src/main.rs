@@ -121,6 +121,7 @@ mod bt_host;
 mod bt_audio;
 mod sbc;
 mod compose;
+mod render;
 mod virgl;
 mod virtio;
 mod virtio_gpu;

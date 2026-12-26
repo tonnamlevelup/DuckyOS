@@ -662,6 +662,7 @@ pub struct Desktop {
     base_stale: Rect,       // พื้นหลังกับไอคอน
     drawn_focus: Option<u64>,
     shot_sent: bool,        // ภาพของแอนิเมชันอยู่ในการ์ดแล้ว
+    shot_card: Option<(alloc::sync::Arc<usergfx::CardPicture>, Rect)>, // เนื้อของภาพนั้นที่อยู่ในการ์ด กับที่ของมันในภาพ
     opened: i32, // นับหน้าต่างที่เคยเปิด ใช้วางหน้าต่างใหม่แบบเหลื่อมกัน
     last_title_click: Option<(usize, u64)>,  // คลิกแถบชื่อล่าสุด: ดับเบิลคลิก = ขยาย/คืนขนาด
     right_down: bool,
@@ -786,6 +787,7 @@ impl Desktop {
             base_stale: NO_RECT,
             drawn_focus: None,
             shot_sent: false,
+            shot_card: None,
         }
     }
 
@@ -2236,6 +2238,10 @@ impl Desktop {
         win.rect = Rect::new(0, 0, real.0.w, real.0.h);
         win.placement = Placement::Maximized;
         draw_window(&mut Canvas::new(&mut pixels, w, h, w, format), win, focused, None, true);
+        self.shot_card = match &win.app {
+            App::User(u) if self.layered => usergfx::card(u.id).map(|p| (p, win.content())),
+            _ => None,
+        };
         (win.rect, win.placement) = real;
         Some((pixels, (w, h)))
     }
@@ -4467,6 +4473,7 @@ impl Desktop {
         }
 
         let mut items = Vec::new();
+        let mut cards = Vec::new(); // ภาพของโปรแกรมที่ใช้ในเฟรมนี้: ถือไว้จนส่งคำสั่งแล้ว
         for (i, &slot) in shown.iter().enumerate() {
             let Some(win) = &mut self.windows[slot] else { continue };
             let (id, rect) = (win.id, win.rect);
@@ -4478,7 +4485,18 @@ impl Desktop {
             let focused = active == Some(slot);
             if !part.is_empty() && !covered(&self.windows, part.intersect(screen.bounds()), i + 1) {
                 let Some(win) = &self.windows[slot] else { continue };
-                composer.paint_window(id, rect, part, |c| draw_window(c, win, focused, self.hot, true));
+                let content = win.content();
+                match if let App::User(u) = &win.app { usergfx::card(u.id) } else { None } {
+                    Some(picture) => {
+                        // CPU วาดแค่กรอบและแถบชื่อ เนื้ออยู่ในการ์ดแล้ว
+                        if part.intersect(content) != part {
+                            composer.paint_window(id, rect, part, |c| draw_window(c, win, focused, self.hot, true));
+                        }
+                        composer.paint_card(id, rect, content, part, win.see_through(), &picture);
+                        cards.push(picture);
+                    }
+                    None => composer.paint_window(id, rect, part, |c| draw_window(c, win, focused, self.hot, true)),
+                }
                 if let Some(win) = &mut self.windows[slot] {
                     win.stale = NO_RECT;
                 }
@@ -4518,6 +4536,10 @@ impl Desktop {
             Some(a) => {
                 if !core::mem::replace(&mut self.shot_sent, true) {
                     composer.set_shot(&a.picture, a.size);
+                    if let Some((picture, content)) = self.shot_card.take() {
+                        composer.paint_shot(content, &picture);
+                        cards.push(picture);
+                    }
                 }
                 items.push(Item::ShotShadow { place: a.shadow.0, alpha: a.shadow.1 });
                 items.extend(a.copies.iter().map(|&(place, alpha)| Item::Shot { place, alpha }));
@@ -4545,6 +4567,10 @@ impl Desktop {
         self.drawn_pointer = pointer;
         composer.keep_only(|id| self.windows.iter().flatten().any(|w| w.id == id));
         composer.show(&items, &glass, &over, pointer.map(|(r, _)| (r.x, r.y)));
+        if !cards.is_empty() {
+            drop(cards);
+            crate::tasks::ring(crate::tasks::DESK); // งาน wayland คืนภาพเก่าให้โปรแกรมได้แล้ว
+        }
 
         let used = crate::anim::cycles() - began;
         crate::compose::CPU_TIME.fetch_add(used, core::sync::atomic::Ordering::Relaxed);

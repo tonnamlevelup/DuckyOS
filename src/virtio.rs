@@ -208,7 +208,7 @@ pub fn reset_at(status: usize) -> bool {
     }
 }
 
-const MOST: usize = 64; // ช่องต่อคิว (ต้องเป็นสองยกกำลัง)
+const MOST: usize = 256; // ช่องต่อคิว (ต้องเป็นสองยกกำลัง)
 
 #[repr(C)]
 #[derive(Clone, Copy)]

@@ -239,6 +239,47 @@ static void unix_tests(void) {
     S1(3, m); S1(3, two[0]); S1(3, two[1]);
 }
 
+/* the graphics card for programs (/dev/dri/renderD128): only there when the card draws the desktop */
+static void card_tests(void) {
+    int a = S4(257, -100, "/dev/dri/renderD128", 2 | 02000000, 0), b = S4(257, -100, "/dev/dri/renderD128", 2 | 02000000, 0);
+    if (a < 0) { say("----  no graphics card that draws for programs here\n"); return; }
+    char name[16] = {0};
+    struct { int v[4]; unsigned long l0; char *name; unsigned long l1; char *date; unsigned long l2; char *about; } version = {.l0 = 15, .name = name};
+    check("the graphics card says which driver it has", S3(16, a, 0xC0406400, &version) == 0 && same(name, "virtio_gpu") && version.l0 == 10, version.l0);
+    /* target 0 = plain bytes, format 64 = one byte each, bind 16 = corners of shapes */
+    u32 make[14] = {0, 64, 16, 65536, 1, 1, 1, 0, 0, 0, 0, 0, 65536, 0}, huge[14] = {2, 1, 2, 60000, 60000, 1, 1}, big[14] = {2, 1, 2, 16384, 16384, 1, 64};
+    long made = S3(16, a, 0xC0386444, make);
+    u32 map[4] = {0, 0, make[10], 0};
+    long mapped = S3(16, a, 0xC0106441, map);
+    unsigned char *m = (unsigned char *)S6(9, 0, 65536, 3, 1, a, *(long *)map);
+    int ok = made == 0 && mapped == 0 && (long)m > 0;
+    if (ok) {
+        for (int i = 0; i < 65536; i++) m[i] = i * 7 + (i >> 8);
+        u32 move[11] = {make[10], 0, 0, 0, 65536, 1, 1, 0, 0, 0, 0}, wait[2] = {make[10], 0};
+        ok = S3(16, a, 0xC02C6447, move) == 0 && S3(16, a, 0xC0086448, wait) == 0;
+        for (int i = 0; i < 65536; i++) m[i] = 0;
+        ok = ok && S3(16, a, 0xC02C6446, move) == 0 && S3(16, a, 0xC0086448, wait) == 0;
+        for (int i = 0; ok && i < 65536; i++) ok = m[i] == (unsigned char)(i * 7 + (i >> 8));
+    }
+    check("bytes go to the graphics card and come back", ok, made ? made : mapped ? mapped : (long)m);
+    /* a picture has a number only its own file knows; another file gets it by descriptor and sees the same picture */
+    u32 info[4] = {make[10]}, theirs[4] = {make[10]}, out[3] = {make[10], 02000000, 0};
+    long none = S3(16, b, 0xC0106445, theirs), none2 = S6(9, 0, 65536, 3, 1, b, *(long *)map);
+    long gave = S3(16, a, 0xC00C642D, out), took;
+    u32 in[3] = {0, 0, out[2]}, again[3] = {0, 0, out[2]}, wrong[3] = {0, 0, 1};
+    took = S3(16, b, 0xC00C642E, in); S3(16, b, 0xC00C642E, again);
+    theirs[0] = in[0]; S3(16, a, 0xC0106445, info); long same_one = S3(16, b, 0xC0106445, theirs);
+    check("another program's picture cannot be reached by guessing", none == -2 && none2 == -22, none);
+    check("a picture can be handed over by descriptor", gave == 0 && took == 0 && same_one == 0 && info[1] == theirs[1] && in[0] == again[0] && S3(16, b, 0xC00C642E, wrong) == -22, took);
+    u32 list[1] = {9999}, draw[16] = {0, 0, 0, 0, 0, 0, 1, 0}; *(u32 **)(draw + 4) = list;
+    u32 much[16] = {0, 1 << 30}, close[2] = {make[10], 0}, past[4] = {0, 0, 0, 0};
+    check("bad requests to the graphics card are refused", S3(16, a, 0xC0386444, huge) == -22 && S3(16, a, 0xC0386444, big) < 0 && S3(16, a, 0xC0406442, draw) == -2 && S3(16, a, 0xC0406442, much) == -22
+        && S3(16, a, 0xC0106441, past) == -2 && S6(9, 0, 131072, 3, 1, a, *(long *)map) == -22 && S3(16, a, 0xC0386444, 8) == -14 && S3(16, a, 0xC00464A0, past) == -13, 0);
+    check("a closed picture is gone, its memory stays while it is mapped", S3(16, a, 0x40086409, close) == 0 && S3(16, a, 0x40086409, close) == -22 && ok && m[1] == 7, 0);
+    if (ok) S2(11, m, 65536);
+    S1(3, out[2]); S1(3, a); S1(3, b);
+}
+
 /* the other kinds of descriptors, and system calls that programs of ordinary Linux distributions use */
 /* the desktop is a Wayland compositor: say hello, ask for the list of what it offers, and wait until it has answered everything */
 static void window_tests(void) {
@@ -1156,6 +1197,7 @@ __attribute__((used)) static void start(u64 *sp) {
     unix_tests();
     window_tests();
     cage_tests();
+    card_tests();
     fd_tests();
     memory_tests();
     lock_tests();

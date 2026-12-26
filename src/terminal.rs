@@ -2435,7 +2435,10 @@ impl Terminal {
                         let _ = writeln!(self, "  {:<12} {}", label, value);
                     }
                 }
-                let _ = writeln!(self, "The CPU draws the screen, the card shows it. \"gpu test\" tries the 3D mode of a virtio card.");
+                if !crate::compose::active() {
+                    let _ = writeln!(self, "The CPU draws the screen, the card shows it.");
+                }
+                let _ = writeln!(self, "\"gpu test\" tries the 3D mode of a virtio card, \"gpu check\" compares the screen.");
             }
             "whoami" => {
                 let name = users::name_of(tasks::cred().uid);

@@ -53,6 +53,9 @@ fn device(name: &str) -> Option<Node> {
             if crate::audio::ready() {
                 all.push((String::from("snd"), FOLDER));
             }
+            if crate::render::offered() {
+                all.push((String::from("dri"), FOLDER));
+            }
             Node::Folder(all)
         }
         "ptmx" | "pts/ptmx" => Node::Thing(Object::Terminal(0)), // แต่ละครั้งที่เปิดได้เทอร์มินัลเสมือนอันใหม่ (ดู open)
@@ -62,6 +65,8 @@ fn device(name: &str) -> Option<Node> {
         "snd" if crate::audio::ready() => Node::Folder(names(&["controlC0", "pcmC0D0p"], DEVICE)),
         "snd/controlC0" if crate::audio::ready() => Node::Thing(Object::SoundCard),
         "snd/pcmC0D0p" if crate::audio::ready() => Node::Thing(Object::Sound(sound::Pcm::open())),
+        "dri" => return dri::device(""),
+        _ if name.starts_with("dri/") => return dri::device(&name[4..]),
         "null" => Node::Thing(Object::Null),
         "zero" => Node::Thing(Object::Zero),
         "full" => Node::Thing(Object::Full),
@@ -116,8 +121,12 @@ fn hardware(name: &str) -> Option<Node> {
         });
     }
     let folder = |list: &[&str]| Some(Node::Folder(names(list, FOLDER)));
+    if let Some(rest) = name.strip_prefix("dev/char") {
+        return dri::about(rest.trim_start_matches('/'));
+    }
     match name {
-        "" => folder(&["devices", "kernel"]),
+        "" => folder(if crate::render::offered() { &["dev", "devices", "kernel"] } else { &["devices", "kernel"] }),
+        "dev" if crate::render::offered() => folder(&["char"]),
         "devices" => folder(&["system"]),
         "devices/system" => folder(&["cpu"]),
         "kernel" => folder(&["mm"]),
@@ -507,6 +516,8 @@ pub fn describe(object: &Object) -> String {
         Object::Null | Object::Map(_) => String::from("/dev/null"),
         Object::Sound(_) => String::from("/dev/snd/pcmC0D0p"),
         Object::SoundCard => String::from("/dev/snd/controlC0"),
+        Object::Card(_) => String::from("/dev/dri/renderD128"),
+        Object::Picture(_) => String::from("/dmabuf:"),
         Object::Zero => String::from("/dev/zero"),
         Object::Full => String::from("/dev/full"),
         Object::Random => String::from("/dev/urandom"),
@@ -526,6 +537,7 @@ pub fn device_number(object: &Object, name: &str) -> u64 {
     match object {
         Object::Null => 0x103,
         Object::SoundCard => 116 << 8,
+        Object::Card(_) => dri::MAJOR << 8 | dri::RENDER,
         Object::Sound(_) => 116 << 8 | 16,
         Object::Zero => 0x105,
         Object::Full => 0x107,

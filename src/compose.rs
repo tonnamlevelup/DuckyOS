@@ -21,7 +21,9 @@ use crate::h264::Picture;
 use crate::spin::SpinLock;
 use crate::virgl::{self, List, Look, Pen, Quad, Texture, Warp};
 use crate::virtio_gpu;
+use crate::usergfx::{CardPicture, Image, Plain};
 use crate::wobble::Bend;
+use alloc::sync::{Arc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -91,10 +93,19 @@ struct Layer {
 
 impl Layer {
     fn new(list: &mut List, format: u32, width: usize, height: usize) -> Option<Layer> {
+        Layer::make(list, format, width, height, Texture::source)
+    }
+
+    // การ์ดวาดลงภาพนี้ได้ด้วย (หน้าต่างของโปรแกรมที่ใช้การ์ดจอ)
+    fn painted(list: &mut List, format: u32, width: usize, height: usize) -> Option<Layer> {
+        Layer::make(list, format, width, height, Texture::both)
+    }
+
+    fn make(list: &mut List, format: u32, width: usize, height: usize, texture: fn(&mut List, u32, usize, usize, *const u8) -> Texture) -> Option<Layer> {
         let mut pixels: Vec<u32> = Vec::new();
         pixels.try_reserve_exact(width * height).ok()?;
         pixels.resize(width * height, 0);
-        let texture = Texture::source(list, format, width, height, pixels.as_ptr() as *const u8);
+        let texture = texture(list, format, width, height, pixels.as_ptr() as *const u8);
         UNSURE.store(true, Ordering::Relaxed);
         Some(Layer { pixels, texture })
     }
@@ -132,6 +143,13 @@ struct Film {
 struct Graves {
     pixels: Vec<Vec<u32>>,
     planes: Vec<[Vec<u8>; 3]>,
+    plain: Vec<Arc<Plain>>,
+}
+
+// ภาพของโปรแกรมที่การ์ดใช้เป็นต้นฉบับอยู่ จำไว้ข้ามเฟรม (โปรแกรมวนใช้ภาพเดิมไม่กี่ใบ)
+enum Loan {
+    Card(Weak<crate::render::Picture>, Texture),
+    Plain(Arc<Plain>, Texture),
 }
 
 // สิ่งที่จะวาง เรียงจากล่างขึ้นบน (rect เป็นพิกัดฉาก)
@@ -164,6 +182,7 @@ pub struct Composer {
     blur: [Texture; LEVELS],
     windows: Vec<(u64, Layer)>,
     films: Vec<(u64, Film)>,
+    loans: Vec<Loan>,
     shot: Option<Layer>, // ภาพนิ่งของหน้าต่างที่กำลังเปิด/ปิด/ย่อ
     warp: Warp, // Item::Bend ล่าสุด
     pointer: Option<Layer>,
@@ -206,6 +225,9 @@ pub fn failed() -> bool {
 
 // desktop เรียก 10 ครั้งต่อวินาที: ตรวจเมื่อจอนิ่งแล้วครึ่งวินาที (ใช้เวลาราว 10 ms) และมีของใหม่ในการ์ดตั้งแต่ตรวจครั้งก่อน
 pub fn watch() {
+    if active() {
+        virtio_gpu::tidy();
+    }
     if !active() || !UNSURE.load(Ordering::Relaxed) || crate::pic::ticks() < LAST_FRAME.load(Ordering::Relaxed) + 50 {
         return;
     }
@@ -255,7 +277,7 @@ impl Composer {
         let (target, base, sheet, white, blur) = parts;
         Ok(Composer {
             list, pen, width, height, target, base, sheet, white, blur,
-            sheet_areas: Vec::new(), windows: Vec::new(), films: Vec::new(), shot: None, warp: Warp::None, pointer: None, graves: Graves::default(),
+            sheet_areas: Vec::new(), windows: Vec::new(), films: Vec::new(), loans: Vec::new(), shot: None, warp: Warp::None, pointer: None, graves: Graves::default(),
         })
     }
 
@@ -295,6 +317,25 @@ impl Composer {
         self.graves = Graves::default();
         self.list.recycle();
         self.pen.begin();
+        // เจ้าของทิ้งภาพไปแล้ว: เลิกจำ
+        let mut i = 0;
+        while i < self.loans.len() {
+            let over = match &self.loans[i] {
+                Loan::Card(p, _) => p.strong_count() == 0,
+                Loan::Plain(p, _) => Arc::strong_count(p) == 1,
+            };
+            if !over {
+                i += 1;
+                continue;
+            }
+            match self.loans.swap_remove(i) {
+                Loan::Card(_, t) => t.stop_borrowing(&mut self.list),
+                Loan::Plain(p, t) => {
+                    t.drop_from(&mut self.list, false);
+                    self.graves.plain.push(p);
+                }
+            }
+        }
     }
 
     // พื้นหลัง + ไอคอน (ทึบ เต็มฉาก) ภาพใหญ่แบ่งให้หลายคอร์ช่วยกัน
@@ -318,7 +359,7 @@ impl Composer {
             }
         }
         // เผื่อที่ไว้: ลากขอบให้ใหญ่ขึ้นไม่ต้องสร้างใหม่ทุกครั้ง
-        let Some(new) = Layer::new(&mut self.list, if see_through { virgl::BGRA } else { virgl::BGRX }, (w + 191) & !127, (h + 191) & !127) else { return false };
+        let Some(new) = Layer::painted(&mut self.list, if see_through { virgl::BGRA } else { virgl::BGRX }, (w + 191) & !127, (h + 191) & !127) else { return false };
         match at {
             Some(at) => {
                 let old = core::mem::replace(&mut self.windows[at].1, new);
@@ -359,6 +400,49 @@ impl Composer {
         }
     }
 
+    // เนื้อหน้าต่างที่อยู่ในการ์ด: ให้การ์ดวางทุกชั้นลงภาพของหน้าต่าง เฉพาะส่วน part
+    // (rect = ทั้งหน้าต่าง, content = เนื้อ, part: พิกัดฉาก) เรียกหลัง paint_window ของเฟรมเดียวกัน
+    pub fn paint_card(&mut self, id: u64, rect: Rect, content: Rect, part: Rect, see_through: bool, picture: &CardPicture) {
+        if let Some(at) = self.windows.iter().position(|(i, _)| *i == id) {
+            let sources = self.borrow(picture);
+            let target = &self.windows[at].1.texture;
+            let to = |r: Rect| Rect::new(r.x - rect.x, r.y - rect.y, r.w, r.h);
+            lay(&mut self.list, &mut self.pen, &self.loans, target, to(content), to(part), see_through, picture, &sources);
+        }
+    }
+
+    // เหมือนกัน แต่ลงภาพนิ่งของแอนิเมชัน (content = เนื้ออยู่ตรงไหนของภาพนิ่ง)
+    pub fn paint_shot(&mut self, content: Rect, picture: &CardPicture) {
+        let sources = self.borrow(picture);
+        if let Some(shot) = &self.shot {
+            lay(&mut self.list, &mut self.pen, &self.loans, &shot.texture, content, content, false, picture, &sources);
+        }
+    }
+
+    // เตรียมภาพของโปรแกรมให้ context ของเราใช้ได้ คืนลำดับใน loans ของแต่ละชั้น
+    fn borrow(&mut self, picture: &CardPicture) -> Vec<Option<usize>> {
+        let mut out = Vec::with_capacity(picture.parts.len());
+        for part in &picture.parts {
+            let at = self.loans.iter().position(|l| match (l, &part.image) {
+                (Loan::Card(old, _), Image::Card(p)) => core::ptr::eq(old.as_ptr(), Arc::as_ptr(p)),
+                (Loan::Plain(old, _), Image::Plain(p)) => Arc::ptr_eq(old, p),
+                _ => false,
+            });
+            if at.is_none() {
+                self.loans.push(match &part.image {
+                    Image::Card(p) => Loan::Card(Arc::downgrade(p), Texture::borrow(&mut self.list, p.id, p.shape.format, p.shape.width as usize, p.shape.height as usize)),
+                    Image::Plain(p) => {
+                        let t = Texture::source(&mut self.list, virgl::BGRA, p.width, p.height, p.pixels.as_ptr() as *const u8);
+                        t.upload(Rect::new(0, 0, p.width as i32, p.height as i32));
+                        Loan::Plain(p.clone(), t)
+                    }
+                });
+            }
+            out.push(at.or(Some(self.loans.len() - 1)));
+        }
+        out
+    }
+
     // แผ่นใส: areas = ตรงไหนมีของอยู่ตอนนี้ ส่วนที่เคยมีแล้วหายไปต้องล้างด้วย
     pub fn paint_sheet(&mut self, dirty: Rect, areas: Vec<Rect>, draw: &dyn Fn(&mut Canvas)) {
         let whole = Rect::new(0, 0, self.width as i32, self.height as i32);
@@ -397,7 +481,7 @@ impl Composer {
     // ภาพนิ่งของหน้าต่างสำหรับแอนิเมชัน
     pub fn set_shot(&mut self, picture: &[u32], size: (usize, usize)) {
         self.drop_shot();
-        if let Some(mut layer) = Layer::new(&mut self.list, virgl::BGRX, size.0, size.1) {
+        if let Some(mut layer) = Layer::painted(&mut self.list, virgl::BGRX, size.0, size.1) {
             layer.pixels.copy_from_slice(&picture[..size.0 * size.1]);
             layer.texture.upload(Rect::new(0, 0, size.0 as i32, size.1 as i32));
             self.shot = Some(layer);
@@ -607,6 +691,50 @@ impl Composer {
             self.pen.draw(&mut self.list, if to > from { Look::Smaller } else { Look::Bigger }, size, &quads);
         }
         self.list.target(&self.target);
+    }
+}
+
+// วางชั้นต่าง ๆ ของ picture ลง target ที่ content เฉพาะส่วน part (พิกัดของ target)
+#[allow(clippy::too_many_arguments)]
+fn lay(list: &mut List, pen: &mut Pen, loans: &[Loan], target: &Texture, content: Rect, part: Rect, see_through: bool, picture: &CardPicture, sources: &[Option<usize>]) {
+    let size = (target.width, target.height);
+    let content = content.intersect(Rect::new(0, 0, size.0 as i32, size.1 as i32));
+    // ภาพโปร่งแสงผสมทับของเดิมไม่ได้: ล้างแล้ววางใหม่ทั้งบาน
+    let part = if see_through { content } else { part.intersect(content) };
+    if part.is_empty() {
+        return;
+    }
+    list.target(target);
+    if see_through {
+        list.wipe([0.0; 4]);
+    }
+    let flat = |list: &mut List, pen: &mut Pen, area: Rect, white: f32| {
+        let mut q = Quad::new(area);
+        q.extra = [white, white, white, 1.0];
+        pen.draw(list, Look::Flat, size, &[q]);
+    };
+    let whole = Rect::new(content.x, content.y, picture.size.0, picture.size.1);
+    if !see_through && whole.intersect(part) != part {
+        flat(list, pen, part, 1.0); // หน้าต่างใหญ่กว่าภาพ (เพิ่งขยาย โปรแกรมยังวาดไม่ทัน)
+    }
+    for (i, (p, source)) in picture.parts.iter().zip(sources).enumerate() {
+        let all = Rect::new(content.x + p.rect.x, content.y + p.rect.y, p.rect.w, p.rect.h);
+        let bottom = i == 0 && !see_through;
+        if bottom && all.intersect(part) != whole.intersect(part) {
+            flat(list, pen, whole.intersect(part), 0.0); // ชั้นล่างสุดไม่เต็มบาน
+        }
+        let area = all.intersect(whole).intersect(part);
+        let Some(Loan::Card(_, texture) | Loan::Plain(_, texture)) = source.and_then(|s| loans.get(s)) else { continue };
+        if area.is_empty() {
+            continue;
+        }
+        let [u0, v0, u1, v1] = p.from;
+        let (u, v) = (|x: i32| u0 + (u1 - u0) * (x - all.x) as f32 / all.w as f32, |y: i32| v0 + (v1 - v0) * (y - all.y) as f32 / all.h as f32);
+        let mut q = Quad::new(area);
+        q.from = [u(area.x), v(area.y), u(area.right()), v(area.bottom())];
+        list.sources(&[texture]);
+        // Window = ทับเลย ไม่สนความทึบ, Sheet = ผสมตามความทึบ
+        pen.draw(list, if bottom || p.opaque { Look::Window } else { Look::Sheet }, size, &[q]);
     }
 }
 

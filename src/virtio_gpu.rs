@@ -20,6 +20,8 @@ use crate::gfx::Rect;
 use crate::spin::SpinLock;
 use crate::virtio::{Piece, Queue, Virtio, VENDOR};
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -63,7 +65,10 @@ struct Gpu {
     cursor: Queue,
     slots: Box<[Slot; SLOTS]>,
     free: u32,             // บิตละช่อง 1 = ว่าง
-    owner: [u8; 64],       // หัวโซ่ → ช่อง (0xFF = คำสั่งที่คนเรียกยืนรอเอง)
+    owner: [u8; 256],      // หัวโซ่ → ช่อง (0xFF = คำสั่งที่คนเรียกยืนรอเอง, JOB = งานของโปรแกรม)
+    line: VecDeque<Box<Job>>,       // งานของโปรแกรมที่ยังไม่ได้ส่ง ตามลำดับ
+    running: Vec<(u16, Box<Job>)>,  // ที่ส่งไปแล้ว (หัวโซ่, งาน)
+    fences: u64, // เลขที่ให้คำสั่งแบบ "ตอบเมื่อวาดเสร็จจริง": ต้องเพิ่มขึ้นเรื่อย ๆ ตามลำดับที่ส่ง
     moving: u32,           // บิตละช่อง: คำสั่ง transfer ที่การ์ดยังอ่าน RAM อยู่
     answered: Option<u16>, // หัวโซ่ของคำสั่งแบบยืนรอที่เพิ่งเสร็จ
     pointers: Box<[[u8; 56]; 16]>,
@@ -104,6 +109,7 @@ fn command(kind: u32, words: &[u32]) -> ([u8; REQUEST], usize) {
 
 // คำสั่งที่การ์ดต้องอ่าน RAM ของเราเพิ่ม (นอกจากตัวคำสั่งเอง)
 const TRANSFER_3D: u32 = 0x205;
+const FROM_HOST: u32 = 0x206;
 const SUBMIT_3D: u32 = 0x207;
 pub const CONTEXT: u32 = 1; // context 3D ของเคอร์เนล (มีอันเดียว)
 
@@ -136,7 +142,10 @@ impl Gpu {
             cursor,
             slots: crate::ahci::zeroed_box(),
             free: (1 << SLOTS) - 1,
-            owner: [0xFF; 64],
+            owner: [0xFF; 256],
+            line: VecDeque::new(),
+            running: Vec::new(),
+            fences: 0,
             moving: 0,
             answered: None,
             pointers: crate::ahci::zeroed_box(),
@@ -157,6 +166,17 @@ impl Gpu {
     fn collect(&mut self) {
         while let Some((head, _)) = self.control.take() {
             let slot = core::mem::replace(&mut self.owner[head as usize], 0xFF) as usize;
+            if slot == JOB as usize {
+                if let Some(at) = self.running.iter().position(|(h, _)| *h == head) {
+                    let (_, job) = self.running.swap_remove(at);
+                    let answer = unsafe { core::ptr::read_volatile(job.reply.as_ptr() as *const u32) };
+                    // โปรแกรมสั่งผิดเป็นเรื่องของโปรแกรมนั้น: ไม่นับเป็นการ์ดเสีย
+                    if answer >= FIRST_ERROR && REFUSED.fetch_add(1, Ordering::Relaxed) < 5 {
+                        serial_println!("virtio-gpu: command {:#x} of a program failed: {:#x}", word(&job.request, 0), answer);
+                    }
+                }
+                continue;
+            }
             if slot >= SLOTS {
                 self.answered = Some(head);
                 continue;
@@ -172,6 +192,42 @@ impl Gpu {
             self.free |= 1 << slot;
             self.moving &= !(1 << slot);
         }
+        if !self.line.is_empty() {
+            self.pump();
+        }
+    }
+
+    // ส่งงานของโปรแกรมที่รออยู่ เท่าที่มีที่ (เหลือช่องให้ desktop เสมอ)
+    fn pump(&mut self) {
+        let mut urgent = false;
+        while self.running.len() < MOST_RUNNING {
+            let Some(mut job) = self.line.pop_front() else { break };
+            if job.drawn && job.request[4] == 0 {
+                self.fences += 1;
+                job.request[4] = 1;
+                job.request[8..16].copy_from_slice(&self.fences.to_le_bytes());
+            }
+            let first = Piece { address: job.request.as_ptr() as u64, length: job.request.len() as u32, reply: false };
+            let middle = Piece { address: job.payload.as_ptr() as u64, length: job.payload.len() as u32, reply: false };
+            let last = Piece { address: job.reply.as_ptr() as u64, length: job.reply.len() as u32, reply: true };
+            let (three, two) = ([first, middle, last], [first, last]);
+            let Some(head) = self.control.put(if job.payload.is_empty() { &two } else { &three }) else {
+                self.line.push_front(job);
+                break;
+            };
+            self.owner[head as usize] = JOB;
+            self.running.push((head, job));
+            COMMANDS.fetch_add(1, Ordering::Relaxed);
+            urgent |= job_is_urgent(&self.running);
+        }
+        if urgent {
+            self.kick();
+        }
+    }
+
+    fn kick(&mut self) {
+        RUNG.store(crate::pic::nanoseconds(), Ordering::Relaxed);
+        self.control.ring();
     }
 
     // รอจนเงื่อนไขเป็นจริง: ปกติไม่กี่สิบไมโครวินาที จึงวนดูก่อน นานกว่านั้นยก CPU ให้งานอื่น
@@ -242,7 +298,11 @@ impl Gpu {
     // สั่งแล้วรอคำตอบ (ตอนตั้งค่า ไม่ใช่ตอนวาด)
     fn call(&mut self, request: &[u8], payload: Option<(u64, u32)>, reply_length: usize) -> Result<Vec<u8>, Silent> {
         let mut reply = alloc::vec![0u8; reply_length.max(24)];
-        let request = request.to_vec(); // ต้องอยู่ที่เดิมจนการ์ดอ่านเสร็จ
+        let mut request = request.to_vec(); // ต้องอยู่ที่เดิมจนการ์ดอ่านเสร็จ
+        if word(&request, 4) & 1 != 0 {
+            self.fences += 1;
+            request[8..16].copy_from_slice(&self.fences.to_le_bytes());
+        }
         let mut pieces = alloc::vec![Piece { address: request.as_ptr() as u64, length: request.len() as u32, reply: false }];
         if let Some((address, length)) = payload {
             pieces.push(Piece { address, length, reply: false });
@@ -395,7 +455,7 @@ impl Gpu {
         // สั่งครั้งเดียวต่อเฟรมแม้เปลี่ยนหลายที่: QEMU ส่งภาพให้ Windows ใหม่ทั้งหน้าต่างทุกครั้งที่สั่ง (ราว 4 ms)
         let [x, y, w, h] = rect_words(core::mem::replace(&mut self.changed, NOTHING));
         self.post(FLUSH, &[x, y, w, h, self.shown, 0])?;
-        self.control.ring();
+        self.kick();
         FRAMES.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -505,16 +565,40 @@ pub fn errors() -> u32 {
     ERRORS.load(Ordering::Relaxed)
 }
 
+// รอโดยไม่ถือกุญแจของการ์ดค้างไว้: ระหว่างนี้โปรแกรมอื่นยังสั่งการ์ดได้
+fn wait_until(done: impl Fn(&Gpu) -> bool) {
+    let start = crate::pic::ticks();
+    for i in 0u64.. {
+        let ready = with(|g| {
+            if i > 0 {
+                g.collect();
+            }
+            if done(g) {
+                return Ok(true);
+            }
+            if i == 0 {
+                g.control.ring();
+            }
+            let passed = crate::pic::ticks() - start;
+            if passed > 3 * crate::pic::TIMER_HZ || passed == 0 && i > 100_000_000 { Err(Silent) } else { Ok(false) }
+        });
+        if ready != Some(false) {
+            return;
+        }
+        if i > 2000 {
+            crate::tasks::relax();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+const ALL_FREE: u32 = (1 << SLOTS) - 1;
+
 // รอจนเฟรมก่อนขึ้นจอแล้ว (มีเฟรมค้างในคิวได้ทีละเฟรมเดียว: ภาพที่เห็นจึงสดเสมอ ไม่ใช่ของเก่าที่ต่อคิวอยู่)
 pub fn begin_frame() {
     let start = crate::anim::cycles();
-    with(|g| {
-        if g.free == (1 << SLOTS) - 1 {
-            return Ok(());
-        }
-        g.control.ring();
-        g.wait(|g| g.free == (1 << SLOTS) - 1)
-    });
+    wait_until(|g| g.free == ALL_FREE);
     let time = crate::anim::cycles() - start;
     WAITED.fetch_add(time, Ordering::Relaxed);
     WORST.fetch_max(time, Ordering::Relaxed);
@@ -523,13 +607,7 @@ pub fn begin_frame() {
 // รอให้การ์ดอ่านต้นฉบับเสร็จ เรียกก่อนแก้ back buffer ทุกครั้ง
 pub fn settle() {
     let start = crate::anim::cycles();
-    with(|g| {
-        if g.moving == 0 {
-            return Ok(());
-        }
-        g.control.ring();
-        g.wait(|g| g.moving == 0)
-    });
+    wait_until(|g| g.moving == 0);
     let time = crate::anim::cycles() - start;
     WAITED.fetch_add(time, Ordering::Relaxed);
     WORST.fetch_max(time, Ordering::Relaxed);
@@ -537,10 +615,7 @@ pub fn settle() {
 
 // รอจนทุกคำสั่งเสร็จ รวมการขึ้นจอ (ใช้วัดความเร็ว)
 pub fn finish() {
-    with(|g| {
-        g.control.ring();
-        g.wait(|g| g.free == (1 << SLOTS) - 1)
-    });
+    wait_until(|g| g.free == ALL_FREE);
 }
 
 // เปลี่ยนรูปลูกศร (0xAARRGGBB 64 x 64) จุดชี้อยู่ที่ hot ของภาพ
@@ -612,6 +687,94 @@ pub fn request(bytes: &[u8], payload: Option<(u64, u32)>) -> Option<Vec<u8>> {
     with(|g| g.call(bytes, payload, 64))
 }
 
+// ---------- งานของโปรแกรม (render.rs) ----------
+
+const JOB: u8 = 0xFE;
+const MOST_RUNNING: usize = 40; // งานละไม่เกิน 3 ช่องจาก 256: desktop เหลือที่เสมอ
+static REFUSED: AtomicU32 = AtomicU32::new(0);
+static RUNG: AtomicU64 = AtomicU64::new(0); // กดกริ่งครั้งล่าสุดเมื่อไร
+
+// คำสั่งหนึ่งอันกับทุกอย่างที่การ์ดต้องอ่าน/เขียนระหว่างทำ (ห้ามคืนก่อนการ์ดตอบ)
+pub struct Job {
+    number: u64,
+    request: Vec<u8>,
+    payload: Vec<u8>,
+    reply: Box<[u8; 24]>,
+    drawn: bool,
+    _keep: Option<Arc<crate::vm::SharedMemory>>,
+}
+
+impl Job {
+    pub fn new(number: u64, kind: u32, context: u32, words: &[u32], payload: Vec<u8>, drawn: bool, keep: Option<Arc<crate::vm::SharedMemory>>) -> Job {
+        // หัว: ชนิด, flags, เลข fence 64 บิต, context, สำรอง (fence ใส่ตอนส่งจริง)
+        let request = [kind, 0, 0, 0, context, 0].iter().chain(words).flat_map(|w| w.to_le_bytes()).collect();
+        Job { number, request, payload, reply: Box::new([0; 24]), drawn, _keep: keep }
+    }
+}
+
+// งานล่าสุดต้องกดกริ่งเดี๋ยวนี้ไหม: การวาด ย้ายข้อมูล และหมุดที่ใช้ถามว่าวาดเสร็จหรือยัง งานเล็ก ๆ (สร้าง ผูก ทิ้งภาพ) ไปพร้อมงานถัดไป
+fn job_is_urgent(running: &[(u16, Box<Job>)]) -> bool {
+    running.last().is_some_and(|(_, j)| j.drawn || matches!(word(&j.request, 0), TRANSFER_3D | FROM_HOST | SUBMIT_3D))
+}
+
+// ต่อท้ายแถว ไม่รอ
+pub fn give(job: Job) {
+    with(|g| {
+        g.line.push_back(Box::new(job));
+        g.collect();
+        Ok(())
+    });
+}
+
+// ภาพที่โปรแกรมทิ้งไว้ตอนจบรอกริ่งครั้งถัดไป จอนิ่งอยู่ก็ไม่มีใครกด: desktop เรียก 10 ครั้งต่อวินาทีให้ RAM คืนเสมอ
+pub fn tidy() {
+    with(|g| {
+        g.collect();
+        if !g.running.is_empty() {
+            g.kick();
+        }
+        Ok(())
+    });
+}
+
+pub fn waiting_jobs() -> usize {
+    with(|g| {
+        g.collect();
+        Ok(g.line.len())
+    })
+    .unwrap_or(0)
+}
+
+pub fn is_pending(number: u64) -> bool {
+    with(|g| {
+        g.collect();
+        Ok(g.running.iter().any(|(_, j)| j.number == number) || g.line.iter().any(|j| j.number == number))
+    })
+    .unwrap_or(false)
+}
+
+// สะกิด QEMU: ให้หยิบงานที่ยังไม่ได้กดกริ่ง และถามการ์ดจริงว่าวาดถึงไหนแล้ว (ปกติถามเองทุก 10 ms)
+// เฉพาะเมื่อเงียบมานานกว่า quiet นาโนวินาที: การสะกิดแพง (QEMU สลับ context ของการ์ดจริงทุกครั้ง) ถี่ไปทุกอย่างช้าลง
+pub fn nudge(quiet: u64) {
+    let now = crate::pic::nanoseconds();
+    if now - RUNG.load(Ordering::Relaxed).min(now) >= quiet {
+        with(|g| {
+            g.kick();
+            Ok(())
+        });
+    }
+}
+
+// ถามแล้วรอคำตอบยาว None = การ์ดปฏิเสธ
+pub fn ask_long(kind: u32, words: &[u32], length: usize) -> Option<Vec<u8>> {
+    let (request, size) = command(kind, words);
+    with(|g| g.call(&request[..size], None, length)).filter(|r| word(r, 0) < FIRST_ERROR)
+}
+
+pub fn ability_sets() -> u32 {
+    with(|g| Ok(g.virtio.config32(12))).unwrap_or(0)
+}
+
 // ข้อมูลสำหรับคำสั่ง gpu
 pub fn details() -> Vec<(&'static str, alloc::string::String)> {
     use alloc::format;
@@ -637,6 +800,12 @@ pub fn details() -> Vec<(&'static str, alloc::string::String)> {
     } else {
         format!("drawn by the CPU, shown by the card")
     }));
+    if crate::render::offered() {
+        let (programs, pictures, card, ram) = crate::render::usage();
+        out.push(("Programs", format!("{} draw with the card: {} pictures, {} MB in the card, {} MB of RAM", programs, pictures, card >> 20, ram >> 20)));
+        let (ours, all) = crate::usergfx::card_windows();
+        out.push(("Windows", format!("{} of {} program windows never touch the CPU", ours, all)));
+    }
     out.push(("Waiting", format!("{} us per frame, longest {} us", micros(WAITED.load(Ordering::Relaxed)) / frames.max(1), micros(WORST.load(Ordering::Relaxed)))));
     out
 }
