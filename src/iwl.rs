@@ -1,18 +1,21 @@
-// iwl.rs — ไดรเวอร์การ์ด Wi-Fi Intel Wireless-AC 8265 (ขั้นที่ 1: ปลุกการ์ด โหลด firmware ค้นหาสัญญาณ)
+// iwl.rs — ไดรเวอร์การ์ด Wi-Fi Intel Wireless-AC 8265: ปลุกการ์ด โหลด firmware ค้นหาสัญญาณ เข้าร่วมเครือข่าย รับส่งเฟรม
 //
 // แนวคิด:
 // - การ์ดนี้เป็นคอมพิวเตอร์ตัวเล็กของตัวเอง เปิดเครื่องมาว่างเปล่า ต้องส่งโปรแกรมของมัน (firmware ของ Intel) ให้ก่อนทุกครั้ง
 //   โหลดสองรอบ: ชุด INIT ปรับเทียบวิทยุและอ่านค่าประจำการ์ด (MAC) แล้วรีเซ็ต โหลดชุดใช้งานจริงและส่งผลปรับเทียบกลับเข้าไป
 // - จากนั้นคุยกันด้วย "คำสั่ง" ผ่านวงแหวนใน RAM: เราเขียนคำสั่ง การ์ดมาดึงไปเอง แล้วเขียนคำตอบลงกล่องขาเข้า
 //   กล่องเดียวกันนี้รับทั้งคำตอบ ข่าว (ค้นหาเสร็จแล้ว) และเฟรมวิทยุที่ได้ยิน
-// - ไม่ใช้ interrupt: งาน "wifi" วนดูกล่องขาเข้าเอง
+// - ไม่ใช้ interrupt: งาน "wifi" และ "net" วนดูกล่องขาเข้าเอง
+// - การเข้าร่วม = บอก firmware ทีละเรื่อง: ช่องสัญญาณ (PHY) → เราเป็นใคร คุยกับใคร (MAC) → ผูกสองอย่างนี้ (binding) → เพิ่มเราเตอร์เป็น "สถานี"
+//   แล้วจองเวลาอยู่ในช่องนั้นจนคุยกันเสร็จ | การเข้ารหัสทำใน wlan.rs ด้วย CPU การ์ดเห็นแต่เฟรมที่เข้ารหัสแล้ว
 //
 // ลำดับการสั่งงานและเลขรีจิสเตอร์อ่านจากไดรเวอร์ iwm(4) ของ OpenBSD (ISC และ BSD ดูข้อความใน third_party/intel-wifi/README.md)
 // ตัว firmware ไม่อยู่ใน repo: ตัวบูต UEFI อ่านจากแผ่นบูตมาให้ (module ที่ขึ้นต้นด้วยหัวของ Intel)
 
 use crate::pci;
 use crate::usb::delay_us;
-use crate::wifi::{log, Network};
+use crate::wifi::log;
+use crate::wlan::{Mac, Network};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -84,6 +87,18 @@ const MCC_UPDATE: u16 = 0xC8;
 const SF_CFG: u16 = 0xD1;
 const BEACON_FILTER: u16 = 0xD2;
 const LTR_CONFIG: u16 = 0xEE;
+const REMOVE_STA: u16 = 0x19;
+const TX: u16 = 0x1C;
+const FLUSH: u16 = 0x1E;
+const MAC_CONTEXT: u16 = 0x28;
+const TIME_EVENT: u16 = 0x29;
+const TIME_EVENT_NEWS: u16 = 0x2A;
+const BINDING: u16 = 0x2B;
+const TIME_QUOTA: u16 = 0x2C;
+const RATE_TABLE: u16 = 0x4E;
+const MISSED_BEACONS: u16 = 0xA2;
+const MAC_POWER: u16 = 0xA9;
+const MULTICAST: u16 = 0xD0;
 // กลุ่มในไบต์บน
 const SCAN_CFG: u16 = 0x10C;
 const SCAN_REQ: u16 = 0x10D;
@@ -94,6 +109,16 @@ const DQA_ENABLE: u16 = 0x500;
 const COMMAND_QUEUE: usize = 0;
 const AUX_QUEUE: usize = 1;
 const AUX_STATION: u8 = 1;
+const DATA_QUEUE: usize = 5; // 5-8 = สี่ระดับความสำคัญ เราใช้ใบแรก
+const QUEUES: usize = 9;
+const PACKET: usize = 2048; // ที่วางเฟรมขาออกหนึ่งใบ
+const ADD: u32 = 1;
+const MODIFY: u32 = 2;
+const REMOVE: u32 = 3;
+// ความเร็ว 6 9 12 18 24 36 48 54 Mbps ในภาษาของการ์ด (บิต 14 = เสา A)
+const SPEEDS: [u32; 8] = [13, 15, 5, 7, 9, 11, 1, 3];
+const SLOWEST: u32 = 10 | 1 << 9; // 1 Mbps แบบ CCK (เฉพาะ 2.4 GHz)
+const ANTENNA: u32 = 1 << 14;
 const RING: usize = 256;
 
 // ---------- หน่วยความจำที่การ์ดอ่าน/เขียนเอง ----------
@@ -183,6 +208,7 @@ pub struct Firmware {
     calibration: [(u32, u32); 2], // (flow, event) ของชุดใช้งานจริง / INIT
     phy: u32,
     paging: usize,
+    flags: u32,
     channels: usize, // ค้นหาได้กี่ช่องต่อครั้ง
     api: [u32; 4],
     can: [u32; 4],
@@ -197,13 +223,14 @@ impl Firmware {
         if !Firmware::is_one(data) {
             return None;
         }
-        let mut f = Firmware { run: Vec::new(), init: Vec::new(), calibration: [(0, 0); 2], phy: 0, paging: 0, channels: 40, api: [0; 4], can: [0; 4] };
+        let mut f = Firmware { run: Vec::new(), init: Vec::new(), calibration: [(0, 0); 2], phy: 0, paging: 0, flags: 0, channels: 40, api: [0; 4], can: [0; 4] };
         let mut at = 88;
         while at + 8 <= data.len() {
             let (kind, length) = (u32_at(data, at), u32_at(data, at + 4) as usize);
             let body = data.get(at + 8..(at + 8).checked_add(length)?)?;
             at += 8 + length.div_ceil(4) * 4;
             match kind {
+                18 if length >= 4 => f.flags = u32_at(body, 0),
                 19 | 20 if length > 4 => {
                     let list = if kind == 19 { &mut f.run } else { &mut f.init };
                     list.push(Section { place: u32_at(body, 0), data: &body[4..] });
@@ -245,7 +272,7 @@ pub struct Card {
     base: usize,
     revision: u32,
     firmware: Firmware,
-    tx: [Dma; 2],        // วงแหวนส่ง: คำสั่ง, สถานีช่วยงาน (ค้นหา)
+    tx: Vec<Dma>,        // วงแหวนส่ง: คำสั่ง, สถานีช่วยงาน (ค้นหา), ... ข้อมูล
     unused: Dma,         // คิวที่ไม่ใช้ชี้มาที่นี่
     next: usize,         // ช่องคำสั่งถัดไป
     command: Dma,        // เนื้อคำสั่ง (ส่งทีละคำสั่ง)
@@ -262,7 +289,25 @@ pub struct Card {
     init_done: bool,
     calibration: Vec<(u16, Vec<u8>)>,
     phy: Vec<u8>,        // ข้อมูลสัญญาณของเฟรมถัดไป
-    scan_done: bool,
+    pub scan_done: bool,
+    packets: Dma,        // เฟรมขาออก
+    data_next: usize,
+    data_done: usize,    // ส่งถึงใบไหนแล้ว
+    last_done: u64,      // ครั้งล่าสุดที่คิวขยับ
+    stage: u8,           // ทำถึงขั้นไหนของการเข้าร่วม: 1 MAC, 2 binding, 3 สถานี
+    tuned: Option<Mac>,  // คุยกับเราเตอร์ตัวนี้
+    low_band: bool,      // 2.4 GHz
+    protect: bool,
+    steady: bool,        // เข้าร่วมแล้ว ใช้ตารางความเร็ว
+    pub beacon: Option<Network>, // beacon ล่าสุดของเราเตอร์ตัวนี้
+    pub frames: Vec<Vec<u8>>,    // เฟรมจากเราเตอร์ตัวนี้ที่ยังไม่มีใครหยิบ
+    pub missed: u32,     // ไม่ได้ยิน beacon กี่ครั้งติดกัน
+    pub signal: i32,
+    event: Option<u32>,  // จองเวลาในช่องไว้ (เลขที่ firmware ให้)
+    event_began: bool,
+    speed: usize,        // ลำดับใน SPEEDS ที่ใช้อยู่
+    sent: u32,           // ตั้งแต่ปรับความเร็วครั้งก่อน
+    retried: u32,
     pub heard: Vec<Network>,
     pub mac: [u8; 6],
     tx_antennas: u32,
@@ -286,7 +331,7 @@ impl Card {
             base,
             revision: 0,
             firmware,
-            tx: [Dma::new(RING * 128), Dma::new(RING * 128)],
+            tx: (0..QUEUES).map(|_| Dma::new(RING * 128)).collect(),
             unused: Dma::new(RING * 128),
             next: 0,
             command: Dma::new(8192),
@@ -303,7 +348,25 @@ impl Card {
             init_done: false,
             calibration: Vec::new(),
             phy: Vec::new(),
-            scan_done: false,
+            scan_done: true,
+            packets: Dma::new(RING * PACKET),
+            data_next: 0,
+            data_done: 0,
+            last_done: 0,
+            stage: 0,
+            tuned: None,
+            low_band: true,
+            protect: false,
+            steady: false,
+            beacon: None,
+            frames: Vec::new(),
+            missed: 0,
+            signal: 0,
+            event: None,
+            event_began: false,
+            speed: 4,
+            sent: 0,
+            retried: 0,
             heard: Vec::new(),
             mac: [0; 6],
             tx_antennas: phy >> 16 & 0xF,
@@ -514,6 +577,7 @@ impl Card {
         self.silence();
         self.rx_status.clear();
         self.rx_at = 0;
+        self.forget_data();
         self.next = 0;
         self.bytes.clear();
         let _ = self.prepare();
@@ -543,6 +607,7 @@ impl Card {
         })?;
         self.write(0x1BC8, 8);
 
+        self.forget_data();
         self.next = 0;
         self.bytes.clear();
         self.tx.iter().for_each(|t| t.clear());
@@ -716,16 +781,12 @@ impl Card {
         put32(&mut entry, 4, address as u32);
         put16(&mut entry, 8, (address >> 32) as u16 & 0xF | (packet.len() as u16) << 4);
         self.tx[COMMAND_QUEUE].put(slot * 128, &entry);
-        // ความยาวที่ตัวจัดคิวเห็น (หน่วย 4 ไบต์ รวม CRC กับตัวคั่น) ช่อง 0-63 เก็บซ้ำท้ายตาราง
-        self.bytes.put(COMMAND_QUEUE * 640 + slot * 2, &2u16.to_le_bytes());
-        if slot < 64 {
-            self.bytes.put(COMMAND_QUEUE * 640 + (256 + slot) * 2, &2u16.to_le_bytes());
-        }
+        self.tell_length(COMMAND_QUEUE, slot, 0);
         fence(Ordering::SeqCst);
         self.next = (slot + 1) % RING;
         self.write(WRPTR, (COMMAND_QUEUE as u32) << 8 | self.next as u32);
         let mut answer = None;
-        let end = crate::pic::nanoseconds() + 2_000_000_000;
+        let start = crate::pic::nanoseconds();
         while answer.is_none() {
             for (head, body) in self.receive()? {
                 if head[3] & 0x80 == 0 && head[3] as usize == COMMAND_QUEUE && head[2] as usize == slot && head[0] == code {
@@ -735,10 +796,12 @@ impl Card {
                 }
             }
             if answer.is_none() {
-                if crate::pic::nanoseconds() > end {
+                let waited = crate::pic::nanoseconds() - start;
+                if waited > 2_000_000_000 {
                     return Err(format!("no answer to command {:#x}", id));
                 }
-                crate::tasks::sleep(1);
+                // ปกติตอบในเสี้ยวมิลลิวินาที: หลับทันทีจะเสียเวลาครั้งละ 10 ms
+                if waited < 1_000_000 { delay_us(20) } else { crate::tasks::sleep(1) }
             }
         }
         let (flags, body) = answer.unwrap();
@@ -815,10 +878,45 @@ impl Card {
                         // สัญญาณ: ค่าบวกของ -dBm ต่อเสา เอาเสาที่แรงสุด
                         let energy = u32_at(&self.phy, 28);
                         let dbm = (0..3).map(|i| (energy >> (i * 8)) as u8).filter(|&e| e != 0).map(|e| -(e as i32)).max().unwrap_or(-100);
-                        if let Some(n) = Network::from_beacon(frame, u16_at(&self.phy, 22) as u8, dbm) {
-                            crate::wifi::remember(&mut self.heard, n);
+                        let theirs = self.tuned.is_some_and(|b| frame.get(10..16) == Some(&b[..]));
+                        if theirs {
+                            self.missed = 0;
+                            self.signal = if self.signal == 0 { dbm } else { (self.signal * 7 + dbm) / 8 };
+                        }
+                        if let Some(n) = Network::from_beacon(frame, u16_at(&self.phy, 22) as u8, dbm, u32_at(&self.phy, 4)) {
+                            if theirs {
+                                self.beacon = Some(n.clone());
+                            }
+                            if !self.scan_done {
+                                crate::wlan::remember(&mut self.heard, n);
+                            }
+                        } else if theirs && self.frames.len() < 1024 {
+                            self.frames.push(frame.to_vec());
                         }
                     }
+                }
+            }
+            TX if head[3] as usize & 0x1F == DATA_QUEUE && body.len() >= 40 => {
+                self.sent += 1;
+                if !self.steady {
+                    // ระหว่างเข้าร่วม: จดผลของทุกเฟรม (1 = เราเตอร์ตอบรับแล้ว)
+                    log(format!("  frame sent: status {:#x}, {} retries", u16_at(body, 36), body[3]));
+                }
+                self.retried += (body[3] as u32).min(4) + if matches!(body[36], 1 | 2) { 0 } else { 4 };
+                // ตัวจัดคิวบอกว่าไปถึงใบไหนแล้ว
+                let reached = if body.len() >= 44 { u32_at(body, 40) as usize } else { head[2] as usize + 1 } % RING;
+                let waiting = (self.data_next + RING - self.data_done) % RING;
+                if (reached + RING - self.data_done) % RING <= waiting {
+                    self.data_done = reached;
+                }
+                self.last_done = crate::pic::ticks();
+            }
+            MISSED_BEACONS => self.missed = u32_at(body, 4),
+            TIME_EVENT_NEWS => {
+                let what = u32_at(body, 16);
+                self.event_began |= what & 1 != 0;
+                if what & 2 != 0 {
+                    self.event = None;
                 }
             }
             _ if id == 0x100 | SCAN_COMPLETE || id == SCAN_COMPLETE => self.scan_done = true,
@@ -928,10 +1026,7 @@ impl Card {
         log(String::from("card awake, sending the first firmware (measures the radio)"));
         self.load(true)?;
         self.know_yourself()?;
-        let mut c = words(&[3, 0x1000, 0x2000]);
-        c.extend(words(&[1_000_000; 10]));
-        c.extend((0..5).flat_map(|_| words(&[400, 160])));
-        self.command(SF_CFG, &c)?;
+        self.smart_fifo(false)?;
         self.command(TX_ANT, &words(&[self.tx_antennas]))?;
         self.calibration.clear();
         self.phy_configuration(true)?;
@@ -962,9 +1057,7 @@ impl Card {
         self.command(DQA_ENABLE, &words(&[COMMAND_QUEUE as u32]))?;
         self.add_helper()?;
         for id in 0..3 {
-            let rx = self.rx_antennas << 1 | 1 << 10 | 1 << 12;
-            // ช่อง 1 ย่าน 2.4 GHz กว้าง 20 MHz ไว้ก่อน (เปลี่ยนตอนเชื่อมต่อ)
-            self.command(PHY_CONTEXT, &words(&[id, 1, 0, 0, 1 | 1 << 8, self.tx_antennas, rx, 0, 0]))?;
+            self.tune(id, ADD, 1)?; // ช่อง 1 ไว้ก่อน เปลี่ยนตอนเชื่อมต่อ
         }
         if self.ltr {
             self.command(LTR_CONFIG, &words(&[1, 0, 0, 0, 0, 0, 0, 0]))?;
@@ -983,6 +1076,11 @@ impl Card {
             }
         }
         self.scan_settings()?;
+        for (i, fifo) in [1u8, 0, 2, 3].into_iter().enumerate() {
+            let queue = DATA_QUEUE + i;
+            self.awake(|| self.write(WRPTR, (queue as u32) << 8))?;
+            self.command(SCD_QUEUE_CFG, &[0, 0, 0, queue as u8, 1, 0, fifo, 64, 0, 0, 0, 0])?;
+        }
         self.command(BEACON_FILTER, &[0; 44])?;
         self.ready = true;
         log(String::from("the card is ready"));
@@ -1018,8 +1116,8 @@ impl Card {
         self.command(SCAN_CFG, &c).map(|_| ())
     }
 
-    // ฟังทุกช่อง (ไม่ส่งอะไรออกอากาศ) ผลอยู่ใน heard
-    pub fn scan(&mut self) -> Res<()> {
+    // เริ่มฟังทุกช่อง (ไม่ส่งอะไรออกอากาศ) เสร็จเมื่อ scan_done ผลอยู่ใน heard
+    pub fn start_scan(&mut self) -> Res<()> {
         self.heard.clear();
         self.scan_done = false;
         let most = self.firmware.channels;
@@ -1029,6 +1127,11 @@ impl Card {
         (c[16], c[17], c[18]) = (10, 110, 44);
         (c[19], c[20]) = (2, 10);
         put16(&mut c, 22, 300);
+        if self.tuned.is_some() {
+            // ต่อเน็ตอยู่: สลับกลับมาที่ช่องของเราเป็นระยะ เน็ตจะได้ไม่ขาด
+            put32(&mut c, 24, 120);
+            put32(&mut c, 32, 120);
+        }
         put32(&mut c, 40, 2);
         c[45] = self.channels.len() as u8;
         for (i, &channel) in self.channels.iter().enumerate() {
@@ -1056,10 +1159,342 @@ impl Card {
             put16(&mut c, tail + 14 + i * 4, (to - from) as u16);
         }
         c[tail + 28..tail + 28 + frame.len()].copy_from_slice(&frame);
-        self.command(SCAN_REQ, &c)?;
-        if !self.wait(20_000, |c| c.scan_done)? {
-            log(String::from("the search did not say it is done after 20 seconds"));
+        self.command(SCAN_REQ, &c).map(|_| ())
+    }
+
+    // หยิบทุกอย่างที่มาถึง ไม่รอ
+    pub fn pump(&mut self) -> Res<()> {
+        for (head, body) in self.receive()? {
+            self.news(head, &body);
+        }
+        if self.waiting() > 0 && crate::pic::ticks().saturating_sub(self.last_done) > 800 {
+            return Err(String::from("the card stopped sending"));
         }
         Ok(())
+    }
+
+    // ---------- เข้าร่วมเครือข่าย ----------
+
+    fn smart_fifo(&mut self, full: bool) -> Res<()> {
+        let mut c = words(&if full { [1, 0x1000, 0x1000] } else { [3, 0x1000, 0x2000] });
+        c.extend(words(&[1_000_000; 10]));
+        if full {
+            c.extend(words(&[2016, 320, 2016, 320, 10016, 2016, 2016, 320, 2016, 320]));
+        } else {
+            c.extend((0..5).flat_map(|_| words(&[400, 160])));
+        }
+        self.command(SF_CFG, &c).map(|_| ())
+    }
+
+    // ช่องสัญญาณกว้าง 20 MHz
+    fn tune(&mut self, id: u32, action: u32, channel: u8) -> Res<()> {
+        let rx = self.rx_antennas << 1 | 1 << 10 | 1 << 12;
+        let band = (channel <= 14) as u32;
+        self.command(PHY_CONTEXT, &words(&[id, action, 0, 0, band | (channel as u32) << 8, self.tx_antennas, rx, 0, 0])).map(|_| ())
+    }
+
+    // เราเป็นใคร คุยกับใคร | id = เลขประจำตัวที่เราเตอร์ให้ (None = ยังไม่ได้เข้าร่วม)
+    fn mac_context(&mut self, action: u32, n: &Network, id: Option<u16>) -> Res<()> {
+        // ความเร็วที่ใช้ตอบรับ: ตัวที่ทุกเครื่องในวงต้องรู้จัก และตัวที่ช้ากว่านั้นซึ่งมาตรฐานบังคับ
+        let basic = |list: &[u8], must: &[u8]| {
+            let used = |r: u8| n.rates.contains(&(r | 0x80));
+            let lowest = list.iter().position(|&r| used(r)).unwrap_or(list.len());
+            list.iter().enumerate().filter(|&(i, r)| used(*r) || i < lowest && must.contains(r)).fold(0u32, |m, (i, _)| m | 1 << i)
+        };
+        let cck = basic(&[2, 4, 11, 22], &[2, 4, 11, 22]);
+        let ofdm = basic(&[12, 18, 24, 36, 48, 72, 96, 108], &[12, 24, 48]);
+        let mut c = words(&[0, action, 5, 0]);
+        c.extend_from_slice(&self.mac);
+        c.extend_from_slice(&[0, 0]);
+        c.extend_from_slice(&n.bssid);
+        c.extend_from_slice(&[0, 0]);
+        let flag = |on: bool, bit: u32| if on { bit } else { 0 };
+        let filter = 0x4 | flag(id.is_none(), 0x40); // ของที่ส่งถึงทุกคน + beacon ระหว่างที่ยังไม่ได้เข้าร่วม
+        c.extend(words(&[cck, ofdm, flag(n.protect, 0x8), flag(n.features & 1 << 5 != 0, 0x20), flag(n.features & 1 << 10 != 0, 0x10), filter, 0]));
+        // สี่ระดับความสำคัญ เรียงตาม FIFO: BK BE VI VO (รอสั้นสุด, ยาวสุด, ช่องเวลา, ส่งต่อเนื่องได้นาน)
+        for (i, (low, high, slots, burst)) in [(15u16, 1023u16, 7u8, 0u16), (15, 1023, 3, 0), (7, 15, 2, 94 * 32), (3, 7, 2, 47 * 32)].into_iter().enumerate() {
+            c.extend_from_slice(&low.to_le_bytes());
+            c.extend_from_slice(&high.to_le_bytes());
+            c.extend_from_slice(&[slots, 1 << i]);
+            c.extend_from_slice(&burst.to_le_bytes());
+        }
+        c.extend_from_slice(&[0; 8]);
+        if let Some(id) = id {
+            let interval = n.interval.max(1) as u32;
+            let period = interval * n.dtim.1.max(1) as u32;
+            let ahead = n.dtim.0 as u32 * interval * 1024;
+            let clock = n.clock.wrapping_add(ahead as u64);
+            c.extend(words(&[
+                1, n.heard.wrapping_add(ahead), clock as u32, (clock >> 32) as u32, interval, u32::MAX / interval, period, u32::MAX / period, 10, id as u32, n.heard,
+            ]));
+        }
+        c.resize(MAC_CONTEXT_SIZE, 0);
+        self.command(MAC_CONTEXT, &c).map(|_| ())
+    }
+
+    fn accepted(&mut self, id: u16, data: &[u8], good: u32, what: &str) -> Res<()> {
+        let answer = self.command(id, data)?;
+        if u32_at(&answer, 0) & 0xFF == good { Ok(()) } else { Err(format!("the card refused {} ({:#x})", what, u32_at(&answer, 0))) }
+    }
+
+    fn binding(&mut self, action: u32) -> Res<()> {
+        let mut c = words(&[0, action, 0, u32::MAX, u32::MAX, 0]);
+        if self.firmware.can(39) {
+            c.extend_from_slice(&[0; 4]);
+        }
+        self.accepted(BINDING, &c, 0, "the channel")
+    }
+
+    // เราเตอร์เป็น "สถานี" หมายเลข 0 | change = ช่องไหนที่แก้ (0 = เพิ่มใหม่), drain = ทิ้งของที่ค้างส่ง
+    fn station(&mut self, bssid: Option<Mac>, change: u8, drain: Option<bool>) -> Res<()> {
+        let mut c = [0u8; 48];
+        c[0] = bssid.is_none() as u8;
+        if let Some(b) = bssid {
+            c[8..14].copy_from_slice(&b);
+        }
+        c[17] = change;
+        if let Some(on) = drain {
+            put32(&mut c, 20, (on as u32) << 12);
+            put32(&mut c, 24, 1 << 12);
+        } else {
+            put16(&mut c, 2, 0xFFFF); // ไม่รวมหลายเฟรมส่งทีเดียว
+            put32(&mut c, 24, 0xC00_0000 | 0x3000_0000);
+            put32(&mut c, 40, 0xF << DATA_QUEUE);
+        }
+        self.accepted(ADD_STA, &c, 1, "the router as a station")
+    }
+
+    fn quota(&mut self, on: bool) -> Res<()> {
+        if self.firmware.can(44) {
+            return Ok(());
+        }
+        let each = if self.firmware.api(38) { 4 } else { 3 };
+        let mut c = vec![0u32; each * 4];
+        (1..4).for_each(|i| c[i * each] = u32::MAX);
+        c[1] = if on { 128 } else { 0 };
+        self.command(TIME_QUOTA, &words(&c)).map(|_| ())
+    }
+
+    // ไปที่ช่องของเราเตอร์และเตรียมคุย (ก่อนส่งเฟรมแรก)
+    pub fn join(&mut self, n: &Network) -> Res<()> {
+        self.leave()?;
+        self.frames.clear();
+        self.beacon = None;
+        self.missed = 0;
+        self.signal = n.dbm;
+        self.low_band = n.channel <= 14;
+        self.protect = n.protect;
+        self.speed = 4;
+        self.sent = 0;
+        self.retried = 0;
+        self.tune(0, MODIFY, n.channel)?;
+        self.mac_context(ADD, n, None)?;
+        self.stage = 1;
+        self.binding(ADD)?;
+        self.stage = 2;
+        self.station(Some(n.bssid), 0, None)?;
+        self.stage = 3;
+        self.tuned = Some(n.bssid);
+        // ขอเวลาอยู่ในช่องนี้ต่อเนื่อง ไม่งั้นการ์ดอาจไปทำอย่างอื่นระหว่างรอคำตอบ
+        self.event_began = false;
+        let mut c = words(&[0, ADD, 0, 0, n.interval.max(1) as u32 / 2, 0, 1, 900]);
+        c.extend_from_slice(&[1, 0]);
+        c.extend_from_slice(&(1u16 | 2 | 0x800).to_le_bytes());
+        let answer = self.command(TIME_EVENT, &c)?;
+        if u32_at(&answer, 0) == 0 {
+            self.event = Some(u32_at(&answer, 8));
+            if !self.wait(500, |c| c.event_began)? {
+                log(String::from("the card did not say when its time on the channel began"));
+            }
+        } else {
+            log(format!("the card gives no time on the channel ({:#x})", u32_at(&answer, 0)));
+        }
+        Ok(())
+    }
+
+    // เราเตอร์รับเราแล้ว: เปิดใช้เต็มที่
+    pub fn joined(&mut self, n: &Network, id: u16) -> Res<()> {
+        self.station(None, 0x80 | 0x2, None)?;
+        self.mac_context(MODIFY, n, Some(id))?;
+        self.smart_fifo(true)?;
+        let mut c = vec![1, 0, 0, 1];
+        c.extend_from_slice(&n.bssid);
+        c.extend_from_slice(&[0, 0]);
+        self.command(MULTICAST, &c)?;
+        self.command(POWER_TABLE, &[1, 0, 0, 0])?;
+        let mut c = [0u8; 40];
+        put16(&mut c, 4, 1);
+        put16(&mut c, 6, (3 * n.dtim.1.max(1) as u32 * n.interval as u32).max(25_000).div_ceil(1000) as u16);
+        self.command(MAC_POWER, &c)?;
+        self.quota(true)?;
+        self.send_rates()?;
+        self.steady = true;
+        Ok(())
+    }
+
+    // ออกจากเครือข่าย (ย้อนขั้นตอนของ join)
+    pub fn leave(&mut self) -> Res<()> {
+        let Some(bssid) = self.tuned.take() else {
+            if self.stage == 0 {
+                return Ok(());
+            }
+            return Err(String::from("joining stopped halfway")); // คนเรียกจะปิดแล้วเปิดการ์ดใหม่
+        };
+        let n = Network { bssid, ..blank() };
+        if self.steady {
+            self.steady = false;
+            self.smart_fifo(false)?;
+            self.quota(false)?;
+            self.mac_context(MODIFY, &n, None)?;
+        }
+        if let Some(id) = self.event.take() {
+            let mut c = [0u8; 36];
+            put32(&mut c, 4, REMOVE);
+            put32(&mut c, 8, id);
+            self.command(TIME_EVENT, &c)?;
+        }
+        self.station(None, 0, Some(true))?;
+        self.command(FLUSH, &[0, 0, 0, 0, 0xFF, 0xFF, 0, 0])?;
+        if !self.wait(500, |c| c.waiting() == 0)? {
+            return Err(String::from("frames are stuck in the card"));
+        }
+        self.station(None, 0, Some(false))?;
+        self.command(REMOVE_STA, &[0; 4])?;
+        self.binding(REMOVE)?;
+        self.mac_context(REMOVE, &n, None)?;
+        self.stage = 0;
+        self.frames.clear();
+        self.tune(0, MODIFY, 1)
+    }
+
+    // ---------- ส่งข้อมูล ----------
+
+    fn forget_data(&mut self) {
+        self.data_next = 0;
+        self.data_done = 0;
+        self.stage = 0;
+        self.tuned = None;
+        self.steady = false;
+        self.event = None;
+        self.scan_done = true;
+        self.frames.clear();
+    }
+
+    fn waiting(&self) -> usize {
+        (self.data_next + RING - self.data_done) % RING
+    }
+
+    // ความยาวที่ตัวจัดคิวเห็น (รวม CRC กับตัวคั่น) ช่อง 0-63 เก็บซ้ำท้ายตาราง
+    fn tell_length(&self, queue: usize, slot: usize, length: usize) {
+        let mut n = length + 8;
+        if self.firmware.flags & 1 << 4 != 0 {
+            n = n.div_ceil(4);
+        }
+        let v = (n as u16).to_le_bytes();
+        self.bytes.put(queue * 640 + slot * 2, &v);
+        if slot < 64 {
+            self.bytes.put(queue * 640 + (256 + slot) * 2, &v);
+        }
+    }
+
+    // เฟรม 802.11 ทั้งใบ (เข้ารหัสมาแล้ว) | careful = ข้อความที่หายไม่ได้: ใช้ความเร็วต่ำสุดและลองซ้ำนาน
+    pub fn transmit(&mut self, frame: &[u8], careful: bool) -> bool {
+        if !self.ready || self.tuned.is_none() || !(24..=1900).contains(&frame.len()) || self.waiting() > RING - 32 {
+            return false;
+        }
+        if self.waiting() == 0 {
+            self.last_done = crate::pic::ticks();
+        }
+        let slot = self.data_next;
+        let place = slot * PACKET;
+        let address = self.packets.address() + place as u64;
+        let data = frame[0] & 0x0C == 0x08;
+        let to_all = frame[4] & 1 != 0;
+        let table = data && self.steady && !careful && !to_all;
+        let mut c = [0u8; 60];
+        (c[0], c[2], c[3]) = (TX as u8, slot as u8, DATA_QUEUE as u8);
+        let t = &mut c[4..];
+        put16(t, 0, frame.len() as u16);
+        let ack = if to_all { 0 } else { 0x8 };
+        let protect = if data && !to_all && self.protect { 0x1 } else { 0 };
+        put32(t, 4, 0x1000 | 0x2000 | ack | protect | if table { 0x10 } else { 0 });
+        if !table {
+            put32(t, 12, ANTENNA | if self.low_band { SLOWEST } else { SPEEDS[0] });
+        }
+        put32(t, 40, u32::MAX);
+        let scratch = address + 12;
+        put32(t, 44, scratch as u32);
+        t[48] = (scratch >> 32) as u8 & 0xF;
+        t[49] = 3;
+        t[50] = if table { 7 } else if data { 15 } else { 3 };
+        t[51] = if data { 0 } else { 8 };
+        put16(t, 52, if data { 0 } else if frame[0] == 0 { 3 } else { 2 });
+        self.packets.put(place, &c);
+        self.packets.put(place + 60, frame);
+        // สามก้อน: 16 ไบต์แรก, ที่เหลือของคำสั่ง + หัว MAC, เนื้อ
+        let mut entry = [0u8; 128];
+        let parts = [(0usize, 16usize), (16, 68), (84, frame.len() - 24)];
+        let count = if frame.len() > 24 { 3 } else { 2 };
+        entry[3] = count as u8;
+        for (i, (at, length)) in parts[..count].iter().enumerate() {
+            let a = address + *at as u64;
+            put32(&mut entry, 4 + i * 6, a as u32);
+            put16(&mut entry, 8 + i * 6, (a >> 32) as u16 & 0xF | (*length as u16) << 4);
+        }
+        self.tx[DATA_QUEUE].put(slot * 128, &entry);
+        self.tell_length(DATA_QUEUE, slot, frame.len());
+        fence(Ordering::SeqCst);
+        self.data_next = (slot + 1) % RING;
+        self.write(WRPTR, (DATA_QUEUE as u32) << 8 | self.data_next as u32);
+        true
+    }
+
+    // ตารางความเร็ว: เริ่มที่ตัวที่ใช้อยู่ ส่งไม่ผ่านก็ลดทีละขั้น
+    fn send_rates(&mut self) -> Res<()> {
+        let mut c = [0u8; 88];
+        (c[4], c[6], c[7]) = (self.protect as u8, 1, 3);
+        put16(&mut c, 12, 4000);
+        (c[14], c[15]) = (3, 0x3F);
+        for i in 0..16 {
+            let step = i / 2;
+            let rate = if step <= self.speed { SPEEDS[self.speed - step] } else if self.low_band { SLOWEST } else { SPEEDS[0] };
+            put32(&mut c, 20 + i * 4, rate | ANTENNA);
+        }
+        self.command(RATE_TABLE, &c).map(|_| ())
+    }
+
+    // ควรปรับความเร็วไหม: ส่งซ้ำบ่อย = ช้าลง, แทบไม่ต้องส่งซ้ำ = เร็วขึ้น
+    pub fn better_speed(&self) -> Option<usize> {
+        if !self.steady || self.sent < 20 {
+            return None;
+        }
+        if self.retried * 2 > self.sent && self.speed > 0 {
+            Some(self.speed - 1)
+        } else if self.retried * 8 < self.sent && self.speed + 1 < SPEEDS.len() {
+            Some(self.speed + 1)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_speed(&mut self, speed: usize) -> Res<()> {
+        self.speed = speed;
+        self.sent = 0;
+        self.retried = 0;
+        self.send_rates()
+    }
+
+    // Mbps ที่ใช้ส่งอยู่
+    pub fn mbps(&self) -> u32 {
+        [6, 9, 12, 18, 24, 36, 48, 54][self.speed]
+    }
+}
+
+const MAC_CONTEXT_SIZE: usize = 148;
+
+fn blank() -> Network {
+    Network {
+        ssid: Vec::new(), bssid: [0; 6], channel: 1, dbm: 0, security: crate::wlan::Security::Open, rsn: Vec::new(), rates: Vec::new(),
+        interval: 100, features: 0, protect: false, dtim: (0, 1), clock: 0, heard: 0,
     }
 }

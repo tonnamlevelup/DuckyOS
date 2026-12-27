@@ -304,6 +304,7 @@ pub struct UdpPacket {
 
 pub struct Stack {
     nic: Nic,
+    spare: Option<Nic>, // เครื่องที่มีทั้งสายแลนและ Wi-Fi: ตัวที่ไม่ได้ใช้อยู่
     mac: [u8; 6],
     pub ip: Ip,
     pub netmask: Ip,
@@ -340,6 +341,7 @@ pub enum Status {
     NoCard,    // ไม่มีการ์ดแลนที่เรารู้จัก
     Disabled,  // ผู้ใช้กด Disconnect
     NoCable,   // การ์ดบอกว่าไม่มีสัญญาณ (สายแลนไม่ได้เสียบ)
+    NoWifi,    // ยังไม่ได้ต่อ Wi-Fi
     NoAddress, // กำลังขอ IP (DHCP)
     Ready,     // ใช้เน็ตได้
 }
@@ -351,6 +353,7 @@ impl Status {
             Status::NoCard => "no network card",
             Status::Disabled => "disconnected",
             Status::NoCable => "cable unplugged",
+            Status::NoWifi => "Wi-Fi not connected",
             Status::NoAddress => "connecting...",
             Status::Ready => "connected",
         }
@@ -1145,7 +1148,10 @@ fn wait_for<T>(timeout: u64, mut check: impl FnMut(&mut Stack) -> Option<T>) -> 
 
 // งานระบบ "net": เปิดการ์ด ขอ IP แล้วคอยรับข้อมูลไปตลอด
 pub fn run() -> String {
-    let Some(nic) = Nic::init() else {
+    let wired = if crate::wifi::FAKE { None } else { Nic::wired() };
+    let wireless = crate::wifi::available().then_some(Nic::Wifi);
+    let (nic, spare) = if wired.is_some() { (wired, wireless) } else { (wireless, None) };
+    let Some(nic) = nic else {
         set_status(Status::NoCard);
         serial_println!("net: no supported network card (RTL8139, RTL8111/8168, Intel e1000)");
         return String::from("no network card");
@@ -1155,6 +1161,7 @@ pub fn run() -> String {
     serial_println!("net: {} found, MAC {}", card, Mac(mac));
     *NET.lock() = Some(Stack {
         nic,
+        spare,
         mac,
         ip: Ip::ZERO,
         netmask: Ip::ZERO,
@@ -1185,18 +1192,30 @@ pub fn run() -> String {
     let mut next_dhcp = 0; // มีแต่ IPv6: ลองขอ IPv4 ใหม่เมื่อไร
     loop {
         // เช็กสาย + ปุ่ม Connect/Disconnect ทุกรอบ (สถานะเปลี่ยนได้ตลอดเวลา)
-        let link = with_stack(|s| {
+        let (link, wifi, changed) = with_stack(|s| {
+            // สายแลนมาก่อนเสมอ ไม่ได้เสียบค่อยใช้ Wi-Fi
+            let up = |n: &Option<Nic>| n.as_ref().is_some_and(|n| n.link_up());
+            let changed = up(&s.spare) && (matches!(s.nic, Nic::Wifi) || !s.nic.link_up());
+            if let Some(other) = s.spare.as_mut().filter(|_| changed) {
+                core::mem::swap(&mut s.nic, other);
+                s.card = s.nic.name();
+            }
+            s.mac = s.nic.mac(); // MAC ของการ์ด Wi-Fi รู้หลังเปิดการ์ด
             s.link = s.nic.link_up();
-            s.link
+            (s.link, matches!(s.nic, Nic::Wifi), changed)
         })
-        .unwrap_or(false);
+        .unwrap_or((false, false, false));
+        if changed && status() == Status::Ready {
+            forget_address();
+            set_status(Status::NoAddress);
+        }
         let wanted = enabled();
         if !wanted || !link {
-            let new = if !wanted { Status::Disabled } else { Status::NoCable };
+            let new = if !wanted { Status::Disabled } else if wifi { Status::NoWifi } else { Status::NoCable };
             let old = status();
             if old != new {
                 if old == Status::Ready {
-                    event(String::from(if !wanted { "Network disconnected" } else { "Network cable unplugged" }));
+                    event(String::from(if !wanted { "Network disconnected" } else if wifi { "Wi-Fi disconnected" } else { "Network cable unplugged" }));
                 }
                 forget_address();
                 set_status(new);
@@ -1429,6 +1448,7 @@ pub fn require_ready() -> Result<(), &'static str> {
         Status::NoCard => Err("no network card (in QEMU start with .\\run.ps1, it adds one)"),
         Status::Disabled => Err("the network is disconnected (connect it in Network Settings)"),
         Status::NoCable => Err("the network cable is unplugged"),
+        Status::NoWifi => Err("Wi-Fi is not connected (Settings > Wi-Fi)"),
         Status::Starting | Status::NoAddress => Err("network is not ready yet (waiting for DHCP), try again"),
     }
 }

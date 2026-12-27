@@ -668,6 +668,7 @@ pub struct Desktop {
     right_down: bool,
     wallpaper: usize, // ลำดับใน wallpaper::WALLPAPERS
     downloads: Vec<crate::downloads::Item>, // ที่กำลังโหลดอยู่ (สำเนาไว้วาด)
+    wifi_bars: i32,          // แท่งสัญญาณที่วาดไว้ (0 = ไม่ได้ใช้ Wi-Fi)
     net_status: net::Status, // สถานะเน็ตที่วาดไอคอนไว้ (เปลี่ยนเมื่อไรวาดไอคอนใหม่)
     net_menu_open: bool,
     sound: audio::Info,    // สถานะเสียงที่วาดอยู่ (อ่านจาก audio.rs ใน tick)
@@ -757,6 +758,7 @@ impl Desktop {
             last_title_click: None,
             right_down: false,
             wallpaper: 0,
+            wifi_bars: 0,
             net_status: net::Status::Starting,
             downloads: Vec::new(),
             net_menu_open: false,
@@ -3056,13 +3058,14 @@ impl Desktop {
         // เมนูไอคอนเน็ตเปิดอยู่: คลิกรายการ = ทำตามนั้น, ที่อื่น = ปิดเมนู
         if self.net_menu_open {
             let menu = self.net_menu_rect();
-            let items = self.net_menu_items();
+            let hit = self.net_menu_items().iter().position(|r| r.contains(x, y)).map(|i| self.net_menu_labels()[i]);
             self.net_menu_open = false;
             self.mark_sheet(shadowed(menu).union(self.target_rect(Target::Net)));
-            if items[0].contains(x, y) {
-                net::set_enabled(!net::enabled());
-            } else if items[1].contains(x, y) {
-                self.open_settings(Page::Network);
+            match hit {
+                Some("Network settings") => self.open_settings(Page::Network),
+                Some("Wi-Fi networks") => self.open_settings(Page::Wifi),
+                Some(_) => net::set_enabled(!net::enabled()),
+                None => {}
             }
             if menu.contains(x, y) || self.target_rect(Target::Net).contains(x, y) {
                 return;
@@ -3623,6 +3626,7 @@ impl Desktop {
                 s.wheel(lines);
                 true
             }
+            App::Settings(s) => s.wheel(lines),
             _ => false,
         };
         if moved {
@@ -4259,8 +4263,10 @@ impl Desktop {
 
         // เน็ต: สถานะเปลี่ยน = วาดไอคอนใหม่, มีข่าว = แสดงแจ้งเตือน 4 วินาที
         let status = net::status();
-        if status != self.net_status {
+        let bars = crate::wifi::bars();
+        if status != self.net_status || bars != self.wifi_bars {
             self.net_status = status;
+            self.wifi_bars = bars;
             self.mark_sheet(self.target_rect(Target::Net));
             if self.net_menu_open {
                 self.mark_sheet(shadowed(self.net_menu_rect()));
@@ -5067,9 +5073,11 @@ impl Desktop {
         for i in 0..4 {
             let h = 3 + i * 3;
             let bar = Rect::new(r.x + 7 + i * 4, r.y + r.h - 5 - h, 3, h);
-            c.fill_rect(bar, if ready || i == 0 { color } else { Rgb(90, 92, 100) });
+            // ต่อ Wi-Fi อยู่ = จำนวนแท่งตามความแรงจริง
+            let on = i == 0 || ready && (self.wifi_bars == 0 || i < self.wifi_bars);
+            c.fill_rect(bar, if on { color } else { Rgb(90, 92, 100) });
         }
-        if matches!(self.net_status, net::Status::NoCard | net::Status::NoCable | net::Status::Disabled) {
+        if matches!(self.net_status, net::Status::NoCard | net::Status::NoCable | net::Status::NoWifi | net::Status::Disabled) {
             c.draw_char(r.x + 20, r.y + 2, b'x', color, None);
         }
     }
@@ -5244,14 +5252,23 @@ impl Desktop {
 
     fn net_menu_rect(&self) -> Rect {
         let net = self.target_rect(Target::Net);
-        let h = NET_MENU_ACTIONS_TOP + 2 * MENU_ITEM_HEIGHT + 8;
+        let h = NET_MENU_ACTIONS_TOP + self.net_menu_labels().len() as i32 * MENU_ITEM_HEIGHT + 8;
         Rect::new((net.right() - 270).max(0), BAR_H + 6, 270, h)
     }
 
-    fn net_menu_items(&self) -> [Rect; 2] {
+    fn net_menu_labels(&self) -> Vec<&'static str> {
+        let mut out = vec![if net::enabled() { "Disconnect" } else { "Connect" }];
+        if crate::wifi::available() {
+            out.push("Wi-Fi networks");
+        }
+        out.push("Network settings");
+        out
+    }
+
+    fn net_menu_items(&self) -> Vec<Rect> {
         let m = self.net_menu_rect();
         let item = |i: i32| Rect::new(m.x + 4, m.y + NET_MENU_ACTIONS_TOP + i * MENU_ITEM_HEIGHT, m.w - 8, MENU_ITEM_HEIGHT);
-        [item(0), item(1)]
+        (0..self.net_menu_labels().len() as i32).map(item).collect()
     }
 
     fn draw_net_menu(&self, c: &mut Canvas) {
@@ -5261,14 +5278,17 @@ impl Desktop {
         c.fill_circle(menu.x + 18, menu.y + 17, 5, net_color(status));
         c.draw_text(menu.x + 30, menu.y + 9, status.text(), TASKBAR_TEXT.now());
         let detail = match net::info() {
+            Some(i) if status == net::Status::Ready && i.card == "Wi-Fi" => match crate::wifi::info().state {
+                crate::wifi::State::On(name) => alloc::format!("{}  {}", fit_text(&name, 130), i.main_address()),
+                _ => String::from("Wi-Fi"),
+            },
             Some(i) if status == net::Status::Ready => alloc::format!("{}  {}", i.card, i.main_address()),
             Some(i) => String::from(i.card),
-            None => String::from("Wi-Fi is not supported"),
+            None => String::from("No network card found"),
         };
         c.draw_text(menu.x + 14, menu.y + 29, &fit_text(&detail, menu.w - 28), TASKBAR_DIM.now());
         c.fill_rect(Rect::new(menu.x + 8, menu.y + NET_MENU_ACTIONS_TOP - 4, menu.w - 16, 1), PANEL_EDGE.now());
-        let toggle = if net::enabled() { "Disconnect" } else { "Connect" };
-        for (item, label) in self.net_menu_items().iter().zip([toggle, "Network settings"]) {
+        for (item, label) in self.net_menu_items().iter().zip(self.net_menu_labels()) {
             // zip = จับคู่ตัวที่ i ของสองรายการ
             if self.hot == Some(*item) {
                 c.blend_rect(*item, HOVER_DARK.now(), 24);
@@ -6337,7 +6357,7 @@ fn net_color(s: net::Status) -> Rgb {
         net::Status::Ready => Rgb(90, 200, 120),
         net::Status::NoAddress | net::Status::Starting => Rgb(240, 160, 60),
         net::Status::Disabled => Rgb(150, 150, 160),
-        net::Status::NoCable | net::Status::NoCard => Rgb(235, 90, 80),
+        net::Status::NoCable | net::Status::NoCard | net::Status::NoWifi => Rgb(235, 90, 80),
     }
 }
 

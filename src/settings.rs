@@ -8,6 +8,7 @@
 use crate::art::Icon;
 use crate::audio;
 use crate::bluetooth;
+use crate::wifi;
 use crate::display;
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
 use crate::theme::Tone;
@@ -47,6 +48,7 @@ const BAD: Tone = crate::theme::BAD;
 pub enum Page {
     Home, // ตารางไอคอนของทุกหน้า + ช่องค้นหา
     Network,
+    Wifi,
     Sound,
     Bluetooth,
     Display,
@@ -57,12 +59,13 @@ pub enum Page {
     About,
 }
 
-const PAGES: [(Page, &str, Icon, &str); 9] = [
+const PAGES: [(Page, &str, Icon, &str); 10] = [
     // หน้า, ชื่อ, ไอคอน, คำอื่นที่คนอาจพิมพ์ค้น
     (Page::Accounts, "Accounts", Icon::Accounts, "user password login lock"),
     (Page::Display, "Display", Icon::Display, "screen resolution monitor"),
     (Page::Personalization, "Personalization", Icon::Palette, "wallpaper background theme font text dark light animation genie zoom effects open close wobbly drag"),
-    (Page::Network, "Network", Icon::Network, "internet dns ip lan wifi"),
+    (Page::Wifi, "Wi-Fi", Icon::Wifi, "wifi wireless internet network password"),
+    (Page::Network, "Network", Icon::Network, "internet dns ip lan"),
     (Page::Sound, "Sound", Icon::Sound, "volume speaker audio mute"),
     (Page::Bluetooth, "Bluetooth", Icon::Bluetooth, "wireless mouse headphones"),
     (Page::Language, "Keyboard", Icon::Keyboard, "language thai english typing"),
@@ -75,7 +78,7 @@ const BACK: usize = usize::MAX;
 // หน้าที่คำในคำสั่ง `settings NAME` หมายถึง
 pub fn find_page(name: &str) -> Option<Page> {
     let name = name.to_ascii_lowercase();
-    PAGES.iter().find(|p| !name.is_empty() && p.1.to_ascii_lowercase().starts_with(&name)).map(|p| p.0)
+    PAGES.iter().find(|p| !name.is_empty() && p.1.replace('-', "").to_ascii_lowercase().starts_with(&name.replace('-', ""))).map(|p| p.0)
 }
 
 // หน้าที่ตรงกับคำค้น (เมนูแอปของ desktop ใช้)
@@ -106,13 +109,14 @@ enum Kind {
     Encrypt,      // เข้ารหัสทั้งดิสก์
     DiskPassword, // เปลี่ยนรหัสของดิสก์
     Decrypt,
+    Wifi, // รหัสของเครือข่าย
 }
 
-// ฟอร์มในหน้า Accounts และ Storage
+// ฟอร์มในหน้า Accounts, Storage และ Wi-Fi
 struct Form {
     kind: Kind,
     fields: Vec<(&'static str, bool, String)>, // (ป้าย, เป็นรหัสผ่านไหม, ที่พิมพ์)
-    admin: bool,                      // ให้บัญชีใหม่ใช้ sudo ได้
+    admin: bool,                      // ให้บัญชีใหม่ใช้ sudo ได้ (หน้า Wi-Fi: แสดงรหัสที่พิมพ์)
     focus: usize,
 }
 
@@ -134,6 +138,9 @@ pub struct Settings {
     hot: Option<usize>,   // การ์ดที่เมาส์ชี้ (BACK = ปุ่มย้อนกลับ)
     sound: audio::Info,
     bluetooth: bluetooth::Info,
+    wifi: wifi::Info,
+    wifi_top: usize,             // แถวแรกที่แสดง (เลื่อนด้วยล้อเมาส์)
+    joining: Option<wifi::Row>,  // เครือข่ายที่ฟอร์มกำลังถามรหัส
     stage: crate::update::Stage, // การอัปเดตที่วาดอยู่ (หน้า About)
     up: u64, // วินาทีที่เปิดเครื่องมา (หน้า About)
     width: i32,
@@ -161,11 +168,15 @@ impl Settings {
             hot: None,
             sound: audio::info(),
             bluetooth: bluetooth::info(),
+            wifi: wifi::info(),
+            wifi_top: 0,
+            joining: None,
             up: 0,
             width: PIXEL_WIDTH,
             height: PIXEL_HEIGHT,
         };
         s.read_users();
+        s.look_for_wifi();
         s
     }
 
@@ -191,6 +202,7 @@ impl Settings {
         self.message = None;
         self.wallpaper = wallpaper::load();
         self.read_users();
+        self.look_for_wifi();
     }
 
     // พื้นหลังเปลี่ยนจากที่อื่น (เมนูของไฟล์, Terminal)
@@ -225,6 +237,18 @@ impl Settings {
             let info = bluetooth::info();
             network |= info != self.bluetooth;
             self.bluetooth = info;
+        }
+        if self.page == Page::Wifi && now % 10 < 2 {
+            let info = wifi::info();
+            // รหัสที่ใช้ผิด: ถามใหม่ให้เลย
+            if let Some(ssid) = info.wrong.as_ref().filter(|_| info.wrong != self.wifi.wrong && self.form.is_none()) {
+                if let Some(row) = info.rows.iter().find(|r| r.ssid == *ssid).cloned() {
+                    self.ask_wifi(row);
+                    self.message = Some((false, String::from("That password is not right, try again")));
+                }
+            }
+            network |= info != self.wifi;
+            self.wifi = info;
         }
         if self.page == Page::Storage && now % 20 < 2 {
             let disk = crate::storage::info().map(|d| (d.encrypted, crate::storage::spare(), d.generation));
@@ -586,7 +610,12 @@ impl Settings {
 
     fn field_rect(&self, i: usize) -> Rect {
         let b = self.body();
-        Rect::new(b.x, b.y + 74 + i as i32 * 56, 300, 28)
+        Rect::new(b.x, b.y + 74 + self.form_drop() + i as i32 * 56, 300, 28)
+    }
+
+    // ฟอร์มของ Wi-Fi มีที่ว่างพอ: เว้นใต้หัวข้อ
+    fn form_drop(&self) -> i32 {
+        if self.form.as_ref().is_some_and(|f| f.kind == Kind::Wifi) { 14 } else { 0 }
     }
 
     fn admin_rect(&self) -> Rect {
@@ -594,10 +623,167 @@ impl Settings {
         Rect::new(last.x, last.y - 16, 300, 22)
     }
 
+    // ช่องติ๊กของฟอร์ม (หน้า Wi-Fi: ใต้ช่องสุดท้าย)
+    fn tick_rect(&self) -> Rect {
+        match &self.form {
+            Some(f) if f.kind == Kind::Wifi => {
+                let last = self.field_rect(f.fields.len() - 1);
+                Rect::new(last.x, last.bottom() + 12, 300, 22)
+            }
+            _ => self.admin_rect(),
+        }
+    }
+
     // ปุ่มของฟอร์ม: 0 = ตกลง, 1 = ยกเลิก
     fn form_button(&self, i: usize) -> Rect {
         let b = self.body();
-        Rect::new(b.x + 320 + 0 * i as i32, b.y + 74 + i as i32 * 40, 120, 30)
+        Rect::new(b.x + 320 + 0 * i as i32, b.y + 74 + self.form_drop() + i as i32 * 40, 120, 30)
+    }
+
+    // ---------- Wi-Fi ----------
+
+    fn look_for_wifi(&mut self) {
+        self.joining = None;
+        self.wifi_top = 0;
+        if self.page == Page::Wifi && wifi::available() {
+            self.wifi = wifi::info();
+            if !self.wifi.searching {
+                wifi::search();
+            }
+        }
+    }
+
+    // ช่องรหัส (เครือข่ายที่ซ่อนชื่อ: ถามชื่อก่อน)
+    fn ask_wifi(&mut self, row: wifi::Row) {
+        let mut fields = alloc::vec![("Password", true, String::new())];
+        if row.ssid.is_empty() {
+            fields.insert(0, ("Network name", false, String::new()));
+        }
+        self.form = Some(Form { kind: Kind::Wifi, fields, admin: false, focus: 0 });
+        self.joining = Some(row);
+        self.message = None;
+    }
+
+    fn wifi_button(&self, i: usize) -> Rect {
+        let b = self.body();
+        Rect::new(b.x + i as i32 * 160, b.y + 64, 150, 30)
+    }
+
+    fn wifi_rows(&self) -> Vec<(Rect, usize)> {
+        let b = self.body();
+        let room = ((b.h - 116) / 40).max(1) as usize;
+        let top = self.wifi_top.min(self.wifi.rows.len().saturating_sub(room));
+        (top..self.wifi.rows.len().min(top + room)).enumerate().map(|(k, i)| (Rect::new(b.x, b.y + 112 + k as i32 * 40, b.w, 34), i)).collect()
+    }
+
+    fn wifi_labels(&self, r: &wifi::Row) -> Vec<&'static str> {
+        let known = r.saved.then_some("Forget");
+        let main = match r.security {
+            _ if r.here => Some("Disconnect"),
+            crate::wlan::Security::Open | crate::wlan::Security::Wpa2 => Some("Connect"),
+            _ => None,
+        };
+        main.into_iter().chain(known).collect()
+    }
+
+    pub fn wheel(&mut self, lines: i32) -> bool {
+        if self.page != Page::Wifi || self.form.is_some() {
+            return false;
+        }
+        let room = self.wifi_rows().len();
+        let last = self.wifi.rows.len().saturating_sub(room) as i32;
+        let top = (self.wifi_top as i32 + lines.signum()).clamp(0, last) as usize;
+        core::mem::replace(&mut self.wifi_top, top) != top
+    }
+
+    fn click_wifi(&mut self, x: i32, y: i32) {
+        if self.form.is_some() {
+            return self.click_form(x, y);
+        }
+        if !wifi::available() {
+            return;
+        }
+        if self.wifi_button(0).contains(x, y) {
+            if !self.wifi.searching {
+                wifi::search();
+            }
+            return;
+        }
+        let busy = matches!(self.wifi.state, wifi::State::Connecting(_));
+        for (r, i) in self.wifi_rows() {
+            let Some(row) = self.wifi.rows.get(i).cloned() else { continue };
+            let labels = self.wifi_labels(&row);
+            let Some(k) = (0..labels.len()).find(|&k| blue_button(r, k).contains(x, y)) else { continue };
+            match labels[k] {
+                "Disconnect" => wifi::disconnect(),
+                "Forget" => wifi::forget(&row.ssid),
+                "Connect" if busy => {}
+                "Connect" => {
+                    let wrong = self.wifi.wrong.as_ref() == Some(&row.ssid);
+                    if row.security == crate::wlan::Security::Open || row.saved && !wrong {
+                        wifi::connect(&row.ssid, None, None);
+                    } else {
+                        self.ask_wifi(row);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+    }
+
+    fn draw_wifi(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
+        if !wifi::available() {
+            c.draw_text(b.x, b.y + 44, "This computer has no Wi-Fi card that DuckyOS knows (Intel 8265)", DIM.now());
+            return;
+        }
+        if self.form.is_some() {
+            self.draw_form(c, x, y, b);
+            self.draw_message(c, Rect::new(b.x, b.y, b.w, self.tick_rect().bottom() - self.body().y + 34));
+            return;
+        }
+        let s = &self.wifi;
+        let (text, color) = match (&s.state, &s.message) {
+            (wifi::State::Connecting(name), _) => (format!("Connecting to {}...", name), TEXT.now()),
+            (wifi::State::On(name), _) => (format!("Connected to {}", name), GOOD.now()),
+            (_, Some((false, why))) => (why.clone(), BAD.now()),
+            _ => (String::from("Not connected"), DIM.now()),
+        };
+        c.draw_text(b.x, b.y + 38, &crate::desktop::fit_text(&text, b.w), color);
+        let r = self.wifi_button(0);
+        button(c, Rect::new(r.x + x, r.y + y, r.w, r.h), if s.searching { "Searching..." } else { "Search again" }, false);
+        if s.rows.is_empty() {
+            let text = if s.searching { "Listening for networks (the first time takes a few seconds)" } else { "No network heard yet" };
+            c.draw_text(b.x, b.y + 118, text, DIM.now());
+        }
+        for (r, i) in self.wifi_rows() {
+            let (r, row) = (Rect::new(r.x + x, r.y + y, r.w, r.h), &s.rows[i]);
+            if row.here {
+                c.blend_round(Rect::new(r.x - 8, r.y - 3, r.w + 16, r.h + 6), 8, SELECT.now(), 255);
+            }
+            let bars = wifi::bars_of(row.dbm);
+            for bar in 0..4 {
+                let h = 6 + bar * 5;
+                c.fill_rect(Rect::new(r.x + 2 + bar * 6, r.y + 28 - h, 4, h), if bar < bars { GOOD.now() } else { LINE.now() });
+            }
+            let name = if row.ssid.is_empty() { "Hidden network" } else { &row.name };
+            let w = c.draw_text(r.x + 38, r.y + 1, &crate::desktop::fit_text(name, r.w - 260), TEXT.now());
+            if row.security != crate::wlan::Security::Open {
+                draw_lock(c, r.x + 38 + w + 9, r.y + 3, DIM.now());
+            }
+            let kind = match row.security {
+                crate::wlan::Security::Open => "Open, anyone can read what is sent",
+                crate::wlan::Security::Wpa2 => "WPA2",
+                crate::wlan::Security::Wpa3 => "WPA3 only (not supported yet)",
+                crate::wlan::Security::Old => "Old encryption, not safe",
+                crate::wlan::Security::Company => "Needs a user name (not supported yet)",
+            };
+            let band = if row.channel > 14 { "5 GHz" } else { "2.4 GHz" };
+            c.draw_text(r.x + 38, r.y + 18, &format!("{}, {}{}", band, kind, if row.saved { ", saved" } else { "" }), DIM.now());
+            for (k, label) in self.wifi_labels(row).into_iter().enumerate() {
+                button(c, blue_button(Rect::new(r.x, r.y + 3, r.w, r.h), k), label, false);
+            }
+        }
     }
 
     // ---------- เมาส์และแป้นพิมพ์ ----------
@@ -636,6 +822,7 @@ impl Settings {
             Page::Bluetooth => {
                 self.click_bluetooth(x, y);
             }
+            Page::Wifi => self.click_wifi(x, y),
             Page::Personalization => {
                 if let Some(i) = (0..=CUSTOM).find(|&i| self.paper_rect(i).contains(x, y)) {
                     // ช่องรูปของตัวเอง: ยังไม่มีรูป หรือใช้อยู่แล้ว (= อยากเปลี่ยน) ไปเลือกไฟล์
@@ -831,8 +1018,8 @@ impl Settings {
         } else if self.form_button(1).contains(x, y) {
             self.form = None;
             self.message = None;
-        } else if self.admin_rect().contains(x, y) {
-            if let Some(f) = self.form.as_mut().filter(|f| f.kind == Kind::AddAccount) {
+        } else if self.tick_rect().contains(x, y) {
+            if let Some(f) = self.form.as_mut().filter(|f| matches!(f.kind, Kind::AddAccount | Kind::Wifi)) {
                 f.admin = !f.admin;
             }
         }
@@ -858,7 +1045,8 @@ impl Settings {
                 }
                 Key::Char(c) if !c.is_control() => {
                     let (_, secret, text) = &mut form.fields[form.focus];
-                    if text.len() + c.len_utf8() <= if *secret { users::MAX_PASSWORD } else { 16 } {
+                    let most = if *secret { users::MAX_PASSWORD } else if form.kind == Kind::Wifi { 32 } else { 16 };
+                    if text.len() + c.len_utf8() <= most {
                         text.push(c);
                     }
                 }
@@ -905,6 +1093,25 @@ impl Settings {
     }
 
     fn submit(&mut self) {
+        if let Some(form) = self.form.as_ref().filter(|f| f.kind == Kind::Wifi) {
+            let Some(row) = &self.joining else { return };
+            let password = form.fields.last().map(|f| f.2.clone()).unwrap_or_default();
+            let hidden = row.ssid.is_empty();
+            let name = if hidden { form.fields[0].2.as_bytes() } else { &row.ssid[..] };
+            if name.is_empty() {
+                self.message = Some((false, String::from("Type the name of the hidden network")));
+                return;
+            }
+            if let Err(why) = wifi::check_password(&password) {
+                self.message = Some((false, String::from(why)));
+                return;
+            }
+            wifi::connect(name, hidden.then_some(row.bssid), Some(password));
+            self.form = None;
+            self.joining = None;
+            self.message = None;
+            return;
+        }
         let (Some(form), Some(user)) = (&mut self.form, &self.user) else { return };
         let texts: Vec<String> = form.fields.iter().map(|f| f.2.clone()).collect();
         let admin = form.admin;
@@ -912,7 +1119,7 @@ impl Settings {
         let (first, second) = match form.kind {
             Kind::AddAccount | Kind::DiskPassword => (1, 2),
             Kind::Encrypt => (0, 1),
-            Kind::Decrypt => (0, 0),
+            Kind::Decrypt | Kind::Wifi => (0, 0),
             Kind::MyPassword => (texts.len() - 2, texts.len() - 1),
         };
         if texts[first] != texts[second] {
@@ -962,6 +1169,7 @@ impl Settings {
         match self.page {
             Page::Sound => self.draw_sound(c, x, y, b),
             Page::Bluetooth => self.draw_bluetooth(c, x, y, b),
+            Page::Wifi => self.draw_wifi(c, x, y, b),
             Page::Display => self.draw_display(c, x, y, b),
             Page::Personalization => {
                 self.draw_papers(c, x, y, b);
@@ -1166,7 +1374,10 @@ impl Settings {
         let at = |r: Rect| Rect::new(r.x + x, r.y + y, r.w, r.h);
         let busy = self.waiting.is_some();
         if let Some(form) = &self.form {
+            let wifi = form.kind == Kind::Wifi;
+            let network = self.joining.as_ref().filter(|r| !r.ssid.is_empty()).map_or(String::from("Join a hidden network"), |r| format!("Password for {}", r.name));
             c.draw_text(b.x, b.y + 38, match form.kind {
+                Kind::Wifi => &network,
                 Kind::AddAccount => "Add an account",
                 Kind::MyPassword => "Change your password",
                 Kind::Encrypt => "Encrypt the whole disk (you can keep working)",
@@ -1176,20 +1387,20 @@ impl Settings {
             for (i, (label, secret, text)) in form.fields.iter().enumerate() {
                 let r = at(self.field_rect(i));
                 c.draw_text(r.x, r.y - 18, label, DIM.now());
-                let shown = if *secret { "*".repeat(text.chars().count().min(34)) } else { text.clone() };
+                let shown = if *secret && !(wifi && form.admin) { "*".repeat(text.chars().count().min(34)) } else { text.clone() };
                 field(c, r, &shown, form.focus == i && !busy);
             }
-            if form.kind == Kind::AddAccount {
-                let r = at(self.admin_rect());
+            if form.kind == Kind::AddAccount || wifi {
+                let r = at(self.tick_rect());
                 let square = Rect::new(r.x, r.y + 3, 16, 16);
                 c.fill_rect(square, if form.admin { ACCENT } else { crate::theme::FIELD.now() });
                 c.stroke_rect(square, ACCENT);
                 if form.admin {
                     c.draw_char(square.x + 4, square.y, b'x', WHITE, None);
                 }
-                c.draw_text(r.x + 24, r.y + 3, "Administrator (can use sudo)", TEXT.now());
+                c.draw_text(r.x + 24, r.y + 3, if wifi { "Show the password" } else { "Administrator (can use sudo)" }, TEXT.now());
             }
-            button(c, at(self.form_button(0)), if busy { "Working..." } else { "Save" }, !busy);
+            button(c, at(self.form_button(0)), if busy { "Working..." } else if wifi { "Connect" } else { "Save" }, !busy);
             button(c, at(self.form_button(1)), "Cancel", false);
         }
     }
@@ -1242,6 +1453,14 @@ enum BlueRow {
     Title(&'static str),
     Mine(usize), // ลำดับใน Info.mine
     Near(usize), // ลำดับใน Info.devices
+}
+
+// แม่กุญแจเล็ก ๆ หลังชื่อเครือข่ายที่มีรหัส
+fn draw_lock(c: &mut Canvas, x: i32, y: i32, color: Rgb) {
+    c.fill_rect(Rect::new(x, y + 5, 9, 7), color);
+    c.fill_rect(Rect::new(x + 1, y + 1, 2, 4), color);
+    c.fill_rect(Rect::new(x + 6, y + 1, 2, 4), color);
+    c.fill_rect(Rect::new(x + 2, y, 5, 2), color);
 }
 
 fn blue_button(row: Rect, k: usize) -> Rect {

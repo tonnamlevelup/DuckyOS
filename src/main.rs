@@ -118,6 +118,8 @@ mod bluetooth;
 mod bootlog;
 mod iwl;
 mod wifi;
+mod wifi_fake;
+mod wlan;
 mod bt_crypto;
 mod bt_hid;
 mod bt_host;
@@ -247,6 +249,10 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     tasks::spawn("keeper", false, || vm::keeper());
     // งานระบบ "net": หาการ์ดแลน ขอ IP (DHCP) แล้วคอยรับข้อมูลจากเครือข่ายไปตลอด
     tasks::spawn("net", false, net::run);
+    // งานระบบ "wifi": ค้นหา เข้าร่วม และต่อกลับเอง (เฉพาะเครื่องที่มีการ์ดที่รู้จัก)
+    if wifi::available() {
+        tasks::spawn("wifi", false, wifi::run);
+    }
     // งานระบบ "audio": หาการ์ดเสียงแล้วคอยผสมเสียงของทุกโปรแกรมส่งให้การ์ด
     // release = ไม่มีใครรอผล: ถ้าไม่มีการ์ด งานจบแล้วหายไปจากรายการเอง
     if let Some(task) = tasks::spawn("audio", false, audio::run) {

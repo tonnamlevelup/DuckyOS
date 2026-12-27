@@ -184,10 +184,10 @@ impl NetSettings {
             None => {
                 row(c, 0, "Card", "none found");
                 c.draw_text(x + 12, y + 80, "Supported: Realtek RTL8139, RTL8111/8168, Intel e1000", DIM.now());
-                c.draw_text(x + 12, y + 100, "(Wi-Fi is not supported - use a network cable)", DIM.now());
+                c.draw_text(x + 12, y + 100, "Wi-Fi: Intel Wireless-AC 8265", DIM.now());
             }
             Some(i) => {
-                row(c, 0, "Card", &format!("{} ({})", i.card, if i.link { "cable connected" } else { "cable unplugged" }));
+                row(c, 0, "Card", &card_line(i));
                 row(c, 1, "MAC address", &format!("{}", i.mac));
                 let ready = self.status == Status::Ready;
                 let or_dash = |ip: Ip| if ready { format!("{}", ip) } else { String::from("-") };
@@ -271,12 +271,23 @@ impl NetSettings {
     }
 }
 
+fn card_line(i: &net::Info) -> String {
+    if i.card != "Wi-Fi" {
+        return format!("{} ({})", i.card, if i.link { "cable connected" } else { "cable unplugged" });
+    }
+    match crate::wifi::info().state {
+        crate::wifi::State::On(name) => format!("Wi-Fi ({})", crate::desktop::fit_text(&name, 200)),
+        _ => String::from("Wi-Fi (not connected)"),
+    }
+}
+
 fn status_look(s: Status) -> (Rgb, &'static str) {
     match s {
         Status::Ready => (GREEN.now(), "Connected"),
         Status::NoAddress | Status::Starting => (ORANGE.now(), "Connecting..."),
         Status::Disabled => (DIM.now(), "Disconnected"),
         Status::NoCable => (RED.now(), "Cable unplugged"),
+        Status::NoWifi => (DIM.now(), "Wi-Fi not connected"),
         Status::NoCard => (RED.now(), "No network card"),
     }
 }

@@ -14,10 +14,11 @@ pub enum Nic {
     Rtl8139(Rtl8139),
     Rtl8168(Rtl8168),
     E1000(E1000),
+    Wifi, // ของจริงอยู่กับงาน "wifi" (wifi.rs)
 }
 
 impl Nic {
-    pub fn init() -> Option<Nic> {
+    pub fn wired() -> Option<Nic> {
         // ลองตัวที่พบบ่อยในเครื่องจริงก่อน แล้วค่อยตัวที่ใช้ในเครื่องจำลอง
         if let Some(n) = Rtl8168::init() {
             return Some(Nic::Rtl8168(n));
@@ -34,6 +35,7 @@ impl Nic {
             Nic::Rtl8168(n) if n.device_id == 0x8136 => "Realtek RTL810x",
             Nic::Rtl8168(_) => "Realtek RTL8111/8168",
             Nic::E1000(_) => "Intel e1000",
+            Nic::Wifi => "Wi-Fi",
         }
     }
 
@@ -42,6 +44,7 @@ impl Nic {
             Nic::Rtl8139(n) => n.mac,
             Nic::Rtl8168(n) => n.mac,
             Nic::E1000(n) => n.mac,
+            Nic::Wifi => crate::wifi::mac(),
         }
     }
 
@@ -50,6 +53,7 @@ impl Nic {
             Nic::Rtl8139(n) => n.link_up(),
             Nic::Rtl8168(n) => n.link_up(),
             Nic::E1000(n) => n.link_up(),
+            Nic::Wifi => crate::wifi::online(),
         }
     }
 
@@ -58,6 +62,7 @@ impl Nic {
             Nic::Rtl8139(n) => n.send(frame),
             Nic::Rtl8168(n) => n.send(frame),
             Nic::E1000(n) => n.send(frame),
+            Nic::Wifi => crate::wifi::send(frame),
         }
     }
 
@@ -67,6 +72,7 @@ impl Nic {
             Nic::Rtl8139(n) => n.receive(out),
             Nic::Rtl8168(n) => n.receive(out),
             Nic::E1000(n) => n.receive(out),
+            Nic::Wifi => crate::wifi::receive(out),
         }
     }
 }

@@ -242,8 +242,14 @@ OS แนว Unix เขียนด้วย Rust ทำเพื่อเร�
 - `src/rtc.rs` — อ่านวันเวลาจาก CMOS RTC (BCD, 12/24 ชม.) วันในสัปดาห์คำนวณเอง
 - `src/strbuf.rs` — `StrBuf<N>` (Clone + Copy) ข้อความความยาวคงที่ ยังใช้ในที่ที่ห้ามแตะ heap (panic handler) และที่วาดจอ (เหลือแค่ new/as_str/push_str/push)
 - `src/spin.rs` — `SpinLock<T>` (AtomicBool + UnsafeCell, guard ปลดล็อกใน Drop) + `try_lock` ไม่ปิด interrupt ตอนล็อก ระหว่างรอเรียก `tasks::relax()` (yield ถ้า interrupt เปิด): กฎคือ interrupt handler ห้ามใช้ SpinLock (ยกเว้น panic ที่ใช้ try_lock) และงานที่ถูก kill/crash ขณะถือกุญแจจะทำให้กุญแจค้าง (จึงหยุดแบบให้งานจบเอง)
-- **Wi-Fi ขั้นที่ 1 (2026-12-27, ยังไม่เคยลองกับการ์ดจริง)**: `src/iwl.rs` = Intel 8265 (Dell Latitude 7480 ของผู้ใช้): ปลุกการ์ด โหลด firmware ค้นหา | `src/wifi.rs` = อ่าน beacon, คำสั่ง `wifi scan`, `wifi log` | firmware **ห้ามอยู่ใน repo**: อยู่ที่ `../dl/iwlwifi-8265/` ใส่แผ่นบูตด้วยพารามิเตอร์ที่ 4 ของ mkuefi.py ตัวบูตส่งมาเป็น module | อ้างอิง: OpenBSD iwm(4) ใน `../dl/openbsd-iwm/` (ข้อความลิขสิทธิ์ใน third_party/intel-wifi/README.md) | ทุกค่าจากอากาศต้องตรวจความยาวก่อนใช้
-  - ยังไม่มี: เชื่อมต่อ, WPA2, ต่อเข้าชั้น `nic`, หน้าเลือกเครือข่ายใน Settings
+- **Wi-Fi (2026-12-27, ผู้ใช้สั่ง "กดเชื่อมต่อได้เลยระบบสมบูรณ์")**: Intel 8265 ใน Dell Latitude 7480 | ค้นหาใช้ได้จริงบน Dell แล้ว, **เชื่อมต่อยังไม่เคยลองกับการ์ดจริง** (ผ่านเฉพาะกับเราเตอร์จำลอง)
+  - `src/wlan.rs` = ภาษา 802.11 + WPA2 (ไม่พึ่งเคอร์เนล) | `src/iwl.rs` = ไดรเวอร์การ์ด | `src/wifi.rs` = งาน "wifi" คนเดียวที่สั่งการ์ด: คำขอเข้าทาง `REQUESTS` ผลออกทาง `INFO`, จำกุญแจ (ไม่ใช่รหัสผ่าน) ใน `/etc/wifi.cfg` (600), หลุดแล้วต่อเอง | `Nic::Wifi` = หน้าตาแบบการ์ดแลน, สายแลนมาก่อน Wi-Fi เสมอ (`Stack.spare`)
+  - หน้าจอ: Settings > Wi-Fi, เมนูเน็ตบนแถบ > Wi-Fi networks, คำสั่ง `wifi scan|connect NAME|disconnect|forget NAME|log`
+  - **ความปลอดภัย ห้ามผ่อน**: ทุกค่าจากอากาศตรวจความยาวก่อน, รหัส/กุญแจห้ามออก log/serial, ห้ามติดตั้งกุญแจเดิมซ้ำ (KRACK), เฟรมไม่เข้ารหัส/ถูกแบ่ง/รวมมา = ทิ้ง, RSN ในข้อความที่ 3 ต้องตรงกับ beacon, ไม่ต่อเครือข่ายแบบเก่า (WEP/TKIP)
+  - เข้ารหัสด้วย CPU ทั้งขาเข้าและออก (การ์ดไม่รู้กุญแจ) | ความเร็วแบบ 802.11a/g ไม่เกิน 54 Mbps: ยังไม่มี 802.11n/ac, WPA3, 802.1X, roaming, ประหยัดไฟ
+  - firmware **ห้ามอยู่ใน repo**: อยู่ที่ `../dl/iwlwifi-8265/` ใส่แผ่นบูตด้วยพารามิเตอร์ที่ 4 ของ mkuefi.py ตัวบูตส่งมาเป็น module | อ้างอิง: OpenBSD iwm(4) ใน `../dl/openbsd-iwm/` (ลิขสิทธิ์ใน third_party/intel-wifi/README.md) บิต ofdm ของ `mac_context` เรียงแบบติดกัน (ของ OpenBSD มีช่องเว้น)
+  - ทดสอบ: `cd tools/wifitest; cargo run --release; python ap.py` (เราเตอร์ที่เขียนแยกด้วย Python + AES ของ Windows) | ทั้งระบบใน QEMU: build ด้วย env `MYOS_FAKE_WIFI=1` = `src/wifi_fake.rs` (รหัสของ "Duck Pond" คือ `quack quack`), `wifi test 1|2|3|4` = ถูกตัด / เปลี่ยนกุญแจกลุ่ม / เงียบ / การ์ดพัง
+- **ไดรฟ์ USB ที่ตื่นช้า (2026-12-27)**: ตอนบูตไม่เจอดิสก์ของเรา = `storage::mount` รอดูช่อง USB ซ้ำถึง ~4 วินาที (`usb::look_again`) ก่อนจะ format ดิสก์ว่างหรือใช้ RAM | ทดสอบ: build ด้วย env `MYOS_SLOW_USB=1`
 - `src/bootlog.rs` — ข้อความ serial ตอนบูตขึ้นจอด้วย (เฉพาะเมื่อตัวบูตส่งตัวเลือก "log": ตัวบูต UEFI ส่งเสมอ) จน `bootlog::stop()` | ห้ามใช้ heap/กุญแจในนี้ | IDT ตั้งตั้งแต่หลัง heap: ไดรเวอร์ที่พังตอนบูตจะขึ้น panic บนจอ
 - **เครื่องที่ไม่มี PIT (2026-12-27)**: ไม่มี tick ใน 0.1 วินาที → `apic::be_the_clock()` (วัดกับ RTC) | ทดสอบ: build ด้วย env `MYOS_NOPIT=1`
 - `src/serial.rs` — `serial_print!`/`serial_println!` ออก COM1 0x3F8 (มีกุญแจกันข้อความปนกัน) | **ห้ามผ่อน**: ห้ามส่งแป้นที่พิมพ์ รหัสผ่าน กุญแจ หรือเนื้อหาไฟล์ออกทางนี้ (เคยส่งทุกตัวที่พิมพ์รวมรหัสผ่านจนถึง 2026-12-26) | ทดสอบว่าแป้นถึง OS ให้ดูจากภาพหน้าจอ
@@ -484,4 +490,4 @@ QEMU: `sendkey alt-tab 4000` แล้ว screendump ระหว่างกด
 - ⏭ แผนต่อจากนี้ (ผู้ใช้ขอ "support ทุกอย่าง แทน Windows"): QuickJS (MIT, ต้องการ libc เพิ่มนิดหน่อย) → syscall เครือข่าย (socket) + หน้าต่าง/framebuffer ให้โปรแกรม user → NetSurf (GPL ต้องตรวจก่อน) ให้ Browser เดิมเก่งขึ้นโดยไม่ต้องมีเครื่องช่วย, MicroPython, TinyCC (คอมไพล์ C บน OS เอง)
 - ⏭ ถัดไป (ทางเลือก): ลองเครื่องจริงด้วย os-uefi.img แล้วแก้ตามผล (RTL8168, xHCI, เสียง), NVMe, ฟอร์มในเว็บ, CSS ขนาด/กล่อง, syscall เพิ่ม (เปิดหน้าต่างจาก user program, fork/exec), เสียงผ่านการ์ดเสียง (HDA)
 - เน็ตยังไม่รองรับ: interrupt ของการ์ดแลน (ใช้ polling), TCP แบบรับข้ามลำดับ, ฟอร์ม/JavaScript/CSS เรื่องตำแหน่ง/ขนาด/ฟอนต์/GIF/WebP/SVG, ตัวอักษรนอก CP437 + ไทย (จีน/ญี่ปุ่นขึ้นเป็น ?)
-- ยังไม่รองรับ: Wi-Fi, NTFS
+- ยังไม่รองรับ: NTFS

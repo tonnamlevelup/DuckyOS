@@ -494,7 +494,8 @@ impl Xhci {
                 delay_ms(20);
             }
             set_reg(address, (reg(address) & PORT_WRITE_MASK) | PORT_CONNECT_CHANGE);
-            if reg(address) & PORT_CONNECTED != 0 {
+            let known = self.devices.iter().any(|d| d.place.root as usize == port && d.place.hub == 0);
+            if reg(address) & PORT_CONNECTED != 0 && !known && !asleep() {
                 self.open_port(port, false);
             }
         }
@@ -1380,6 +1381,29 @@ pub fn drives() -> Vec<(u32, u64, u64)> {
         }
     }
     out
+}
+
+// ตอนบูตยังไม่เจอดิสก์ของเรา: SSD ที่ต่อ USB บางตัวใช้เวลาเป็นวินาทีหลังรีเซ็ตกว่าจะโผล่ (ของใน QEMU พร้อมทันที)
+// ดูทุกรูอีกครั้งหลังรอ 0.1 วินาที None = เครื่องนี้ไม่มี USB แบบนี้ ไม่ต้องรอ
+pub fn look_again() -> Option<Vec<(u32, u64, u64)>> {
+    let before: Vec<u32> = drives().iter().map(|d| d.0).collect();
+    if CONTROLLERS.lock().is_empty() {
+        return None;
+    }
+    delay_ms(100);
+    SLOW.fetch_add(1, Ordering::Relaxed);
+    for c in CONTROLLERS.lock().iter_mut() {
+        c.scan_ports();
+        c.check_hubs(&mut Vec::new());
+    }
+    Some(drives().into_iter().filter(|d| !before.contains(&d.0)).collect())
+}
+
+// build ทดสอบ MYOS_SLOW_USB=1: แกล้งทำเป็นว่าทุกอย่างบน USB โผล่ช้า 1.5 วินาที
+static SLOW: AtomicU32 = AtomicU32::new(0);
+
+fn asleep() -> bool {
+    option_env!("MYOS_SLOW_USB").is_some() && SLOW.load(Ordering::Relaxed) < 15
 }
 
 pub fn drive_flush(drive: u32) -> bool {

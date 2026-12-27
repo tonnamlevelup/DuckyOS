@@ -597,11 +597,40 @@ fn find_partition(disk: &Disk) -> Option<(u64, u64, u32)> {
 // ไล่ดิสก์ทุกลูก ใช้ลูกแรกที่เป็นของเรา (ext4 ของเรา, แบบเดิม หรือมีพาร์ทิชันของเรา) ไม่มีเลยค่อยใช้ลูกที่ว่างเปล่า
 // ต้องสองรอบ: บูตจาก USB ของเราบนเครื่องที่มี SSD ว่างอยู่ข้างใน ต้องใช้ USB ไม่ใช่ไป format SSD นั้น
 pub fn mount() -> Mounted {
-    let disks = disk::detect_all();
+    let mut disks = disk::detect_all();
+    if let Some(found) = look_through(&disks, false) {
+        return found;
+    }
+    // ยังไม่เจอของเรา: อาจอยู่ในไดรฟ์ USB ที่ตื่นช้า รอก่อน (ไม่เกิน ~4 วินาที) แล้วค่อยคิดเรื่องใช้ดิสก์ว่าง
+    // (ไม่รอ = ไฟล์ทั้งหมดของรอบนั้นอยู่แค่ใน RAM ทั้งที่ดิสก์เสียบอยู่)
+    for round in 0..40 {
+        let Some(new) = crate::usb::look_again() else { break };
+        if round == 0 {
+            serial_println!("disk: not found yet, waiting for slow USB drives");
+        }
+        if new.is_empty() {
+            continue;
+        }
+        let late: Vec<Arc<Disk>> = new.into_iter().map(|(drive, sectors, unit)| disk::add_usb(drive, sectors, unit)).collect();
+        serial_println!("disk: a USB drive came up after {} ms", (round + 1) * 100);
+        if let Some(found) = look_through(&late, false) {
+            return found;
+        }
+        disks.extend(late);
+    }
     if disks.is_empty() {
         return Mounted::Unusable("no disk found");
     }
-    for (disk, may_format) in disks.iter().map(|d| (d, false)).chain(disks.iter().map(|d| (d, true))) {
+    if let Some(found) = look_through(&disks, true) {
+        return found;
+    }
+    let why = "the disk belongs to another system (e.g. Windows), so it is left untouched"; // ไม่มีลูกไหนเป็นของเรา
+    *PROBLEM.lock() = Some(why);
+    Mounted::Unusable(why)
+}
+
+fn look_through(disks: &[Arc<Disk>], may_format: bool) -> Option<Mounted> {
+    for disk in disks {
         let disk = disk.clone();
         let name = disk.name();
         let (start, sectors, place, own) = match find_partition(&disk) {
@@ -616,12 +645,10 @@ pub fn mount() -> Mounted {
             if !matches!(result, Mounted::Unusable(_)) {
                 serial_println!("disk: using {}", place);
             }
-            return result;
+            return Some(result);
         }
     }
-    let why = "the disk belongs to another system (e.g. Windows), so it is left untouched"; // ไม่มีลูกไหนเป็นของเรา
-    *PROBLEM.lock() = Some(why);
-    Mounted::Unusable(why)
+    None
 }
 
 // ใช้ที่เก็บนี้ได้ไหม (None = ของระบบอื่น) own = เป็นพาร์ทิชันชนิดของเรา

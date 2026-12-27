@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 const SIZES: [usize; 5] = [18, 28, 44, 56, 88]; // ตัวสุดท้ายเป็นต้นแบบของไอคอนที่กำลังขยายใน Dock
 const EACH: usize = (18 * 18 + 28 * 28 + 44 * 44 + 56 * 56 + 88 * 88) * 4;
-const COUNT: usize = Icon::DuckInk as usize + 1; // DuckInk = ตัวสุดท้ายใน enum
+const COUNT: usize = Icon::Wifi as usize + 1; // Wifi = ตัวสุดท้ายใน enum
 const FIRST: u32 = 0xE800; // ไอคอนภาพแทนด้วยตัวอักษรช่วงนี้ (ช่วง "ใช้ส่วนตัว" ของ Unicode) ส่งผ่าน (Rgb, char) เดิมได้เลย
 
 // ลำดับต้องตรงกับ tools/art/icons.html
@@ -29,6 +29,7 @@ pub enum Icon {
     Calculator, Calendar, Clock, Zip, Video,
     // โลโก้ของ DuckyOS: บนแผ่นดำ, ตัวเปล่าสีขาว (พื้นมืด), ตัวเปล่าสีเข้ม (พื้นสว่าง)
     Logo, Duck, DuckInk,
+    Wifi,
 }
 
 impl Icon {

@@ -263,6 +263,7 @@ enum Ask {
     Old(String),                 // passwd: รหัสเดิมของชื่อนี้
     New(String),                 // passwd: รหัสใหม่
     Again(String, String),       // passwd: รหัสใหม่อีกครั้ง (ชื่อ, รหัสที่พิมพ์ครั้งแรก)
+    Wifi(String),                // wifi connect: รหัสของเครือข่ายนี้
 }
 
 // งานเบื้องหลังที่คำนวณรหัสผ่านให้ (ช้าโดยตั้งใจ ไม่ทำใน desktop) ผล: ถูก/ผิด
@@ -540,6 +541,7 @@ impl Terminal {
             Ask::Old(_) => String::from("Current password: "),
             Ask::New(_) => String::from("New password: "),
             Ask::Again(..) => String::from("New password again: "),
+            Ask::Wifi(name) => alloc::format!("Wi-Fi password for {}: ", name),
         };
         let _ = write!(self, "{}", text);
         self.ask = Some((ask, String::new()));
@@ -597,6 +599,13 @@ impl Terminal {
     // พิมพ์รหัสเสร็จแล้ว
     fn answer(&mut self, ask: Ask, text: String) {
         match ask {
+            Ask::Wifi(name) => {
+                match crate::wifi::check_password(&text) {
+                    Ok(()) => self.start_job("wifi connect", move || crate::wifi::join(name, Some(text))),
+                    Err(why) => self.error(why),
+                }
+                self.prompt();
+            }
             Ask::New(name) => self.ask(Ask::Again(name, text)),
             Ask::Again(_, first) if first != text => {
                 self.error("passwd: the two passwords are not the same, nothing changed");
@@ -658,7 +667,7 @@ impl Terminal {
             (Ask::Again(name, _), true) => {
                 let _ = writeln!(self, "passwd: password of {} changed", name);
             }
-            (Ask::New(_), _) => {} // ขั้นนี้ไม่ผ่านการตรวจ (รอพิมพ์ซ้ำก่อน)
+            (Ask::New(_) | Ask::Wifi(_), _) => {} // ขั้นนี้ไม่ผ่านการตรวจ (รอพิมพ์ซ้ำก่อน)
             (Ask::Again(..), false) => self.error("passwd: could not save the new password"),
             (_, false) => self.error("wrong password"),
         }
@@ -2259,12 +2268,23 @@ impl Terminal {
                     _ => self.error("usage: beep [HZ 20-20000] [MS]   e.g. beep 440 500"),
                 }
             }
-            "wifi" => match args {
-                "" | "scan" => self.start_job("wifi scan", crate::wifi::scan),
-                "log" => {
+            "wifi" => match args.split_once(' ').map_or((args, ""), |(verb, name)| (verb, name.trim().trim_matches('"'))) {
+                ("connect", name) if !name.is_empty() && crate::wifi::available() => {
+                    let name = String::from(name);
+                    if crate::wifi::needs_password(&name) {
+                        self.ask(Ask::Wifi(name));
+                    } else {
+                        self.start_job("wifi connect", move || crate::wifi::join(name, None));
+                    }
+                }
+                ("disconnect", "") => crate::wifi::disconnect(),
+                ("forget", name) if !name.is_empty() => crate::wifi::forget(name.as_bytes()),
+                ("test", n) if crate::wifi::FAKE => crate::wifi_fake::EVENT.store(n.parse().unwrap_or(0), core::sync::atomic::Ordering::Relaxed),
+                ("" | "scan", "") => self.start_job("wifi scan", crate::wifi::scan),
+                ("log", "") => {
                     let _ = writeln!(self, "{}", crate::wifi::log_text());
                 }
-                _ => self.error("wifi scan | wifi log"),
+                _ => self.error("wifi scan | wifi connect NAME | wifi disconnect | wifi forget NAME | wifi log"),
             },
             "bluetooth" => {
                 let s = crate::bluetooth::info();

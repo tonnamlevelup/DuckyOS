@@ -1,0 +1,123 @@
+// ทดสอบ src/wlan.rs: (1) ค่าตัวอย่างของมาตรฐาน (2) คุยกับเราเตอร์ใน ap.py ซึ่งเขียนแยกกันคนละภาษา ใช้ตัวเข้ารหัสของ Windows
+//   cargo run --release              ตัวอย่างมาตรฐาน + เฟรมมั่ว
+//   python ap.py                     จับมือทั้งชุด (เรียกโปรแกรมนี้เอง)
+extern crate alloc;
+#[path = "../../../src/wlan.rs"]
+#[allow(dead_code)]
+mod wlan;
+use std::io::{BufRead, Write};
+use wlan::*;
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn talk() {
+    let mut station: Option<Station> = None;
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap();
+        let words: Vec<&str> = line.split(' ').collect();
+        let mut out = Output::default();
+        match words[0] {
+            // new OWN BEACON SSID PASSWORD NONCE
+            "new" => {
+                let n = Network::from_beacon(&unhex(words[2]), 6, -50, 0).unwrap();
+                println!("network {:?} ch {} rates {}", n.security, n.channel, hex(&n.rates));
+                let ssid = unhex(words[3]);
+                let master = if words[4] == "-" { None } else { Some(master_key(words[4], &ssid).unwrap()) };
+                station = Some(Station::new(unhex(words[1]).try_into().unwrap(), n, &ssid, master, unhex(words[5]).try_into().unwrap()));
+            }
+            "talk" => out.send.push(station.as_ref().unwrap().ask_to_talk()),
+            "join" => out.send.push(station.as_ref().unwrap().ask_to_join()),
+            "bye" => out.send.push(station.as_ref().unwrap().goodbye()),
+            "in" => station.as_mut().unwrap().input(&unhex(words[1]), &mut out),
+            "out" => match station.as_mut().unwrap().wrap(&unhex(words[1])) {
+                Some(f) => out.send.push(f),
+                None => println!("closed"),
+            },
+            _ => panic!(),
+        }
+        out.send.iter().for_each(|f| println!("send {}", hex(f)));
+        out.deliver.iter().for_each(|f| println!("got {}", hex(f)));
+        out.news.iter().for_each(|n| println!("news {:?}", n));
+        println!(".");
+        std::io::stdout().flush().unwrap();
+    }
+}
+
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("talk") {
+        return talk();
+    }
+    assert!(self_test(), "a known answer is wrong");
+    let k = master_key("ThisIsAPassword", b"ThisIsASSID").unwrap();
+    assert_eq!(hex(&k), "0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721af");
+    assert!(master_key("short", b"x").is_none() && master_key("ไทยไทยไทย", b"x").is_none());
+    // เฟรมมั่ว: ห้าม panic ห้ามได้ข้อมูลหรือกุญแจ
+    let mut seed = 0x1234_5678_9ABC_DEFu64;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let own = [2, 1, 1, 1, 1, 1];
+    let bssid = [2, 9, 9, 9, 9, 9];
+    let mut beacon = vec![0x80, 0, 0, 0, 255, 255, 255, 255, 255, 255];
+    beacon.extend(bssid);
+    beacon.extend(bssid);
+    beacon.extend([0, 0]);
+    beacon.extend([0; 8]);
+    beacon.extend([100, 0, 0x11, 4, 0, 1, b'x', 48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 2, 0, 0]);
+    let mut heard = Vec::new();
+    let start = std::time::Instant::now();
+    let mut rounds = 0u64;
+    while start.elapsed().as_secs() < 5 {
+        let mut b = beacon.clone();
+        for _ in 0..random() % 6 {
+            let at = random() as usize % b.len();
+            b[at] = random() as u8;
+        }
+        b.truncate(b.len() - random() as usize % 8);
+        if let Some(n) = Network::from_beacon(&b, 1, -40, 0) {
+            let _ = n.name();
+            remember(&mut heard, n);
+        }
+        let n = Network::from_beacon(&beacon, 1, -40, 0).unwrap();
+        assert_eq!(n.security, Security::Wpa2);
+        let mut s = Station::new(own, n, b"x", Some(k), [7; 32]);
+        s.joined = random() % 4 != 0;
+        for _ in 0..50 {
+            let mut f: Vec<u8> = (0..random() % 220).map(|_| random() as u8).collect();
+            if f.len() >= 24 {
+                f[0] = [0x08, 0x88, 0x08, 0xB0, 0x10, 0xC0][random() as usize % 6];
+                f[1] = [2, 2, 0x42, 0][random() as usize % 4];
+                f[4..10].copy_from_slice(if random() % 4 == 0 { &[255; 6] } else { &own });
+                f[10..16].copy_from_slice(&bssid);
+                f[22] = 0;
+            }
+            if f.len() > 40 && random() % 2 == 0 {
+                f[24..32].copy_from_slice(&[0xAA, 0xAA, 3, 0, 0, 0, 0x88, 0x8E]);
+                let l = f.len() - 36;
+                f[32..37].copy_from_slice(&[2, 3, 0, l as u8, 2]);
+                if f.len() > 135 {
+                    f[37..39].copy_from_slice(&[[0u8, 0x8A], [0x13, 0xCA], [0x13, 0x82]][random() as usize % 3]);
+                    f[129] = 0;
+                }
+            }
+            let mut out = Output::default();
+            s.input(&f, &mut out);
+            assert!(out.deliver.is_empty() && !out.news.contains(&News::Ready));
+            rounds += 1;
+        }
+    }
+    // ความเร็วของ AES ทางเดียว
+    let mut open = Station::new(own, Network::from_beacon(&beacon, 1, -40, 0).unwrap(), b"x", None, [0; 32]);
+    open.ready = true;
+    assert!(open.wrap(&[0; 1514]).is_some());
+    println!("known answers OK, {} random frames OK, {} networks", rounds, heard.len());
+}
