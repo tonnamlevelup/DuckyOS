@@ -23,12 +23,43 @@ macro_rules! serial_println {
 // struct ที่ไม่มีข้อมูลข้างในเลย มีไว้ให้ใช้ระบบจัดรูปแบบข้อความ (fmt::Write) ของ Rust
 struct SerialWriter;
 
+// 64 KB ล่าสุดของข้อความพวกนี้ ให้คำสั่ง dmesg แสดง (เครื่องจริงไม่มีสาย serial ให้อ่าน)
+const KEEP: usize = 64 << 10;
+struct Book {
+    text: [u8; KEEP],
+    written: usize,
+}
+static BOOK: crate::spin::SpinLock<Book> = crate::spin::SpinLock::new(Book { text: [0; KEEP], written: 0 });
+
+pub fn book() -> alloc::string::String {
+    let mut out = alloc::vec::Vec::with_capacity(KEEP); // จองก่อนถือกุญแจ: heap อาจพิมพ์ข้อความเองตอน RAM น้อย
+    {
+        let book = BOOK.lock();
+        let start = book.written.saturating_sub(KEEP);
+        for i in start..book.written {
+            out.push(book.text[i % KEEP]);
+        }
+        if start > 0 {
+            let line = out.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1); // บรรทัดแรกถูกทับไปครึ่งหนึ่ง
+            out.drain(..line);
+        }
+    }
+    alloc::string::String::from_utf8_lossy(&out).chars().filter(|&c| c == '\n' || !c.is_control()).collect()
+}
+
 impl Write for SerialWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for byte in s.bytes() {
             outb(COM1, byte);
         }
         crate::bootlog::write(s);
+        if let Some(mut book) = BOOK.try_lock() {
+            for byte in s.bytes() {
+                let at = book.written % KEEP;
+                book.text[at] = byte;
+                book.written += 1;
+            }
+        }
         Ok(())
     }
 }

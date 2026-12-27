@@ -30,6 +30,7 @@ type Answer = Arc<SpinLock<Option<Result<User, String>>>>;
 pub struct Login {
     locked: bool,         // true = ดิสก์เข้ารหัสไว้ ถามรหัสดิสก์ก่อน (ยังไม่รู้ด้วยซ้ำว่ามีบัญชีใครบ้าง)
     setup: bool,          // true = ยังไม่มีบัญชี ให้สร้าง
+    saved: bool,          // มีดิสก์เก็บไฟล์ (ไม่มี = ทุกอย่างหายตอนปิดเครื่อง ต้องบอกก่อนสร้างบัญชี)
     users: Vec<User>,     // บัญชีคนจริงในเครื่อง
     chosen: usize,
     fields: [String; 3],  // ชื่อ, รหัส, รหัสอีกครั้ง (หน้าล็อกอินใช้แค่ช่องรหัส)
@@ -47,6 +48,7 @@ impl Login {
         Login {
             locked,
             setup,
+            saved: crate::storage::info().is_some(),
             users: users::all().into_iter().filter(|u| u.uid >= 1000 && u.uid < 60000).collect(),
             chosen: 0,
             fields: [const { String::new() }; 3],
@@ -242,7 +244,11 @@ impl Login {
         }
         if self.setup {
             middle(c, 28, "Welcome to DuckyOS", TEXT);
-            middle(c, 52, "Create the first account. It can use sudo.", DIM);
+            if self.saved {
+                middle(c, 52, "Create the first account. It can use sudo.", DIM);
+            } else {
+                middle(c, 52, "No drive to keep it on: lost when turned off", crate::theme::BAD.0);
+            }
         } else if self.locked {
             // แม่กุญแจ
             let x = p.x + p.w / 2;

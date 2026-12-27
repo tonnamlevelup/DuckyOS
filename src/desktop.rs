@@ -2524,6 +2524,14 @@ impl Desktop {
 
     // ดิสก์ใกล้เต็ม: เตือนครั้งหนึ่งหลังล็อกอิน แล้วเตือนอีกเมื่อเหลือน้อยลงครึ่งหนึ่ง
     fn watch_disk(&mut self) {
+        // ไม่มีดิสก์: เตือนครั้งเดียวหลังล็อกอิน (0 = เตือนแล้ว)
+        if crate::storage::info().is_none() {
+            if self.login.is_none() && self.toast.is_none() && self.disk_warned != 0 {
+                self.disk_warned = 0;
+                self.show_long_toast(String::from("Your files are in RAM only: they are lost when the computer is turned off (df shows why)"));
+            }
+            return;
+        }
         let Some(left) = crate::storage::almost_full() else {
             self.disk_warned = usize::MAX;
             return;

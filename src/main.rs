@@ -171,6 +171,7 @@ const STATUS_COLOR: u8 = 0x70; // ดำบนเทา (แถบสถาน�
 pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     if magic == multiboot::BOOTLOADER_MAGIC {
         bootlog::start(multiboot_info);
+        storage::EXPECTED.store(multiboot::has_option(multiboot_info, "log"), core::sync::atomic::Ordering::Relaxed); // ตัวบูต UEFI ส่ง log เสมอ
     }
     serial_println!("Hello from DuckyOS!");
 

@@ -22,14 +22,14 @@
 
 use crate::ahci::zeroed_box;
 use crate::mouse::{Buttons, MouseEvent};
-use crate::port::inb;
+use crate::port::{inb, outb};
 use crate::spin::SpinLock;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // ---------- ข้อมูลที่ส่งให้ desktop ----------
 
@@ -58,10 +58,73 @@ pub fn poll(out: &mut Vec<Input>) {
 // ---------- รอเวลาแบบไม่ใช้ timer (ตอนบูต interrupt ยังไม่เปิด) ----------
 
 // อ่านพอร์ต 0x80 (พอร์ตเปล่าสำหรับหน่วงเวลา) ครั้งละ ~1 ไมโครวินาที
+// เครื่องจริงแต่ละรุ่นตอบพอร์ตนี้เร็วไม่เท่ากัน: CPU ที่บอกความเร็วของตัวนับ TSC ได้ ใช้ตัวนับนั้นตัดสินว่าครบเวลาแล้ว
 pub fn delay_us(us: u32) {
-    for _ in 0..us {
-        inb(0x80);
+    let speed = tsc_per_us();
+    if speed == 0 {
+        for _ in 0..us {
+            inb(0x80);
+        }
+    } else {
+        let start = unsafe { core::arch::x86_64::_rdtsc() };
+        while unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) < us as u64 * speed {
+            inb(0x80);
+        }
     }
+    if crate::pic::ticks() == 0 {
+        BOOT_US.fetch_add(us as u64, Ordering::Relaxed);
+    }
+}
+
+// ตอนบูต timer ยังไม่เดิน: นับเวลาจากที่เราสั่งรอไปเอง
+static BOOT_US: AtomicU64 = AtomicU64::new(0);
+
+// นาฬิกาที่เดินทั้งก่อนและหลัง timer เริ่ม หน่วยเดียวกับ pic::ticks (1/100 วินาที)
+fn now() -> u64 {
+    crate::pic::ticks() + BOOT_US.load(Ordering::Relaxed) / 10_000
+}
+
+fn booting() -> bool {
+    crate::pic::ticks() == 0
+}
+
+// ไม่บอก (เครื่องเก่า, QEMU): จับเวลากับ PIT ช่อง 2 สิบมิลลิวินาที (ช่องของลำโพง ปิดเสียงไว้) เครื่องที่ไม่มี PIT = 0
+fn tsc_from_pit() -> u64 {
+    let gate = inb(0x61);
+    outb(0x61, gate & !3); // หยุด
+    outb(0x43, 0xB0); // ช่อง 2, นับลงครั้งเดียวแล้วบิต 5 ของพอร์ต 0x61 ขึ้น
+    outb(0x42, (11932u32 & 0xFF) as u8);
+    outb(0x42, (11932u32 >> 8) as u8);
+    outb(0x61, gate & !3 | 1); // เริ่ม
+    let start = unsafe { core::arch::x86_64::_rdtsc() };
+    let done = (0..100_000).any(|_| inb(0x61) & 0x20 != 0);
+    let took = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start);
+    outb(0x61, gate & !3);
+    let speed = took / 10_000;
+    if done && (200..20_000).contains(&speed) { speed } else { 0 }
+}
+
+// CPUID 0x15: ความเร็ว TSC = ผลึก x ตัวคูณ (Intel ตั้งแต่ Skylake; ผลึกบอกเป็น 0 = 24 MHz) ไม่รู้ = 0
+fn tsc_per_us() -> u64 {
+    static SPEED: AtomicU64 = AtomicU64::new(u64::MAX);
+    let known = SPEED.load(Ordering::Relaxed);
+    if known != u64::MAX {
+        return known;
+    }
+    let mut speed = 0;
+    if core::arch::x86_64::__cpuid(0).eax >= 0x15 {
+        let c = core::arch::x86_64::__cpuid(0x15);
+        if c.eax != 0 && c.ebx != 0 {
+            let crystal = if c.ecx != 0 { c.ecx as u64 } else { 24_000_000 };
+            speed = crystal * c.ebx as u64 / c.eax as u64 / 1_000_000;
+        }
+    }
+    if !(200..20_000).contains(&speed) {
+        speed = tsc_from_pit();
+    }
+    serial_println!("clock: {} MHz", speed);
+    SPEED.store(speed, Ordering::Relaxed);
+    speed
 }
 
 fn delay_ms(ms: u32) {
@@ -243,6 +306,9 @@ pub struct Xhci {
     slot_ports: [u8; 256],    // ช่องอุปกรณ์ → รูเสียบ (0 = ไม่มี)
     opening: u8,              // ช่องที่กำลังเปิดใช้อยู่ (ทำไม่สำเร็จต้องคืน)
     ports: Vec<Port>,
+    step: &'static str, // กำลังทำขั้นไหนของการเปิดอุปกรณ์ และตัวควบคุมตอบอะไรครั้งล่าสุด (0 = ไม่ตอบ): ไว้บอกเมื่อทำไม่สำเร็จ
+    code: u32,
+    was_reset: bool, // รูที่กำลังเปิดเพิ่งถูกรีเซ็ต
     lost: Vec<Lost>,
 }
 
@@ -307,6 +373,7 @@ const PORT_CONNECTED: u32 = 1 << 0;
 const PORT_ENABLED: u32 = 1 << 1;
 const PORT_RESET: u32 = 1 << 4;
 const PORT_POWER: u32 = 1 << 9;
+const PORT_WARM_RESET: u32 = 1 << 31; // USB 3: เจรจาสายใหม่ตั้งแต่ต้น
 const PORT_CONNECT_CHANGE: u32 = 1 << 17; // มีการเสียบ/ถอดตั้งแต่ล้างครั้งก่อน
 const PORT_RESET_CHANGE: u32 = 1 << 21;
 // บิตที่ "เขียน 1 = ล้าง" (ห้ามเขียนกลับไปโดยไม่ตั้งใจ) + บิต enabled (เขียน 1 = ปิดช่อง)
@@ -324,10 +391,18 @@ pub fn init() {
         };
         match Xhci::start(base as usize) {
             Some(mut c) => {
-                c.scan_ports();
-                // ของที่ต่อผ่าน hub (hub ซ้อน hub ได้ 5 ชั้น) ต้องพร้อมก่อนเปิดดิสก์ด้วย
-                for _ in 0..5 {
-                    c.check_hubs(&mut Vec::new());
+                c.power_ports();
+                // หลังรีเซ็ตตัวควบคุม ทุกอย่างต้องเจรจาสายใหม่: ให้เวลาอย่างน้อย 0.3 วินาที (มี hub = 0.8)
+                // แล้วไปต่อเมื่อไม่มีอะไรค้างอยู่ ตัวที่ช้ากว่านี้ storage::mount รอให้อีกถ้ายังไม่เจอดิสก์ของเรา
+                let start = now();
+                loop {
+                    c.check_ports(&mut Vec::new());
+                    let hub = c.devices.iter().any(|d| matches!(d.kind, Kind::Hub { .. }));
+                    let past = now() - start;
+                    if past >= 200 || (past >= if hub { 80 } else { 30 } && !c.unsettled()) {
+                        break;
+                    }
+                    delay_ms(20);
                 }
                 serial_println!("usb: xHCI ready, {} device(s)", c.devices.len());
                 CONTROLLERS.lock().push(c);
@@ -414,6 +489,9 @@ impl Xhci {
             slot_ports: [0; 256],
             opening: 0,
             ports: alloc::vec![Port::default(); max_ports + 1],
+            step: "",
+            code: 0,
+            was_reset: false,
             lost: Vec::new(),
         })
     }
@@ -454,11 +532,12 @@ impl Xhci {
         for _ in 0..200_000 {
             self.poll_events();
             if let Some(event) = self.command_done.take() {
-                let code = event[2] >> 24;
-                return if code == 1 { Some(event) } else { None };
+                self.code = event[2] >> 24;
+                return if self.code == 1 { Some(event) } else { None };
             }
             delay_us(5);
         }
+        self.code = 0;
         None
     }
 
@@ -468,14 +547,16 @@ impl Xhci {
             self.poll_events();
             if let Some(i) = self.transfers.iter().position(|e| (e[3] >> 24) as u8 == slot && ((e[3] >> 16) & 0x1F) as u8 == dci) {
                 let event = self.transfers.remove(i);
+                self.code = event[2] >> 24;
                 return Some((event[2] >> 24, event[2] & 0xFF_FFFF));
             }
             let port = self.slot_ports[slot as usize] as usize;
             if port > 0 && reg(self.port_address(port)) & PORT_CONNECTED == 0 {
-                return None; // ถูกดึงออกไปแล้ว ไม่ต้องรอจนหมดเวลา
+                break; // ถูกดึงออกไปแล้ว ไม่ต้องรอจนหมดเวลา
             }
             delay_us(20);
         }
+        self.code = 0;
         None
     }
 
@@ -485,7 +566,7 @@ impl Xhci {
         self.op + PORTS + (port - 1) * 0x10
     }
 
-    fn scan_ports(&mut self) {
+    fn power_ports(&mut self) {
         for port in 1..=self.max_ports {
             let address = self.port_address(port);
             let status = reg(address);
@@ -493,28 +574,40 @@ impl Xhci {
                 set_reg(address, (status & PORT_WRITE_MASK) | PORT_POWER);
                 delay_ms(20);
             }
-            set_reg(address, (reg(address) & PORT_WRITE_MASK) | PORT_CONNECT_CHANGE);
-            let known = self.devices.iter().any(|d| d.place.root as usize == port && d.place.hub == 0);
-            if reg(address) & PORT_CONNECTED != 0 && !known && !asleep() {
-                self.open_port(port, false);
-            }
         }
+    }
+
+    // มีของเสียบอยู่ที่ยังเปิดไม่สำเร็จ แต่ยังลองได้อีกไหม
+    fn unsettled(&self) -> bool {
+        (1..=self.max_ports).any(|port| {
+            connected(reg(self.port_address(port))) && self.ports[port].tries < most_tries() && !self.devices.iter().any(|d| d.place.root as usize == port && d.place.hub == 0)
+        })
+    }
+
+    // รีเซ็ตรู warm = แบบแรงของ USB 3 (เจรจาสายใหม่ตั้งแต่ต้น)
+    fn reset_port(&mut self, port: usize, warm: bool) {
+        let address = self.port_address(port);
+        let status = reg(address);
+        set_reg(address, (status & PORT_WRITE_MASK) | if warm { PORT_WARM_RESET } else { PORT_RESET });
+        wait_ms(300, || reg(address) & PORT_RESET_CHANGE != 0);
+        let status = reg(address);
+        set_reg(address, (status & PORT_WRITE_MASK) | PORT_RESET_CHANGE | 1 << 19); // 19 = แบบแรงเสร็จแล้ว
+        delay_ms(20); // ให้อุปกรณ์พักหลัง reset ตามสเปก
     }
 
     // เริ่มคุยกับอุปกรณ์ที่ช่องนี้ reset = เคยคุยแล้วพัง บังคับให้เริ่มใหม่
     fn open_port(&mut self, port: usize, reset: bool) -> bool {
         let address = self.port_address(port);
-        if reset || reg(address) & PORT_ENABLED == 0 {
+        self.was_reset = reset || reg(address) & PORT_ENABLED == 0;
+        if self.was_reset {
             // USB 2: ต้อง reset ช่องก่อนถึงจะใช้ได้ (USB 3 เปิดเองหลังเจรจาสาย)
-            let status = reg(address);
-            set_reg(address, (status & PORT_WRITE_MASK) | PORT_RESET);
-            wait_ms(200, || reg(address) & PORT_RESET_CHANGE != 0);
-            let status = reg(address);
-            set_reg(address, (status & PORT_WRITE_MASK) | PORT_RESET_CHANGE);
-            delay_ms(20); // ให้อุปกรณ์พักหลัง reset ตามสเปก
+            // USB 3 ที่รีเซ็ตธรรมดาแล้วยังไม่ได้ผลสองครั้ง: ใช้แบบแรงสลับกัน
+            let super_speed = (reg(address) >> 10) & 0xF >= 4;
+            self.reset_port(port, super_speed && self.ports[port].tries >= 3 && self.ports[port].tries % 2 == 1);
         }
         let status = reg(address);
         if status & PORT_ENABLED == 0 {
+            serial_println!("usb: port {} does not open (status {:#x})", port, status);
             return false;
         }
         let speed = ((status >> 10) & 0xF) as u8;
@@ -530,6 +623,7 @@ impl Xhci {
                 true
             }
             None => {
+                serial_println!("usb: port {} (speed {}) failed at: {}, answer {}", place, speed, self.step, self.code);
                 self.release_slot(self.opening);
                 false
             }
@@ -566,7 +660,7 @@ impl Xhci {
     }
 
     fn check_hub_port(&mut self, hub: &mut Device, port: usize, news: &mut Vec<News>) -> Option<()> {
-        let now = crate::pic::ticks();
+        let now = now();
         let status = self.hub_status(hub, port)?;
         let (connected, changed) = (status & 1 != 0, status & 1 << 16 != 0);
         if changed {
@@ -582,10 +676,10 @@ impl Xhci {
         let Kind::Hub { usb3, ports } = &mut hub.kind else { return None };
         let usb3 = *usb3;
         let p = &mut ports[port - 1];
-        if changed && now > 0 {
-            *p = Port { since: now + 15, tries: 0 }; // ตอนบูตนาฬิกายังไม่เดิน และเสียบไว้นานแล้ว ไม่ต้องรอ
+        if changed {
+            *p = Port { since: now + 15, tries: 0 };
         }
-        if !connected || now < p.since || p.tries >= 3 {
+        if !connected || now < p.since || p.tries >= most_tries() {
             return Some(());
         }
         *p = Port { since: now + 50, tries: p.tries + 1 };
@@ -668,7 +762,7 @@ impl Xhci {
             Kind::Mouse { .. } => INPUT.lock().push_back(Input::Mouse(MouseEvent { dx: 0, dy: 0, wheel: 0, buttons: Buttons { left: false, right: false, middle: false } })),
             Kind::Storage { sectors, .. } => {
                 self.lost.retain(|l| l.identity != device.identity);
-                self.lost.push(Lost { identity: device.identity.clone(), sectors: *sectors, drive: device.drive, at: crate::pic::ticks() });
+                self.lost.push(Lost { identity: device.identity.clone(), sectors: *sectors, drive: device.drive, at: now() });
                 news.push(News::Gone(device.drive));
             }
             _ => {}
@@ -682,14 +776,14 @@ impl Xhci {
     // เทียบสิ่งที่ต่ออยู่จริงกับที่เรารู้จัก (งาน watch เรียก 5 ครั้งต่อวินาที)
     fn check_ports(&mut self, news: &mut Vec<News>) {
         self.poll_events();
-        let now = crate::pic::ticks();
+        let now = now();
         for port in 1..=self.max_ports {
             let address = self.port_address(port);
             let status = reg(address);
             if status == u32::MAX {
                 return; // ตัวควบคุมหายไปจากบัส
             }
-            let connected = status & PORT_CONNECTED != 0;
+            let connected = connected(status);
             let changed = status & PORT_CONNECT_CHANGE != 0; // ถอดแล้วเสียบใหม่เร็วกว่าที่เราดู ก็ยังเห็นจากบิตนี้
             if changed {
                 set_reg(address, (status & PORT_WRITE_MASK) | PORT_CONNECT_CHANGE);
@@ -705,7 +799,15 @@ impl Xhci {
                 self.detach_tree(slot, news);
             }
             let p = self.ports[port];
-            if !connected || now < p.since || p.tries >= 3 {
+            // USB 3 เจรจาสายค้างกลางทาง (6 = Inactive, 10 = Compliance): มีของเสียบอยู่แต่บิต "ต่ออยู่" ไม่ขึ้น ต้องรีเซ็ตแบบแรง
+            let stuck = !connected && matches!(status >> 5 & 0xF, 6 | 10) && status & PORT_POWER != 0;
+            if !(connected || stuck) || now < p.since || p.tries >= most_tries() {
+                continue;
+            }
+            if stuck {
+                serial_println!("usb: port {} is stuck (status {:#x}), resetting it", port, status);
+                self.ports[port] = Port { since: now + 50, tries: p.tries + 1 };
+                self.reset_port(port, true);
                 continue;
             }
             self.ports[port] = Port { since: now + 50, tries: p.tries + 1 };
@@ -723,6 +825,7 @@ impl Xhci {
 
     fn attach(&mut self, place: Place, speed: u8) -> Option<Device> {
         let port = place; // สำหรับข้อความ
+        self.step = "enable slot";
         let event = self.command([0, 0, 0, 9 << 10])?; // Enable Slot
         let slot = (event[3] >> 24) as u8;
         self.opening = slot;
@@ -751,9 +854,11 @@ impl Xhci {
             *ep0.add(4) = 8;
         }
         let input = device.input.0.as_ptr() as u64;
+        self.step = "set address";
         self.command([input as u32, (input >> 32) as u32, 0, (11 << 10) | ((slot as u32) << 24)])?; // Address Device
         delay_ms(5);
 
+        self.step = "device descriptor";
         let mut buffer: Box<Small> = zeroed_box();
         // อ่าน 8 ไบต์แรกของ device descriptor เพื่อรู้ขนาด packet จริงของ endpoint 0
         self.control(&mut device, 0x80, 6, 0x0100, 0, Some((&mut buffer.0[..8], true)))?;
@@ -770,6 +875,7 @@ impl Xhci {
         }
 
         // configuration descriptor (ทั้งก้อน: config + interface + endpoint ทุกตัว)
+        self.step = "configuration descriptor";
         let mut config = alloc::vec![0u8; 512];
         let mut big: Box<Big> = zeroed_box();
         self.control(&mut device, 0x80, 6, 0x0200, 0, Some((&mut big.0[..9], true)))?;
@@ -809,9 +915,14 @@ impl Xhci {
             serial_println!("usb: port {} device not supported (keyboard, mouse, USB drives, hubs and Bluetooth only)", port);
             return Some(device);
         };
+        self.step = "set configuration";
+        if trouble("stuck") && class == 8 && !self.was_reset {
+            return None;
+        }
         // Set Configuration
         self.control(&mut device, 0x00, 9, config_value as u16, 0, None)?;
 
+        self.step = "endpoints";
         if class == 3 {
             // HID: ขอ boot protocol (0) และไม่ต้องส่งรายงานซ้ำถ้าไม่มีอะไรเปลี่ยน (Set Idle 0)
             let _ = self.control(&mut device, 0x21, 0x0B, 0, interface as u16, None);
@@ -887,12 +998,12 @@ impl Xhci {
             self.configure(&device, &[(in_dci, 6, in_size, 0, in_ring.address()), (out_dci, 2, out_size, 0, out_ring.address())], speed)?;
             device.kind = Kind::Storage { in_dci, in_ring, out_dci, out_ring, buffer: big, tag: 1, sectors: 0, unit: 1, caches: true };
             device.identity = self.identity(&mut device);
-            let (sectors, unit) = self.storage_start(&mut device);
+            let (sectors, unit) = self.storage_start(&mut device)?;
             serial_println!("usb: port {} USB drive, {} MB, {}-byte sectors", port, sectors >> 11, unit * 512);
             if let Kind::Storage { sectors: s, unit: u, .. } = &mut device.kind {
                 (*s, *u) = (sectors, unit);
             }
-            let now = crate::pic::ticks();
+            let now = now();
             let same = self.lost.iter().position(|l| l.identity == device.identity && l.sectors == sectors && now - l.at < SAME_DRIVE);
             device.drive = match same {
                 Some(i) => self.lost.swap_remove(i).drive,
@@ -1108,19 +1219,33 @@ impl Xhci {
     // ---------- แฟลชไดรฟ์ (Bulk-Only Transport + SCSI) ----------
 
     // (ความจุเป็น 512 ไบต์, sector จริง = กี่ 512) ความจุ 0 = ใช้ไม่ได้
-    fn storage_start(&mut self, device: &mut Device) -> (u64, u64) {
-        // บางอันต้องรอสักพักกว่าจะพร้อม: ลอง TEST UNIT READY หลายครั้ง
-        for _ in 0..20 {
-            if self.scsi(device, &[0x00, 0, 0, 0, 0, 0], 0, false).is_some() {
+    // None = คุยไม่รู้เรื่องหรือยังไม่พร้อม (คนเรียกรีเซ็ตรูแล้วลองใหม่), Some((0, _)) = ใช้ไม่ได้จริง เช่น ช่องอ่านการ์ดที่ไม่มีการ์ด
+    fn storage_start(&mut self, device: &mut Device) -> Option<(u64, u64)> {
+        // SSD บางตัวใช้เวลาหลายวินาทีหลังได้ไฟกว่าจะพร้อม: TEST UNIT READY จนกว่าจะตอบว่าได้ ถ้ายัง ถามเหตุผล (REQUEST SENSE)
+        // ตอนบูตรอได้นาน ตอนใช้งานอยู่รอสั้น ๆ เพราะแป้น/เมาส์ USB ต้องรอด้วย
+        let end = now() + if booting() { 500 } else { 100 };
+        loop {
+            self.step = "drive ready?";
+            if self.scsi_status(device, &[0x00, 0, 0, 0, 0, 0], 0, false)? == 0 && !(trouble("notready") && now() < 900) {
                 break;
             }
-            delay_ms(50);
+            self.step = "why not ready?";
+            self.scsi(device, &[0x03, 0, 0, 0, 18, 0], 18, false)?;
+            let Kind::Storage { buffer, .. } = &device.kind else { return None };
+            let (key, reason) = (buffer.0[2] & 0xF, buffer.0[12]);
+            if reason == 0x3A {
+                return Some((0, 1)); // ไม่มีแผ่น/การ์ดในช่อง
+            }
+            if now() >= end {
+                serial_println!("usb: port {} drive is not ready (reason {:#x}/{:#x})", device.place, key, reason);
+                return None;
+            }
+            delay_ms(if key == 6 { 5 } else { 100 }); // 6 = แค่แจ้งว่าเพิ่งรีเซ็ต ถามใหม่ได้เลย
         }
         // READ CAPACITY(10): ตอบ sector สุดท้าย + ขนาด sector (big endian)
+        self.step = "capacity";
         let mut capacity = [0u8; 8];
-        if self.scsi(device, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, false).is_none() {
-            return (0, 1);
-        }
+        self.scsi(device, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, false)?;
         if let Kind::Storage { buffer, .. } = &device.kind {
             capacity.copy_from_slice(&buffer.0[..8]);
         }
@@ -1128,15 +1253,20 @@ impl Xhci {
         let block = u32::from_be_bytes([capacity[4], capacity[5], capacity[6], capacity[7]]);
         if block != 512 && block != 4096 {
             serial_println!("usb: drive uses {}-byte sectors, not supported", block);
-            return (0, 1);
+            return Some((0, 1));
         }
         // 0xFFFFFFFF = ใหญ่เกินที่คำสั่งนี้บอกได้ ใช้เท่าที่ READ(10) ไปถึง
         let unit = block as u64 / 512;
-        (last.saturating_add(1) as u64 * unit, unit)
+        Some((last.saturating_add(1) as u64 * unit, unit))
     }
 
     // ส่งคำสั่ง SCSI หนึ่งคำสั่ง ข้อมูลอยู่ใน buffer ของอุปกรณ์ (length ไบต์) write = ส่งออกไปที่ไดรฟ์
     fn scsi(&mut self, device: &mut Device, command: &[u8], length: usize, write: bool) -> Option<()> {
+        (self.scsi_status(device, command, length, write)? == 0).then_some(())
+    }
+
+    // แบบบอกสถานะที่ไดรฟ์ตอบ (0 = สำเร็จ, 1 = ทำไม่ได้ ถามเหตุผลได้) None = ส่งไม่ถึงกัน
+    fn scsi_status(&mut self, device: &mut Device, command: &[u8], length: usize, write: bool) -> Option<u8> {
         let slot = device.slot;
         let Kind::Storage { in_dci, out_dci, out_ring, tag, .. } = &mut device.kind else { return None };
         let (in_dci, out_dci) = (*in_dci, *out_dci);
@@ -1175,10 +1305,10 @@ impl Xhci {
         in_ring.push([address as u32, (address >> 32) as u32, 13, (1 << 10) | (1 << 5) | (1 << 2)]);
         self.ring_doorbell(slot, in_dci);
         let (code, _) = self.wait_transfer(slot, in_dci, 2000)?;
-        if (code != 1 && code != 13) || &envelope.0[0..4] != b"USBS" || envelope.0[12] != 0 {
+        if (code != 1 && code != 13) || &envelope.0[0..4] != b"USBS" || envelope.0[12] > 1 {
             return None;
         }
-        Some(())
+        Some(envelope.0[12])
     }
 
     // lba และความยาวนับเป็น 512 ไบต์ ไดรฟ์แบบ 4096: ส่วนที่ไม่ลงขอบ อ่านทั้ง sector จริงมาแก้แล้วเขียนกลับ
@@ -1391,19 +1521,62 @@ pub fn look_again() -> Option<Vec<(u32, u64, u64)>> {
         return None;
     }
     delay_ms(100);
-    SLOW.fetch_add(1, Ordering::Relaxed);
     for c in CONTROLLERS.lock().iter_mut() {
-        c.scan_ports();
-        c.check_hubs(&mut Vec::new());
+        c.check_ports(&mut Vec::new()); // วิธีเดียวกับตอนเสียบขณะใช้งาน: รอให้นิ่ง พลาดแล้วรีเซ็ตรูลองใหม่
     }
     Some(drives().into_iter().filter(|d| !before.contains(&d.0)).collect())
 }
 
-// build ทดสอบ MYOS_SLOW_USB=1: แกล้งทำเป็นว่าทุกอย่างบน USB โผล่ช้า 1.5 วินาที
-static SLOW: AtomicU32 = AtomicU32::new(0);
+// สถานะของทุกรูที่ไม่ว่าง (ให้ dmesg บอกได้ว่าทำไมหาไดรฟ์ไม่เจอ)
+pub fn describe_ports() {
+    for c in CONTROLLERS.lock().iter() {
+        for port in 1..=c.max_ports {
+            let status = reg(c.port_address(port));
+            // 5 = ว่าง (รอคนเสียบ), 7 = USB 2 ที่ว่าง
+            if status & PORT_CONNECTED != 0 || !matches!(status >> 5 & 0xF, 5 | 7) {
+                let known = c.devices.iter().any(|d| d.place.root as usize == port);
+                serial_println!("usb: port {} status {:#x}, {} tries, {}", port, status, c.ports[port].tries, if known { "in use" } else { "NOT open" });
+            }
+        }
+    }
+}
+
+// มีคนกดแป้นบนคีย์บอร์ด USB ไหม (ตอนบูต: ข้ามการรอ) ของที่ค้างในคิวทิ้งไป
+pub fn key_pressed() -> bool {
+    INPUT.lock().drain(..).any(|i| matches!(i, Input::Scancode(code) if code < 0x80))
+}
+
+fn connected(status: u32) -> bool {
+    status & PORT_CONNECTED != 0 && !asleep()
+}
+
+// เปิดไม่สำเร็จแล้วลองได้กี่ครั้ง (ระหว่างลอง แป้น/เมาส์ USB หยุดรอ: ใช้งานอยู่จึงลองน้อยกว่าตอนบูต)
+fn most_tries() -> u8 {
+    if booting() { 20 } else { 3 }
+}
+
+// build ทดสอบ (env MYOS_USB_TROUBLE=1) แล้วเลือกปัญหาตอนเปิด QEMU: -fw_cfg name=opt/usb,string=KIND
+// KIND = slow (ทุกอย่างโผล่ช้า 1.5 วินาที), late (12 วินาที), never (ไม่โผล่เลยจนเข้า desktop),
+// stuck (ไดรฟ์ไม่ตอบจนกว่ารูจะถูกรีเซ็ต), notready (ไดรฟ์บอกว่ายังไม่พร้อมอยู่ 9 วินาที)
+fn trouble(kind: &str) -> bool {
+    static CHOSEN: SpinLock<Option<Vec<u8>>> = SpinLock::new(None);
+    option_env!("MYOS_USB_TROUBLE").is_some() && CHOSEN.lock().get_or_insert_with(|| fw_cfg(b"opt/usb")) == kind.as_bytes()
+}
+
+// ช่องที่ QEMU ส่งค่าให้ OS: เลือกหมายเลขที่พอร์ต 0x510 แล้วอ่านทีละไบต์จาก 0x511 (0x19 = สารบัญ)
+fn fw_cfg(name: &[u8]) -> Vec<u8> {
+    let read = |n: usize| (0..n).map(|_| inb(0x511)).collect::<Vec<u8>>();
+    crate::port::outw(0x510, 0x19);
+    let count = read(4)[3];
+    let found = (0..count).map(|_| read(64)).find(|e| e[8..].starts_with(name) && e[8 + name.len()] == 0);
+    found.map_or(Vec::new(), |e| {
+        crate::port::outw(0x510, u16::from_be_bytes([e[4], e[5]]));
+        read(e[3] as usize)
+    })
+}
 
 fn asleep() -> bool {
-    option_env!("MYOS_SLOW_USB").is_some() && SLOW.load(Ordering::Relaxed) < 15
+    trouble("slow") && now() < 150 || trouble("late") && now() < 1200 || trouble("never") && booting()
 }
 
 pub fn drive_flush(drive: u32) -> bool {
@@ -1424,6 +1597,9 @@ pub fn drive_io(drive: u32, lba: u64, data: &mut [u8], write: bool) -> bool {
 pub fn watch() -> String {
     let count = CONTROLLERS.lock().len();
     let mut news = Vec::new();
+    for c in CONTROLLERS.lock().iter_mut() {
+        c.ports.iter_mut().for_each(|p| p.tries = 0); // ที่เปิดไม่ได้ตอนบูต ลองอีกรอบ
+    }
     while count > 0 {
         crate::tasks::sleep(20);
         for i in 0..count {
@@ -1434,8 +1610,13 @@ pub fn watch() -> String {
             match item {
                 News::Drive(drive) => {
                     let Some((_, sectors, unit)) = drives().into_iter().find(|d| d.0 == drive) else { continue };
-                    let text = crate::fat::plugged(crate::disk::add_usb(drive, sectors, unit));
-                    let text = if crate::storage::is_on(drive) { String::from("Your files are back, everything is being saved again") } else { text };
+                    let disk = crate::disk::add_usb(drive, sectors, unit);
+                    let late = !crate::storage::is_on(drive) && crate::storage::came_late(&disk);
+                    let text = crate::fat::plugged(disk);
+                    let text = if late {
+                        serial_println!("disk: the drive with our files came up only now");
+                        String::from("The drive with your files came up too late. Restart to use it: files made now are lost")
+                    } else if crate::storage::is_on(drive) { String::from("Your files are back, everything is being saved again") } else { text };
                     *crate::vm::NOTICE.lock() = Some(text);
                 }
                 News::Gone(drive) => {

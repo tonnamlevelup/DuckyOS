@@ -601,14 +601,31 @@ pub fn mount() -> Mounted {
     if let Some(found) = look_through(&disks, false) {
         return found;
     }
-    // ยังไม่เจอของเรา: อาจอยู่ในไดรฟ์ USB ที่ตื่นช้า รอก่อน (ไม่เกิน ~4 วินาที) แล้วค่อยคิดเรื่องใช้ดิสก์ว่าง
+    // ยังไม่เจอของเรา: อาจอยู่ในไดรฟ์ USB ที่ตื่นช้า รอก่อนแล้วค่อยคิดเรื่องใช้ดิสก์ว่าง
     // (ไม่รอ = ไฟล์ทั้งหมดของรอบนั้นอยู่แค่ใน RAM ทั้งที่ดิสก์เสียบอยู่)
-    for round in 0..40 {
+    // บูตด้วยตัวบูต UEFI = แผ่นบูตของเรามีพาร์ทิชันเก็บไฟล์อยู่ด้วยแน่ ๆ จึงรอได้ถึง 30 วินาที (กดแป้นอะไรก็ได้เพื่อข้าม)
+    let ours = EXPECTED.load(Ordering::Relaxed);
+    let patience = if ours { 30 } else { 4 };
+    let start = seconds();
+    while crate::ps2::poll().is_some() {} // แป้นที่กดไว้ก่อนหน้านี้ไม่นับ
+    crate::usb::key_pressed();
+    for round in 0..patience * 10 {
         let Some(new) = crate::usb::look_again() else { break };
         if round == 0 {
-            serial_println!("disk: not found yet, waiting for slow USB drives");
+            serial_println!("disk: not found yet, waiting for slow USB drives (up to {} s)", patience);
+            if ours {
+                serial_println!("disk: press any key to go on without it (then files are in RAM only)");
+            }
         }
         if new.is_empty() {
+            let pressed = core::iter::from_fn(crate::ps2::poll).any(|d| matches!(d, crate::ps2::Data::Keyboard(code) if code < 0x80)) | crate::usb::key_pressed();
+            if pressed && ours {
+                serial_println!("disk: a key was pressed, going on without the drive");
+                break;
+            }
+            if (seconds() + 86400 - start) % 86400 >= patience {
+                break;
+            }
             continue;
         }
         let late: Vec<Arc<Disk>> = new.into_iter().map(|(drive, sectors, unit)| disk::add_usb(drive, sectors, unit)).collect();
@@ -618,15 +635,30 @@ pub fn mount() -> Mounted {
         }
         disks.extend(late);
     }
+    crate::usb::describe_ports();
     if disks.is_empty() {
         return Mounted::Unusable("no disk found");
     }
     if let Some(found) = look_through(&disks, true) {
         return found;
     }
-    let why = "the disk belongs to another system (e.g. Windows), so it is left untouched"; // ไม่มีลูกไหนเป็นของเรา
+    let why = if ours { "the USB drive DuckyOS started from did not answer (dmesg shows why)" } else { "the disk belongs to another system (e.g. Windows), so it is left untouched" }; // ไม่มีลูกไหนเป็นของเรา
     *PROBLEM.lock() = Some(why);
     Mounted::Unusable(why)
+}
+
+// ตัวบูตบอกว่าเริ่มจากแผ่นของเราเอง (main.rs ตั้งให้)
+pub static EXPECTED: AtomicBool = AtomicBool::new(false);
+
+// วินาทีของวันจากชิปนาฬิกา (ตอนบูต timer ยังไม่เดิน)
+fn seconds() -> u32 {
+    let t = crate::rtc::now();
+    t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32
+}
+
+// ไฟล์ของรอบนี้อยู่ใน RAM ทั้งที่ไดรฟ์อันนี้ (ที่เพิ่งโผล่) เป็นของเราไหม
+pub fn came_late(disk: &Arc<Disk>) -> bool {
+    INFO.lock().is_none() && !is_locked() && find_partition(disk).is_some()
 }
 
 fn look_through(disks: &[Arc<Disk>], may_format: bool) -> Option<Mounted> {
