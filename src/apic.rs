@@ -129,6 +129,60 @@ pub fn measure_timer() -> u32 {
     per_slice
 }
 
+// ---------- เครื่องที่ไม่มี PIT ----------
+// timer ของ APIC บนคอร์แรกเป็นนาฬิกาของระบบแทน ความเร็วของมันต่างกันทุกเครื่อง จึงวัดเทียบกับเข็มวินาทีของ RTC (1-2 วินาที)
+static CLOCK: AtomicBool = AtomicBool::new(false);
+
+pub fn speed() -> u32 {
+    TICKS_PER_SLICE.load(Ordering::Relaxed)
+}
+
+pub fn is_the_clock() -> bool {
+    CLOCK.load(Ordering::Relaxed)
+}
+
+// timer นับไปเท่าไรใน 1/100 วินาที None = เข็มวินาทีไม่ขยับ
+fn measure_with_rtc() -> Option<u32> {
+    let second = || {
+        crate::port::outb(0x70, 0x00);
+        crate::port::inb(0x71)
+    };
+    let next = || {
+        let before = second();
+        // ครั้งละอย่างน้อย ~10 ไมโครวินาที: รอไม่เกินไม่กี่วินาที
+        (0..300_000).any(|_| {
+            crate::usb::delay_us(8);
+            second() != before
+        })
+    };
+    if !next() {
+        return None;
+    }
+    write(TIMER_START, u32::MAX);
+    if !next() {
+        return None;
+    }
+    Some((u32::MAX - read(TIMER_NOW)) / 100)
+}
+
+pub fn be_the_clock() -> bool {
+    if !detect() {
+        return false;
+    }
+    enable(true);
+    write(TIMER_DIVIDE, 0b0011); // หาร 16
+    let per_slice = measure_with_rtc().unwrap_or_else(|| {
+        // RTC ไม่เดิน: Intel ตั้งแต่ Skylake บอกความเร็วของผลึกใน CPUID 0x15 (บอกเป็น 0 = 24 MHz)
+        let known = core::arch::x86_64::__cpuid(0).eax >= 0x15;
+        let crystal = if known { core::arch::x86_64::__cpuid(0x15).ecx } else { 0 };
+        (if crystal != 0 { crystal } else { 24_000_000 }) / 16 / 100
+    });
+    TICKS_PER_SLICE.store(per_slice.max(1), Ordering::Relaxed);
+    CLOCK.store(true, Ordering::Relaxed);
+    start_timer();
+    true
+}
+
 // ให้ timer ของคอร์นี้ขัดจังหวะ 100 ครั้งต่อวินาที
 pub fn start_timer() {
     write(TIMER_DIVIDE, 0b0011);

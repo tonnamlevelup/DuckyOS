@@ -45,8 +45,13 @@ pub fn start(ids: Vec<u32>) -> String {
         return String::from("this core is not in the ACPI list, using one core");
     }
     let Some(page) = low_page() else { return String::from("no free page below 1 MiB, using one core") };
-    apic::enable(true);
-    let speed = apic::measure_timer();
+    // เป็นนาฬิกาของระบบอยู่แล้ว (เครื่องไม่มี PIT): เปิดและรู้ความเร็วแล้ว ห้ามหยุดมัน
+    let speed = if apic::is_the_clock() {
+        apic::speed()
+    } else {
+        apic::enable(true);
+        apic::measure_timer()
+    };
     if speed == 0 {
         return String::from("APIC timer does not run, using one core");
     }

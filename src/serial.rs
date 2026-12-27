@@ -28,6 +28,7 @@ impl Write for SerialWriter {
         for byte in s.bytes() {
             outb(COM1, byte);
         }
+        crate::bootlog::write(s);
         Ok(())
     }
 }

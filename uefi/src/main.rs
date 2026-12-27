@@ -169,11 +169,11 @@ fn boot_option(st: *mut SystemTable) -> Option<&'static [u8; 16]> {
         if unsafe { ((*input).read_key)(input, &mut key) } == SUCCESS {
             if key[1] == '1' as u16 {
                 print(st, "Using one core.\n");
-                return Some(b"cores=1\0\0\0\0\0\0\0\0\0");
+                return Some(b"cores=1 log\0\0\0\0\0");
             }
             if key[1] == '0' as u16 {
                 print(st, "Starting without updates.\n");
-                return Some(b"original\0\0\0\0\0\0\0\0");
+                return Some(b"original log\0\0\0\0");
             }
         }
         stall(50_000);
@@ -316,7 +316,8 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
         PLAN = Plan { entry, info_address, staging, page_tables: tables, stack_top: stack + 16 * 4096, info_length: 0 };
     }
 
-    let option = boot_option(st);
+    // log = เคอร์เนลพิมพ์ทุกขั้นขึ้นจอจนกว่า desktop จะขึ้น (bootlog.rs)
+    let option = boot_option(st).or(Some(b"log\0\0\0\0\0\0\0\0\0\0\0\0\0"));
     let rsdp = find_rsdp(st);
 
     // 2) จอ: หา GOP แล้วเลือกโหมด 1920x1080 (ถ้ามี) ไม่งั้นโหมดใหญ่สุดที่ไม่เกิน 1920x1200
@@ -395,6 +396,11 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
         return fail(st, "ExitBootServices failed");
     }
     // ---- ตั้งแต่ตรงนี้ firmware ไม่อยู่แล้ว: ห้ามเรียก print/บริการใด ๆ ----
+
+    unsafe {
+        MARKS = (fb, stride as usize);
+        square(0);
+    }
 
     // 4) เตรียมข้อมูลบูตแบบ multiboot2 ใน staging (ยังวางที่จริงไม่ได้ เพราะช่วงเคอร์เนลอาจยังเป็นของ firmware)
     unsafe {
@@ -534,13 +540,28 @@ struct Plan {
 
 static mut PLAN: Plan = Plan { entry: 0, info_address: 0, staging: 0, page_tables: 0, stack_top: 0, info_length: 0 };
 
+// firmware ไม่อยู่แล้ว พิมพ์ข้อความไม่ได้: วาดสี่เหลี่ยมขาวแทน กี่อัน = มาถึงขั้นไหน
+// 1 = firmware ปล่อยเครื่องแล้ว, 2 = ใช้ตารางหน้าของเราแล้ว, 3 = ก๊อปเคอร์เนลเสร็จ (จากนี้เคอร์เนลพิมพ์เอง)
+static mut MARKS: (u64, usize) = (0, 0); // (หน่วยความจำจอ, พิกเซลต่อแถว)
+
+unsafe fn square(n: usize) {
+    let (screen, stride) = MARKS;
+    for y in 64..80 {
+        for x in 0..16 {
+            core::ptr::write_volatile((screen as *mut u32).add(y * stride + n * 24 + x), 0x00FF_FFFF);
+        }
+    }
+}
+
 // รันบน stack และตารางหน้าของเรา: ก๊อปเคอร์เนล + ข้อมูลบูตเข้าที่ แล้วกระโดดไป _start64
 extern "sysv64" fn finish() -> ! {
     unsafe {
+        square(1);
         for (dest, offset, file_size, mem_size) in segments() {
             core::ptr::copy(KERNEL.as_ptr().add(offset), dest as *mut u8, file_size);
             core::ptr::write_bytes((dest as *mut u8).add(file_size), 0, mem_size - file_size); // .bss = ศูนย์
         }
+        square(2);
         core::ptr::copy(PLAN.staging as *const u8, PLAN.info_address as *mut u8, PLAN.info_length);
         core::arch::asm!("jmp {entry}", entry = in(reg) PLAN.entry, in("rdi") PLAN.info_address, options(noreturn));
     }

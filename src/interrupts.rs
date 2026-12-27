@@ -446,6 +446,9 @@ extern "C" fn interrupt_dispatch(frame: &mut InterruptFrame, fx: *mut u8) {
         // ---------- จาก Local APIC (มีเมื่อใช้หลายคอร์) ----------
         crate::apic::TIMER_VECTOR => {
             crate::apic::end_of_interrupt();
+            if crate::apic::is_the_clock() && crate::gdt::cpu_id() == 0 {
+                crate::pic::tick();
+            }
             if frame.cs & 3 == 3 || tasks::current_is_user() {
                 crate::profile::sample(frame.rip);
             }

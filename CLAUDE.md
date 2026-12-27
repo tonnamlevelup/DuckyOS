@@ -239,6 +239,8 @@ OS แนว Unix เขียนด้วย Rust ทำเพื่อเร�
 - `src/rtc.rs` — อ่านวันเวลาจาก CMOS RTC (BCD, 12/24 ชม.) วันในสัปดาห์คำนวณเอง
 - `src/strbuf.rs` — `StrBuf<N>` (Clone + Copy) ข้อความความยาวคงที่ ยังใช้ในที่ที่ห้ามแตะ heap (panic handler) และที่วาดจอ (เหลือแค่ new/as_str/push_str/push)
 - `src/spin.rs` — `SpinLock<T>` (AtomicBool + UnsafeCell, guard ปลดล็อกใน Drop) + `try_lock` ไม่ปิด interrupt ตอนล็อก ระหว่างรอเรียก `tasks::relax()` (yield ถ้า interrupt เปิด): กฎคือ interrupt handler ห้ามใช้ SpinLock (ยกเว้น panic ที่ใช้ try_lock) และงานที่ถูก kill/crash ขณะถือกุญแจจะทำให้กุญแจค้าง (จึงหยุดแบบให้งานจบเอง)
+- `src/bootlog.rs` — ข้อความ serial ตอนบูตขึ้นจอด้วย (เฉพาะเมื่อตัวบูตส่งตัวเลือก "log": ตัวบูต UEFI ส่งเสมอ) จน `bootlog::stop()` | ห้ามใช้ heap/กุญแจในนี้ | IDT ตั้งตั้งแต่หลัง heap: ไดรเวอร์ที่พังตอนบูตจะขึ้น panic บนจอ
+- **เครื่องที่ไม่มี PIT (2026-12-27)**: ไม่มี tick ใน 0.1 วินาที → `apic::be_the_clock()` (วัดกับ RTC) | ทดสอบ: build ด้วย env `MYOS_NOPIT=1`
 - `src/serial.rs` — `serial_print!`/`serial_println!` ออก COM1 0x3F8 (มีกุญแจกันข้อความปนกัน) | **ห้ามผ่อน**: ห้ามส่งแป้นที่พิมพ์ รหัสผ่าน กุญแจ หรือเนื้อหาไฟล์ออกทางนี้ (เคยส่งทุกตัวที่พิมพ์รวมรหัสผ่านจนถึง 2026-12-26) | ทดสอบว่าแป้นถึง OS ให้ดูจากภาพหน้าจอ
 - `src/vga.rs` — `Writer` เขียนลง VGA text mode ที่ 0xb8000: ขึ้นบรรทัดใหม่ ตัดบรรทัดที่ 80 ตัว เลื่อนจอ Backspace, Tab, เคอร์เซอร์กะพริบ (0x3D4/0x3D5) รองรับ `write!`/`writeln!` ตัวกลางคือ `static WRITER: SpinLock<Writer>` ใช้ผ่าน `print!`/`println!` และ `vga::set_color` `set_top(1)` จองแถว 0 เป็นแถบสถานะ, `LineWriter` เขียนแถวเดียว, `invert` กลับสีช่อง (XOR 0x77)
 - `src/port.rs` — `inb`/`outb`/`outw`/`inw` สำหรับ I/O port

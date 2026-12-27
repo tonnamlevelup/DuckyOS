@@ -115,6 +115,7 @@ mod sound;
 mod audio;
 mod avx;
 mod bluetooth;
+mod bootlog;
 mod bt_crypto;
 mod bt_hid;
 mod bt_host;
@@ -164,6 +165,9 @@ const STATUS_COLOR: u8 = 0x70; // ดำบนเทา (แถบสถาน�
 // boot.s ส่งพารามิเตอร์มาสองตัว: address ของข้อมูลบูต และเลขยืนยันจาก GRUB
 #[no_mangle]
 pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
+    if magic == multiboot::BOOTLOADER_MAGIC {
+        bootlog::start(multiboot_info);
+    }
     serial_println!("Hello from DuckyOS!");
 
     // เปิด heap ก่อนอย่างอื่น เพราะระบบไฟล์และ desktop ใช้ Vec/String
@@ -177,6 +181,12 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     if heap::size() > memory.size {
         serial_println!("heap: {} MB more above 4 GB", (heap::size() - memory.size) >> 20);
     }
+    // ตาราง interrupt ตั้งแต่ตอนนี้: ถ้าขั้นต่อ ๆ ไปพัง จะได้บอกบนจอว่าพังตรงไหน แทนที่เครื่องจะค้างเงียบ ๆ
+    // (ยังไม่เปิดรับ interrupt: เปิดหลังตั้งค่าเมาส์เสร็จใน start_interrupts)
+    paging::mirror();
+    gdt::init();
+    interrupts::init();
+    serial_println!("cpu: exception table ready");
     gpu::init();
     if !gpu::self_test() {
         serial_println!("gpu: self-test FAILED");
@@ -189,6 +199,7 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     usb::init();
 
     takeover::init(multiboot_info);
+    serial_println!("disks: looking for one");
     fs::open_disk();
     // มีรุ่นใหม่กว่าที่โหลดไว้ = ส่งเครื่องต่อให้มัน (เลือก "original version" ในเมนูบูตเพื่อข้าม)
     if !storage::is_locked() && !multiboot::has_option(multiboot_info, "original") {
@@ -201,11 +212,8 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     // ดิสก์ FAT (USB stick, การ์ด SD ฯลฯ) ทุกอันขึ้นที่ /mnt แบบอ่านอย่างเดียว
     let disks = disk::DISKS.lock().clone();
     fat::scan(&disks);
+    serial_println!("disks: done");
 
-    // ตั้งตาราง interrupt (ยังไม่เปิดรับ: เปิดหลังตั้งค่าเมาส์เสร็จใน start_interrupts)
-    paging::mirror();
-    gdt::init();
-    interrupts::init();
     gdt::guard_boot_stacks();
     vm::init_cpu();
     avx::init_cpu(true);
@@ -360,6 +368,7 @@ fn run_desktop(mut screen: Screen) -> ! {
         if !mouse_ok { "not found" } else if mouse::has_wheel() { "enabled, with wheel" } else { "enabled (no wheel)" }
     );
     start_interrupts(mouse_ok);
+    bootlog::stop();
 
     let mut keyboard = Keyboard::new();
     let mut mouse = Mouse::new();
@@ -446,6 +455,15 @@ fn start_interrupts(mouse_ok: bool) {
     ps2::enable_irqs(mouse_ok);
     interrupts::enable();
     serial_println!("interrupts: enabled");
+    // เครื่อง Intel รุ่นใหม่ ๆ บางเครื่องปิดนาฬิกาเก่า (PIT) ไว้: ไม่มี tick ใน 0.1 วินาที = ใช้นาฬิกาของ APIC แทน
+    let before = pic::ticks();
+    for _ in 0..1000 {
+        if pic::ticks() != before {
+            return;
+        }
+        usb::delay_us(100);
+    }
+    serial_println!("clock: no PIT, {}", if apic::be_the_clock() { "using the APIC timer" } else { "and no APIC timer: time will stand still" });
 }
 
 // ฟังก์ชันอื่นนอก kernel_main ก็เขียนจอได้แล้ว เพราะ println! ใช้ WRITER ตัวกลาง

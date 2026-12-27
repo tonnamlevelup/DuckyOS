@@ -102,3 +102,8 @@ python tools\mkuefi.py uefi\target\x86_64-unknown-uefi\release\bootx64.efi os-ue
 ```
 
 บูตได้ แต่ไฟล์อยู่ใน RAM เท่านั้น (ไดรเวอร์ USB ของเราใช้ได้เฉพาะ sector 512)
+
+## Dell Latitude 7480 (laptop ของผู้ใช้, 2026-12-27)
+
+- BIOS ไม่แสดงไดรฟ์ USB sector 4096 ใต้ UEFI แม้ใช้ไฟล์แบบ 4096 จึงวาง `bootx64.efi` เป็น `\EFI\DuckyOS\DuckyOS.efi` ในพาร์ทิชัน EFI ของ Windows แล้วเพิ่ม Boot Option เอง (ไฟล์เดียวมี OS ทั้งตัว)
+- รอบแรก: ตัวบูตทำงาน แล้วจอนิ่งที่ "Starting the kernel..." ยังไม่รู้สาเหตุ รุ่นถัดมาจึงพิมพ์ทุกขั้นบนจอ (`src/bootlog.rs`): สี่เหลี่ยมขาว 1 = firmware ปล่อยเครื่อง, 2 = ตารางหน้าของเรา, 3 = ก๊อปเคอร์เนลเสร็จ แล้วต่อด้วยข้อความของเคอร์เนล

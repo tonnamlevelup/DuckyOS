@@ -51,7 +51,8 @@ pub fn init() {
     // mask = บิตที่เป็น 1 คือ "ปิด" IRQ นั้น
     // master: เปิด IRQ 0 (timer), 1 (keyboard), 2 (สายไป slave) → 1111_1000
     // slave: เปิดเฉพาะ IRQ 12 (เมาส์) ซึ่งเป็นบิต 4 ของ slave → 1110_1111
-    outb(MASTER_DATA, 0b1111_1000);
+    // (build ด้วย env MYOS_NOPIT=1 = แกล้งเป็นเครื่องที่ไม่มี PIT ไว้ทดสอบ)
+    outb(MASTER_DATA, if option_env!("MYOS_NOPIT").is_some() { 0b1111_1001 } else { 0b1111_1000 });
     let disk = crate::ata::INTERRUPTS.load(Ordering::Relaxed); // IRQ 14 = ดิสก์ IDE ช่องแรก
     outb(SLAVE_DATA, if disk { 0b1010_1111 } else { 0b1110_1111 });
 
@@ -67,6 +68,20 @@ fn io_wait() {
     outb(0x80, 0);
 }
 
+// เวลาเดินไป 1/100 วินาที (จาก PIT หรือจาก APIC ถ้าเครื่องไม่มี PIT)
+pub fn tick() {
+    let clock = unsafe { core::arch::x86_64::_rdtsc() };
+    if TICKS.load(Ordering::Relaxed) % 64 == 0 {
+        let before = MARK.swap(clock, Ordering::Relaxed);
+        if before != 0 {
+            let (new, old) = (clock.wrapping_sub(before) / 64, PER_TICK.load(Ordering::Relaxed));
+            PER_TICK.store(if old == 0 { new } else { (old * 7 + new.min(old * 4)) / 8 }, Ordering::Relaxed);
+        }
+    }
+    TICK_AT.store(clock, Ordering::Release); // ก่อนนับ tick: คนที่อ่านตรงกลางได้เวลาช้าไปนิดเดียว ไม่ล้ำหน้า
+    TICKS.fetch_add(1, Ordering::Release);
+}
+
 // ถูกเรียกจาก interrupts.rs เมื่อ IRQ เข้ามา (ตอนนี้ interrupt ปิดอยู่ จึงไม่มีอะไรมาขัดซ้อน)
 pub fn handle_irq(irq: u8) {
     // IRQ 7 และ 15 อาจเป็น "spurious" (สัญญาณหลอก) ต้องเช็กกับ PIC ก่อนว่ามีจริงไหม
@@ -79,18 +94,7 @@ pub fn handle_irq(irq: u8) {
     }
 
     match irq {
-        0 => {
-            let clock = unsafe { core::arch::x86_64::_rdtsc() };
-            if TICKS.load(Ordering::Relaxed) % 64 == 0 {
-                let before = MARK.swap(clock, Ordering::Relaxed);
-                if before != 0 {
-                    let (new, old) = (clock.wrapping_sub(before) / 64, PER_TICK.load(Ordering::Relaxed));
-                    PER_TICK.store(if old == 0 { new } else { (old * 7 + new.min(old * 4)) / 8 }, Ordering::Relaxed);
-                }
-            }
-            TICK_AT.store(clock, Ordering::Release); // ก่อนนับ tick: คนที่อ่านตรงกลางได้เวลาช้าไปนิดเดียว ไม่ล้ำหน้า
-            TICKS.fetch_add(1, Ordering::Release);
-        }
+        0 => tick(),
         1 | 12 => crate::ps2::handle_irq(),
         14 => crate::ata::handle_irq(),
         _ => {}
