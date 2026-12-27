@@ -172,7 +172,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "ln", "zip", "unzip", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "nice", "renice", "top", "cores", "gfxbench", "gpu", "licenses", "dmesg", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "wifi", "mount", "growdisk", "cryptdisk", "swapon", "swapoff", "quota", "setquota", "repquota", "osupdate", "debian",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "nice", "renice", "top", "cores", "gfxbench", "gpu", "licenses", "dmesg", "battery", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "wifi", "mount", "growdisk", "cryptdisk", "swapon", "swapoff", "quota", "setquota", "repquota", "osupdate", "debian",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf",
 ];
@@ -209,7 +209,7 @@ fn needs_shell(line: &str, command: &str) -> bool {
 
 // คำสั่งในตัวที่พิมพ์ผลออกมาแล้วจบเลย: ผลของมันลงไฟล์ด้วย > ได้
 const PRINTS: &[&str] = &[
-    "echo", "ls", "cat", "ps", "df", "dmesg", "free", "mem", "date", "uptime", "uname", "whoami", "id", "groups", "users", "history", "cal", "help", "pwd", "tools", "cores", "gpu",
+    "echo", "ls", "cat", "ps", "df", "dmesg", "battery", "free", "mem", "date", "uptime", "uname", "whoami", "id", "groups", "users", "history", "cal", "help", "pwd", "tools", "cores", "gpu",
     "volume", "ifconfig", "mount", "calc", "quota", "repquota", "trash",
 ];
 
@@ -2185,6 +2185,13 @@ impl Terminal {
                 }
             }
             "mem" => self.mem(),
+            "battery" => match crate::battery::info() {
+                Some(b) => {
+                    let _ = writeln!(self, "{}%  {}{}", b.percent, b.state_text(), b.time_text().map_or(String::new(), |t| alloc::format!("  {}", t)));
+                    let _ = writeln!(self, "capacity {}{}", b.capacity, b.health.map_or(String::new(), |h| alloc::format!("  (health {}%)", h)));
+                }
+                None => self.error("battery: none that DuckyOS can read (dmesg battery shows why)"),
+            },
             // ข้อความของเคอร์เนลตั้งแต่เปิดเครื่อง: dmesg usb = เฉพาะบรรทัดที่มีคำนี้
             "dmesg" => {
                 for line in crate::serial::book().lines().filter(|l| l.contains(args)) {

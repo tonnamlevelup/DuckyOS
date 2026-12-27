@@ -255,6 +255,12 @@ OS แนว Unix เขียนด้วย Rust ทำเพื่อเร�
   - `usb::now()` เดินตั้งแต่ก่อน timer เริ่ม, `delay_us` วัดเวลาจริงด้วย TSC (CPUID 0x15 หรือเทียบ PIT ช่อง 2)
   - คำสั่ง `dmesg [คำ]` = ข้อความ serial 64 KB ล่าสุด (`serial::book`): เครื่องจริงมีปัญหาให้ขอรูป `dmesg usb` / `dmesg disk`
   - ทดสอบ: build ด้วย env `MYOS_USB_TROUBLE=1` แล้วเปิด QEMU ด้วย `-fw_cfg name=opt/usb,string=KIND` (slow late never stuck notready big liar) | ไดรฟ์ 6 TB: แปลงแผ่นเป็น qcow2 แล้ว resize, `logical_block_size=4096`
+- **แบตเตอรี่ (2026-12-28, ผู้ใช้ขอ)**: `src/aml.rs` = ตัวแปลภาษา AML ของ ACPI (เขียนเองจากสเปก) | `src/acpi_battery.rs` = ถามแบต/สายชาร์จ + คุยกับชิป EC (สองไฟล์นี้ไม่พึ่งเคอร์เนล) | `src/battery.rs` = งาน "battery" (ทุก 5 วินาที) ที่แตะเครื่องจริง ผลอยู่ที่ `battery::info()`
+  - หน้าจอ: ไอคอนกับ % ซ้ายของนาฬิกา (เฉพาะเครื่องที่มีแบต: ไอคอนอื่นขยับซ้าย 78 จุด), เมนู, Settings > Battery, คำสั่ง `battery`, เตือนที่ 15% และ 5%
+  - **ความปลอดภัย ห้ามผ่อน** (โค้ด AML มาจาก firmware): `Real` ห้ามแตะ RAM ที่ OS ใช้ (`heap::is_ram`) และพอร์ตที่เราคุมเอง (`ours`), เขียน PCI/CMOS = รับไว้เฉย ๆ, จำกัดจำนวนขั้น/ความลึก/ขนาด | เครื่องตั้งโต๊ะ (FADT profile) ไม่รันเลย | รัน `_INI` เฉพาะที่เกี่ยวกับแบต
+  - `Rc` ใช้ข้ามงานไม่ได้: `Machine` ต้องอยู่ในงาน battery งานเดียว
+  - ทดสอบ: `cd tools/amltest; cargo run --release -- load DIR` (ตาราง ACPI จริงจาก registry ของ Windows: HKLM\HARDWARE\ACPI ห้าม commit), `fuzz DIR 40`, `battery FILE` | ใน QEMU: `python tools/batterytable.py OUT drain|charge|full|low` แล้ว `-acpitable file=OUT`
+  - ยังไม่มี: Notify/SCI (ถามเองเป็นระยะแทน), Load ตารางเพิ่มขณะรัน, ปิดเครื่องเองเมื่อแบตหมด, พักเครื่อง (sleep)
 - `src/bootlog.rs` — ข้อความ serial ตอนบูตขึ้นจอด้วย (เฉพาะเมื่อตัวบูตส่งตัวเลือก "log": ตัวบูต UEFI ส่งเสมอ) จน `bootlog::stop()` | ห้ามใช้ heap/กุญแจในนี้ | IDT ตั้งตั้งแต่หลัง heap: ไดรเวอร์ที่พังตอนบูตจะขึ้น panic บนจอ
 - **เครื่องที่ไม่มี PIT (2026-12-27)**: ไม่มี tick ใน 0.1 วินาที → `apic::be_the_clock()` (วัดกับ RTC) | ทดสอบ: build ด้วย env `MYOS_NOPIT=1`
 - `src/serial.rs` — `serial_print!`/`serial_println!` ออก COM1 0x3F8 (มีกุญแจกันข้อความปนกัน) | **ห้ามผ่อน**: ห้ามส่งแป้นที่พิมพ์ รหัสผ่าน กุญแจ หรือเนื้อหาไฟล์ออกทางนี้ (เคยส่งทุกตัวที่พิมพ์รวมรหัสผ่านจนถึง 2026-12-26) | ทดสอบว่าแป้นถึง OS ให้ดูจากภาพหน้าจอ

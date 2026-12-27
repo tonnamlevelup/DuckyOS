@@ -95,6 +95,12 @@ fn from_bcd(value: u8) -> u8 {
 // อ่านหนึ่งค่า = เขียนเลขช่องแล้วอ่านผล สองคอร์ทำพร้อมกันจะได้ค่าของช่องผิด จึงต้องทีละคน
 static LOCK: crate::spin::SpinLock<()> = crate::spin::SpinLock::new(());
 
+// ไบต์ไหนก็ได้ในหน่วยความจำของชิปนาฬิกา (โค้ด ACPI ของ firmware ขออ่าน)
+pub fn cmos(at: u8) -> u8 {
+    let _guard = LOCK.lock();
+    read_register(at & 0x7F)
+}
+
 pub fn now() -> DateTime {
     let _guard = LOCK.lock();
     // อ่านจนได้สองรอบติดกันที่ตรงกัน

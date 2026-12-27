@@ -122,6 +122,12 @@ struct Power {
 }
 
 static POWER: SpinLock<Option<Power>> = SpinLock::new(None);
+static CODE: SpinLock<(bool, Vec<(usize, usize)>)> = SpinLock::new((true, Vec::new()));
+
+// ตารางที่เป็นโค้ด AML (DSDT ก่อน แล้ว SSDT ตามลำดับ) และเครื่องนี้เป็นแบบตั้งโต๊ะ/เซิร์ฟเวอร์ไหม
+pub fn code_tables() -> (bool, Vec<(usize, usize)>) {
+    CODE.lock().clone()
+}
 
 const OS_IN_CHARGE: u16 = 1; // SCI_EN ใน PM1 Control
 const SLEEP_NOW: u16 = 1 << 13; // SLP_EN
@@ -193,6 +199,9 @@ pub fn init(boot_info: usize) {
     let new_code = if has(148) { read::<u64>(fadt + 140) as usize } else { 0 };
     let code = table(new_code).or_else(|| table(read::<u32>(fadt + 40) as usize));
     let more = tables.iter().filter(|t| &t.0 == b"SSDT").map(|t| (t.1, t.2));
+    // ชนิดของเครื่องตาม FADT: 1 ตั้งโต๊ะ, 3 workstation, 4-7 เซิร์ฟเวอร์และเครื่องเฉพาะงาน (2 = โน้ตบุ๊ก, 8 = แท็บเล็ต, 0 = ไม่บอก)
+    let profile = read::<u8>(fadt + 45);
+    *CODE.lock() = (matches!(profile, 1 | 3..=7), code.into_iter().chain(more.clone()).collect());
     let off = code.into_iter().chain(more).find_map(|(start, length)| {
         // SAFETY: ตารางผ่าน checksum แล้ว และอยู่ใน RAM ที่ firmware จองไว้
         off_type(unsafe { core::slice::from_raw_parts(start as *const u8, length) })

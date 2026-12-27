@@ -16,6 +16,9 @@ mod vga;
 #[macro_use]
 mod serial;
 mod acpi;
+mod acpi_battery;
+mod aml;
+mod battery;
 mod ahci;
 mod apic;
 mod smp;
@@ -277,6 +280,10 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
         tasks::release(task);
     }
     acpi::init(multiboot_info); // วิธีปิดเครื่องของเครื่องนี้
+    // แบตเตอรี่ (โน้ตบุ๊ก): เครื่องที่ไม่มี งานนี้จบเองทันที
+    if let Some(task) = tasks::spawn("battery", false, battery::run) {
+        tasks::release(task);
+    }
     if let Some(task) = tasks::spawn("powerbutton", false, acpi::watch_button) {
         tasks::release(task);
     }

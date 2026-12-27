@@ -51,6 +51,7 @@ pub enum Page {
     Wifi,
     Sound,
     Bluetooth,
+    Battery,
     Display,
     Personalization,
     Language,
@@ -59,7 +60,7 @@ pub enum Page {
     About,
 }
 
-const PAGES: [(Page, &str, Icon, &str); 10] = [
+const PAGES: [(Page, &str, Icon, &str); 11] = [
     // หน้า, ชื่อ, ไอคอน, คำอื่นที่คนอาจพิมพ์ค้น
     (Page::Accounts, "Accounts", Icon::Accounts, "user password login lock"),
     (Page::Display, "Display", Icon::Display, "screen resolution monitor"),
@@ -68,6 +69,7 @@ const PAGES: [(Page, &str, Icon, &str); 10] = [
     (Page::Network, "Network", Icon::Network, "internet dns ip lan"),
     (Page::Sound, "Sound", Icon::Sound, "volume speaker audio mute"),
     (Page::Bluetooth, "Bluetooth", Icon::Bluetooth, "wireless mouse headphones"),
+    (Page::Battery, "Battery", Icon::Battery, "power charge charger laptop health"),
     (Page::Language, "Keyboard", Icon::Keyboard, "language thai english typing"),
     (Page::Storage, "Storage", Icon::Storage, "disk usb space"),
     (Page::About, "About", Icon::About, "system memory processor version"),
@@ -139,6 +141,7 @@ pub struct Settings {
     sound: audio::Info,
     bluetooth: bluetooth::Info,
     wifi: wifi::Info,
+    battery: Option<crate::battery::Info>,
     wifi_top: usize,             // แถวแรกที่แสดง (เลื่อนด้วยล้อเมาส์)
     joining: Option<wifi::Row>,  // เครือข่ายที่ฟอร์มกำลังถามรหัส
     stage: crate::update::Stage, // การอัปเดตที่วาดอยู่ (หน้า About)
@@ -169,6 +172,7 @@ impl Settings {
             sound: audio::info(),
             bluetooth: bluetooth::info(),
             wifi: wifi::info(),
+            battery: None,
             wifi_top: 0,
             joining: None,
             up: 0,
@@ -203,6 +207,7 @@ impl Settings {
         self.wallpaper = wallpaper::load();
         self.read_users();
         self.look_for_wifi();
+        self.battery = crate::battery::info();
     }
 
     // พื้นหลังเปลี่ยนจากที่อื่น (เมนูของไฟล์, Terminal)
@@ -237,6 +242,11 @@ impl Settings {
             let info = bluetooth::info();
             network |= info != self.bluetooth;
             self.bluetooth = info;
+        }
+        if self.page == Page::Battery && now % 20 < 2 {
+            let info = crate::battery::info();
+            network |= info != self.battery;
+            self.battery = info;
         }
         if self.page == Page::Wifi && now % 10 < 2 {
             let info = wifi::info();
@@ -732,6 +742,54 @@ impl Settings {
         }
     }
 
+    fn draw_battery(&self, c: &mut Canvas, b: Rect) {
+        let Some(i) = &self.battery else {
+            c.draw_text(b.x, b.y + 44, "This computer has no battery that DuckyOS can read", DIM.now());
+            return;
+        };
+        // ก้อนใหญ่: กรอบ, ขั้ว, ระดับ
+        let r = Rect::new(b.x, b.y + 48, 150, 66);
+        let level = if i.plugged() {
+            GOOD.now()
+        } else if i.percent <= crate::battery::LOW {
+            BAD.now()
+        } else {
+            ACCENT
+        };
+        c.blend_round(Rect::new(r.right() + 1, r.y + 20, 7, 26), 3, BUTTON.now(), 255);
+        c.blend_round(r, 12, BUTTON.now(), 255);
+        let inside = (r.w - 12) * i.percent as i32 / 100;
+        c.blend_round(Rect::new(r.x + 6, r.y + 6, inside.max(12), r.h - 12), 7, level, 255);
+        let x = r.right() + 28;
+        c.draw_text_scaled(x, r.y + 2, &format!("{}%", i.percent), TEXT.now(), 2);
+        c.draw_text(x, r.y + 32, i.state_text(), if i.plugged() { GOOD.now() } else { TEXT.now() });
+        c.draw_text(x, r.y + 52, &i.time_text().unwrap_or_default(), DIM.now());
+        let watts = |mw: u32| format!("{}.{} W {}", mw / 1000, mw / 100 % 10, if i.plugged() { "going in" } else { "in use" });
+        let mut lines = alloc::vec![("Capacity", i.capacity.clone())];
+        if let Some(health) = i.health {
+            let word = match health {
+                80.. => "good",
+                50.. => "worn, holds less than when it was new",
+                _ => "very worn, a new battery would help",
+            };
+            lines.push(("Health", format!("{}%  ({})", health, word)));
+        }
+        lines.extend(i.power.map(|p| ("Power", watts(p))));
+        lines.extend(i.millivolts.map(|v| ("Voltage", format!("{}.{} V", v / 1000, v / 100 % 10))));
+        lines.extend(i.cycles.map(|n| ("Charged", format!("{} times", n))));
+        if !i.model.trim().is_empty() {
+            lines.push(("Model", i.model.clone()));
+        }
+        if i.count > 1 {
+            lines.push(("Batteries", format!("{}, shown as one", i.count)));
+        }
+        for (n, (label, text)) in lines.iter().enumerate() {
+            let y = b.y + 144 + n as i32 * 26;
+            c.draw_text(b.x, y, label, DIM.now());
+            c.draw_text(b.x + 110, y, &crate::desktop::fit_text(text, b.w - 110), TEXT.now());
+        }
+    }
+
     fn draw_wifi(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
         if !wifi::available() {
             c.draw_text(b.x, b.y + 44, "This computer has no Wi-Fi card that DuckyOS knows (Intel 8265)", DIM.now());
@@ -1170,6 +1228,7 @@ impl Settings {
             Page::Sound => self.draw_sound(c, x, y, b),
             Page::Bluetooth => self.draw_bluetooth(c, x, y, b),
             Page::Wifi => self.draw_wifi(c, x, y, b),
+            Page::Battery => self.draw_battery(c, b),
             Page::Display => self.draw_display(c, x, y, b),
             Page::Personalization => {
                 self.draw_papers(c, x, y, b);

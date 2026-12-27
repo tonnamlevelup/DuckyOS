@@ -406,6 +406,7 @@ enum Target {
     Language,
     Sound,
     Net,
+    Battery, // มีเฉพาะเครื่องที่มีแบตเตอรี่
     Clock,
     Downloads, // มีเฉพาะตอนกำลังโหลดไฟล์
     Dock(AppKind), // ไอคอนแอปใน Dock
@@ -565,6 +566,7 @@ enum MenuCmd {
     DockRemove(AppKind),
     CancelDownload(u32),
     OpenDownloads,
+    Page(Page), // เปิดหน้านี้ใน Settings
     Label,     // หัวเมนู กดไม่ได้
     Separator, // เส้นคั่น
 }
@@ -668,6 +670,7 @@ pub struct Desktop {
     right_down: bool,
     wallpaper: usize, // ลำดับใน wallpaper::WALLPAPERS
     downloads: Vec<crate::downloads::Item>, // ที่กำลังโหลดอยู่ (สำเนาไว้วาด)
+    battery: Option<crate::battery::Info>, // แบตเตอรี่ที่วาดไว้ (None = ไม่มี ไม่ต้องมีไอคอน)
     wifi_bars: i32,          // แท่งสัญญาณที่วาดไว้ (0 = ไม่ได้ใช้ Wi-Fi)
     net_status: net::Status, // สถานะเน็ตที่วาดไอคอนไว้ (เปลี่ยนเมื่อไรวาดไอคอนใหม่)
     net_menu_open: bool,
@@ -759,6 +762,7 @@ impl Desktop {
             right_down: false,
             wallpaper: 0,
             wifi_bars: 0,
+            battery: None,
             net_status: net::Status::Starting,
             downloads: Vec::new(),
             net_menu_open: false,
@@ -3558,6 +3562,16 @@ impl Desktop {
                 self.net_menu_open = true;
                 self.mark_sheet(shadowed(self.net_menu_rect()).union(self.target_rect(Target::Net)));
             }
+            Target::Battery => {
+                let Some(b) = &self.battery else { return };
+                let mut items = vec![item("Battery", &alloc::format!("{}%", b.percent), MenuCmd::Label, false), item(b.state_text(), "", MenuCmd::Label, false)];
+                if let Some(time) = b.time_text() {
+                    items.push(item(&time, "", MenuCmd::Label, false));
+                }
+                items.push(separator());
+                items.push(item("Battery settings", "", MenuCmd::Page(Page::Battery), true));
+                self.open_menu(self.target_rect(Target::Battery).x, BAR_H + 2, items);
+            }
             Target::Clock => self.open_app("calendar"),
             Target::Downloads => {
                 let mut items: Vec<MenuItem> = Vec::new();
@@ -4280,6 +4294,15 @@ impl Desktop {
                 self.mark_sheet(shadowed(self.net_menu_rect()));
             }
         }
+        // แบตเตอรี่: เปลี่ยน = วาดไอคอนใหม่ (เพิ่งมี/หายไป = ไอคอนอื่นขยับ วาดทั้งครึ่งขวาของแถบ)
+        let battery = crate::battery::info();
+        if battery != self.battery {
+            if battery.is_some() != self.battery.is_some() {
+                self.mark_sheet(Rect::new(self.width / 2, 0, self.width - self.width / 2, BAR_H));
+            }
+            self.battery = battery;
+            self.mark_sheet(self.target_rect(Target::Battery));
+        }
         // เสียง: ความดัง/รูเสียบเปลี่ยน = วาดไอคอนและเมนูใหม่
         let sound = audio::info();
         if (sound.volume, sound.muted, &sound.card, &sound.outputs) != (self.sound.volume, self.sound.muted, &self.sound.card, &self.sound.outputs) {
@@ -4894,10 +4917,14 @@ impl Desktop {
         }
         let clock = Rect::new(self.width - 8 - 136, 0, 136, BAR_H);
         let small = |right: i32, w: i32| Rect::new(right - 2 - w, 0, w, BAR_H);
-        let net = small(clock.x, 36);
+        let battery = small(clock.x, 76);
+        let net = small(if self.battery.is_some() { battery.x } else { clock.x }, 36);
         let sound = small(net.x, 36);
         let lang = small(sound.x, 42);
         out.extend([(clock, Target::Clock), (net, Target::Net), (sound, Target::Sound), (lang, Target::Language)]);
+        if self.battery.is_some() {
+            out.push((battery, Target::Battery));
+        }
         if !self.downloads.is_empty() {
             out.push((small(lang.x, 62), Target::Downloads));
         }
@@ -5052,6 +5079,14 @@ impl Desktop {
                 Target::Sound => {
                     glow(c, hover || self.sound_menu_open);
                     draw_speaker(c, r.x + 8, r.y + 6, &self.sound);
+                }
+                Target::Battery => {
+                    glow(c, hover);
+                    if let Some(b) = &self.battery {
+                        let text = alloc::format!("{}%", b.percent);
+                        c.draw_text(r.x + 40 - text_width(&text), r.y + 6, &text, TASKBAR_TEXT.now());
+                        draw_battery(c, r.x + 45, r.y + 8, b);
+                    }
                 }
                 Target::Net => {
                     glow(c, hover || self.net_menu_open);
@@ -6142,6 +6177,7 @@ impl Desktop {
             MenuCmd::Power(StartTarget::LogOut) => self.log_out(),
             MenuCmd::Power(_) => {}
             MenuCmd::CancelDownload(id) => crate::downloads::cancel(id),
+            MenuCmd::Page(page) => self.open_settings(page),
             MenuCmd::OpenDownloads => {
                 let dir = crate::fs::join(&self.home, crate::downloads::FOLDER);
                 self.open_files(&dir);
@@ -6334,6 +6370,30 @@ fn blend_round(c: &mut Canvas, r: Rect, color: Rgb, alpha: u32) {
 }
 
 // ลำโพง 20x16 + คลื่นเสียงตามความดัง (ปิดเสียง/ไม่มีการ์ด = กากบาท)
+// แบตเตอรี่ 24 x 12 จุด: ระดับ, สีแดงเมื่อใกล้หมด, สีเขียว + สายฟ้าเมื่อเสียบสาย
+fn draw_battery(c: &mut Canvas, x: i32, y: i32, b: &crate::battery::Info) {
+    let ink = TASKBAR_TEXT.now();
+    c.stroke_rect(Rect::new(x, y, 23, 12), TASKBAR_DIM.now());
+    c.fill_rect(Rect::new(x + 24, y + 4, 2, 4), TASKBAR_DIM.now());
+    let color = if b.plugged() {
+        crate::theme::GOOD.now()
+    } else if b.percent <= crate::battery::LOW {
+        crate::theme::BAD.now()
+    } else {
+        ink
+    };
+    c.fill_rect(Rect::new(x + 2, y + 2, (19 * b.percent as i32 / 100).max(1), 8), color);
+    if b.plugged() {
+        // สายฟ้า: แต่ละแถว (เยื้อง, กว้าง) ขอบมืดก่อนแล้วตัวขาว
+        const BOLT: [(i32, i32); 10] = [(4, 2), (3, 3), (2, 3), (1, 3), (0, 7), (0, 7), (3, 3), (2, 3), (2, 2), (1, 2)];
+        for (color, grow) in [(PANEL.now(), 1), (ink, 0)] {
+            for (i, &(from, width)) in BOLT.iter().enumerate() {
+                c.fill_rect(Rect::new(x + 8 + from - grow, y + 1 + i as i32, width + 2 * grow, 1), color);
+            }
+        }
+    }
+}
+
 fn draw_speaker(c: &mut Canvas, x: i32, y: i32, sound: &audio::Info) {
     let off = sound.muted || sound.volume == 0 || sound.card.is_empty();
     let color = if off { TASKBAR_DIM.now() } else { TASKBAR_TEXT.now() };
