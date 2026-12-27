@@ -165,7 +165,7 @@ struct Big([u8; 65536]); // buffer 64 KiB (TRB ห้ามข้ามเส้
 enum Kind {
     Keyboard { dci: u8, ring: Ring, buffer: Box<Small>, previous: [u8; 8] },
     Mouse { dci: u8, ring: Ring, buffer: Box<Small> },
-    Storage { in_dci: u8, in_ring: Ring, out_dci: u8, out_ring: Ring, buffer: Box<Big>, tag: u32, sectors: u32 },
+    Storage { in_dci: u8, in_ring: Ring, out_dci: u8, out_ring: Ring, buffer: Box<Big>, tag: u32, sectors: u64, unit: u64, caches: bool },
     Bluetooth { events: Listener, acl: Listener, out_dci: u8, out_ring: Ring },
     Hub { usb3: bool, ports: Vec<Port> },
     Other,
@@ -257,7 +257,7 @@ struct Port {
 // นานกว่านั้นอาจถูกเอาไปแก้ที่เครื่องอื่น สิ่งที่เราจำไว้ใน RAM ไม่ตรงแล้ว ห้ามใช้ต่อ
 struct Lost {
     identity: Vec<u8>,
-    sectors: u32,
+    sectors: u64,
     drive: u32,
     at: u64,
 }
@@ -884,12 +884,12 @@ impl Xhci {
             let in_ring = Ring::new();
             let out_ring = Ring::new();
             self.configure(&device, &[(in_dci, 6, in_size, 0, in_ring.address()), (out_dci, 2, out_size, 0, out_ring.address())], speed)?;
-            device.kind = Kind::Storage { in_dci, in_ring, out_dci, out_ring, buffer: big, tag: 1, sectors: 0 };
+            device.kind = Kind::Storage { in_dci, in_ring, out_dci, out_ring, buffer: big, tag: 1, sectors: 0, unit: 1, caches: true };
             device.identity = self.identity(&mut device);
-            let sectors = self.storage_start(&mut device);
-            serial_println!("usb: port {} USB drive, {} MB", port, sectors as u64 * 512 >> 20);
-            if let Kind::Storage { sectors: s, .. } = &mut device.kind {
-                *s = sectors;
+            let (sectors, unit) = self.storage_start(&mut device);
+            serial_println!("usb: port {} USB drive, {} MB, {}-byte sectors", port, sectors >> 11, unit * 512);
+            if let Kind::Storage { sectors: s, unit: u, .. } = &mut device.kind {
+                (*s, *u) = (sectors, unit);
             }
             let now = crate::pic::ticks();
             let same = self.lost.iter().position(|l| l.identity == device.identity && l.sectors == sectors && now - l.at < SAME_DRIVE);
@@ -1106,7 +1106,8 @@ impl Xhci {
 
     // ---------- แฟลชไดรฟ์ (Bulk-Only Transport + SCSI) ----------
 
-    fn storage_start(&mut self, device: &mut Device) -> u32 {
+    // (ความจุเป็น 512 ไบต์, sector จริง = กี่ 512) ความจุ 0 = ใช้ไม่ได้
+    fn storage_start(&mut self, device: &mut Device) -> (u64, u64) {
         // บางอันต้องรอสักพักกว่าจะพร้อม: ลอง TEST UNIT READY หลายครั้ง
         for _ in 0..20 {
             if self.scsi(device, &[0x00, 0, 0, 0, 0, 0], 0, false).is_some() {
@@ -1117,18 +1118,20 @@ impl Xhci {
         // READ CAPACITY(10): ตอบ sector สุดท้าย + ขนาด sector (big endian)
         let mut capacity = [0u8; 8];
         if self.scsi(device, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, false).is_none() {
-            return 0;
+            return (0, 1);
         }
         if let Kind::Storage { buffer, .. } = &device.kind {
             capacity.copy_from_slice(&buffer.0[..8]);
         }
         let last = u32::from_be_bytes([capacity[0], capacity[1], capacity[2], capacity[3]]);
         let block = u32::from_be_bytes([capacity[4], capacity[5], capacity[6], capacity[7]]);
-        if block != 512 {
+        if block != 512 && block != 4096 {
             serial_println!("usb: drive uses {}-byte sectors, not supported", block);
-            return 0;
+            return (0, 1);
         }
-        last.saturating_add(1)
+        // 0xFFFFFFFF = ใหญ่เกินที่คำสั่งนี้บอกได้ ใช้เท่าที่ READ(10) ไปถึง
+        let unit = block as u64 / 512;
+        (last.saturating_add(1) as u64 * unit, unit)
     }
 
     // ส่งคำสั่ง SCSI หนึ่งคำสั่ง ข้อมูลอยู่ใน buffer ของอุปกรณ์ (length ไบต์) write = ส่งออกไปที่ไดรฟ์
@@ -1177,13 +1180,40 @@ impl Xhci {
         Some(())
     }
 
-    fn storage_io(&mut self, drive: u32, lba: u32, data: &mut [u8], write: bool) -> Option<()> {
+    // lba และความยาวนับเป็น 512 ไบต์ ไดรฟ์แบบ 4096: ส่วนที่ไม่ลงขอบ อ่านทั้ง sector จริงมาแก้แล้วเขียนกลับ
+    fn storage_io(&mut self, drive: u32, lba: u64, data: &mut [u8], write: bool) -> Option<()> {
         let index = self.devices.iter().position(|d| d.drive == drive && !d.broken)?;
         let mut device = self.devices.swap_remove(index);
-        let mut result = Some(());
+        let unit = if let Kind::Storage { unit, .. } = device.kind { unit } else { 1 };
+        let count = (data.len() / 512) as u64;
+        let result = if lba % unit == 0 && count % unit == 0 {
+            self.storage_whole(&mut device, unit, lba, data, write)
+        } else {
+            let first = lba / unit * unit;
+            let last = (lba + count).div_ceil(unit) * unit;
+            let mut all = alloc::vec![0u8; ((last - first) * 512) as usize];
+            let at = ((lba - first) * 512) as usize;
+            self.storage_whole(&mut device, unit, first, &mut all, false).and_then(|_| {
+                if write {
+                    all[at..at + data.len()].copy_from_slice(data);
+                    self.storage_whole(&mut device, unit, first, &mut all, true)
+                } else {
+                    data.copy_from_slice(&all[at..at + data.len()]);
+                    Some(())
+                }
+            })
+        };
+        if result.is_none() {
+            device.broken = true;
+        }
+        self.devices.push(device);
+        result
+    }
+
+    fn storage_whole(&mut self, device: &mut Device, unit: u64, lba: u64, data: &mut [u8], write: bool) -> Option<()> {
         for (i, chunk) in data.chunks_mut(65536).enumerate() {
-            let at = lba + (i * 128) as u32;
-            let count = (chunk.len() / 512) as u16;
+            let at = u32::try_from((lba + i as u64 * 128) / unit).ok()?;
+            let count = (chunk.len() as u64 / 512 / unit) as u16;
             let opcode = if write { 0x2A } else { 0x28 }; // WRITE(10) / READ(10)
             let a = at.to_be_bytes();
             let c = count.to_be_bytes();
@@ -1193,19 +1223,28 @@ impl Xhci {
                     buffer.0[..chunk.len()].copy_from_slice(chunk);
                 }
             }
-            if self.scsi(&mut device, &command, chunk.len(), write).is_none() {
-                device.broken = true;
-                result = None;
-                break;
-            }
+            self.scsi(device, &command, chunk.len(), write)?;
             if !write {
                 if let Kind::Storage { buffer, .. } = &device.kind {
                     chunk.copy_from_slice(&buffer.0[..chunk.len()]);
                 }
             }
         }
+        Some(())
+    }
+
+    // SYNCHRONIZE CACHE: ของที่ไดรฟ์ยังพักไว้ต้องลงจริงก่อนคืน (SSD แบบ USB มีที่พัก) ไดรฟ์ที่ไม่รู้จักคำสั่งนี้ = ไม่มีที่พัก
+    fn storage_flush(&mut self, drive: u32) -> Option<()> {
+        let index = self.devices.iter().position(|d| d.drive == drive && !d.broken)?;
+        let mut device = self.devices.swap_remove(index);
+        if let Kind::Storage { caches: true, .. } = device.kind {
+            let done = self.scsi(&mut device, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, false).is_some();
+            if let (false, Kind::Storage { caches, .. }) = (done, &mut device.kind) {
+                *caches = false;
+            }
+        }
         self.devices.push(device);
-        result
+        Some(())
     }
 }
 
@@ -1329,20 +1368,27 @@ pub fn bluetooth_send(data: &[u8], command: bool) -> bool {
 // ---------- ให้ disk.rs ใช้แฟลชไดรฟ์ ----------
 
 // (เลขประจำตัว, จำนวน sector) ของแฟลชไดรฟ์ทุกอัน
-pub fn drives() -> Vec<(u32, u32)> {
+// (เลขประจำตัว, ความจุเป็น 512 ไบต์, sector จริง = กี่ 512)
+pub fn drives() -> Vec<(u32, u64, u64)> {
     let controllers = CONTROLLERS.lock();
     let mut out = Vec::new();
     for d in controllers.iter().flat_map(|c| &c.devices) {
-        if let Kind::Storage { sectors, .. } = d.kind {
+        if let Kind::Storage { sectors, unit, .. } = d.kind {
             if sectors > 0 {
-                out.push((d.drive, sectors));
+                out.push((d.drive, sectors, unit));
             }
         }
     }
     out
 }
 
-pub fn drive_io(drive: u32, lba: u32, data: &mut [u8], write: bool) -> bool {
+pub fn drive_flush(drive: u32) -> bool {
+    let mut controllers = CONTROLLERS.lock();
+    let Some(c) = controllers.iter_mut().find(|c| c.devices.iter().any(|d| d.drive == drive)) else { return false };
+    c.storage_flush(drive).is_some()
+}
+
+pub fn drive_io(drive: u32, lba: u64, data: &mut [u8], write: bool) -> bool {
     let mut controllers = CONTROLLERS.lock();
     let Some(c) = controllers.iter_mut().find(|c| c.devices.iter().any(|d| d.drive == drive)) else { return false };
     c.storage_io(drive, lba, data, write).is_some()
@@ -1363,8 +1409,8 @@ pub fn watch() -> String {
         for item in news.drain(..) {
             match item {
                 News::Drive(drive) => {
-                    let Some((_, sectors)) = drives().into_iter().find(|d| d.0 == drive) else { continue };
-                    let text = crate::fat::plugged(crate::disk::add_usb(drive, sectors));
+                    let Some((_, sectors, unit)) = drives().into_iter().find(|d| d.0 == drive) else { continue };
+                    let text = crate::fat::plugged(crate::disk::add_usb(drive, sectors, unit));
                     let text = if crate::storage::is_on(drive) { String::from("Your files are back, everything is being saved again") } else { text };
                     *crate::vm::NOTICE.lock() = Some(text);
                 }

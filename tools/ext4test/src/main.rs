@@ -128,7 +128,7 @@ fn snapshot(v: &mut Volume<Mem>) -> Result<Tree, Error> {
 }
 
 // our own fsck: every block and inode used exactly once, and all the counts right
-fn check(v: &mut Volume<Mem>) {
+fn check<D: Device>(v: &mut Volume<D>) {
     let mut inodes = BTreeMap::new();
     v.each_inode(|ino, a, _| { inodes.insert(ino, a); }).unwrap();
     let mut links: BTreeMap<u32, u32> = BTreeMap::new();
@@ -157,6 +157,70 @@ fn check(v: &mut Volume<Mem>) {
         }
     }
     v.verify(&blocks);
+}
+
+// A disk of any size: only the 4 KiB pieces that are not zero take memory.
+#[derive(Clone, Default)]
+struct Sparse(Rc<RefCell<HashMap<u64, Box<[u8; 4096]>>>>);
+impl Device for Sparse {
+    fn read(&self, sector: u64, out: &mut [u8]) -> Result<(), Error> {
+        let d = self.0.borrow();
+        for (i, part) in out.chunks_mut(512).enumerate() {
+            let s = sector + i as u64;
+            match d.get(&(s / 8)) {
+                Some(b) => part.copy_from_slice(&b[(s % 8) as usize * 512..][..512]),
+                None => part.fill(0),
+            }
+        }
+        Ok(())
+    }
+    fn write(&self, sector: u64, data: &[u8]) -> Result<(), Error> {
+        let mut d = self.0.borrow_mut();
+        for (i, part) in data.chunks(512).enumerate() {
+            let s = sector + i as u64;
+            if part.iter().any(|&b| b != 0) || d.contains_key(&(s / 8)) {
+                d.entry(s / 8).or_insert_with(|| Box::new([0; 4096]))[(s % 8) as usize * 512..][..512].copy_from_slice(part);
+            }
+        }
+        Ok(())
+    }
+    fn flush(&self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+// A big disk the way the kernel makes one: format what fits, then grow 16 GB at a time while files are written.
+fn big(gb: u64, whole_check: bool) {
+    let disk = Sparse::default();
+    let sectors = gb << 21;
+    let mut v = Volume::format(disk.clone(), sectors, T, [5; 16], None).unwrap();
+    println!("  {gb} GB: format made {} GB", v.total_bytes() >> 30);
+    let step = 16u64 << 30;
+    let mut n = 0;
+    while v.total_bytes() + (256 << 20) < sectors * 512 {
+        let next = ((v.total_bytes() / step + 1) * step / 512).min(sectors);
+        v.set_in_use(true, T).unwrap();
+        v.grow(next, T).unwrap();
+        if n % 8 == 0 {
+            let a = attr(FILE | 0o644, 1, T);
+            let ino = v.new_inode(ROOT, &a).unwrap();
+            v.write_file(ino, &a, &vec![n as u8 + 1; 300_000]).unwrap();
+            v.add_entry(ROOT, &format!("file{n}"), ino, a.mode).unwrap();
+            v.commit(T).unwrap();
+        }
+        n += 1;
+    }
+    drop(v);
+    let mut v = Volume::mount(disk, sectors).unwrap();
+    assert!(v.total_bytes() + (256 << 20) >= sectors * 512);
+    for i in (0..n).step_by(8) {
+        let ino = v.list(ROOT).unwrap().into_iter().find(|e| e.0 == format!("file{i}")).unwrap().1;
+        assert_eq!(v.read_file(ino).unwrap(), vec![i as u8 + 1; 300_000]);
+    }
+    if whole_check {
+        check(&mut v);
+    }
+    println!("  {gb} GB: good after {n} steps, {} GB free", v.free_bytes() >> 30);
 }
 
 const T: u32 = 1_800_000_000;
@@ -559,6 +623,13 @@ fn main() {
                     Node::Special(kind) => println!("{path} (kind {kind:#x})"),
                 }
             }
+        }
+        Some("big") => {
+            println!("big disks:");
+            for gb in [9, 40, 600] {
+                big(gb, true);
+            }
+            big(5859, false);
         }
         _ => {
             println!("random work:");

@@ -40,12 +40,21 @@ pub enum Disk {
 }
 
 impl Disk {
-    pub fn sectors(&self) -> u32 {
+    // ทุกชั้นข้างบนนับเป็น sector ละ 512 ไบต์เสมอ ไม่ว่าดิสก์จริงจะใช้ขนาดไหน
+    pub fn sectors(&self) -> u64 {
         match self {
-            Disk::Ata(d) => d.sectors,
+            Disk::Ata(d) => d.sectors as u64,
             Disk::Ahci(d) => d.sectors(),
             Disk::Nvme(d) => d.sectors(),
             Disk::Usb(d) => d.sectors(),
+        }
+    }
+
+    // sector จริงของดิสก์เท่ากับกี่ sector ของเรา (1 หรือ 8): เลขในตารางพาร์ทิชันนับเป็น sector จริง
+    pub fn unit(&self) -> u64 {
+        match self {
+            Disk::Usb(d) => d.unit(),
+            _ => 1,
         }
     }
 
@@ -63,32 +72,32 @@ impl Disk {
     }
 
     // อ่านหลาย sector ต่อกัน (buffer ยาวเป็นจำนวนเท่าของ 512) ดิสก์แบบ DMA ทำทีเดียวได้เร็วกว่ามาก
-    pub fn read_sectors(&self, lba: u32, buffer: &mut [u8]) -> Result<(), DiskError> {
+    pub fn read_sectors(&self, lba: u64, buffer: &mut [u8]) -> Result<(), DiskError> {
         check_range(lba, buffer.len(), self.sectors())?;
         READ_BYTES.fetch_add(buffer.len() as u64, Ordering::Relaxed);
         if let Disk::Nvme(d) = self {
-            return d.read(lba as u64, buffer);
+            return d.read(lba, buffer);
         }
         let _io = IO.lock(); // _io ปล่อยกุญแจเองตอนจบฟังก์ชัน
         match self {
-            Disk::Ata(d) => d.read_many(lba, buffer),
-            Disk::Ahci(d) => d.read(lba as u64, buffer),
-            Disk::Nvme(d) => d.read(lba as u64, buffer),
+            Disk::Ata(d) => d.read_many(lba as u32, buffer), // check_range แล้ว: ไม่เกิน 32 บิต
+            Disk::Ahci(d) => d.read(lba, buffer),
+            Disk::Nvme(d) => d.read(lba, buffer),
             Disk::Usb(d) => d.read(lba, buffer),
         }
     }
 
-    pub fn write_sectors(&self, lba: u32, buffer: &[u8]) -> Result<(), DiskError> {
+    pub fn write_sectors(&self, lba: u64, buffer: &[u8]) -> Result<(), DiskError> {
         check_range(lba, buffer.len(), self.sectors())?;
         WRITTEN_BYTES.fetch_add(buffer.len() as u64, Ordering::Relaxed);
         if let Disk::Nvme(d) = self {
-            return d.write(lba as u64, buffer);
+            return d.write(lba, buffer);
         }
         let _io = IO.lock();
         match self {
-            Disk::Ata(d) => d.write_many(lba, buffer),
-            Disk::Ahci(d) => d.write(lba as u64, buffer),
-            Disk::Nvme(d) => d.write(lba as u64, buffer),
+            Disk::Ata(d) => d.write_many(lba as u32, buffer),
+            Disk::Ahci(d) => d.write(lba, buffer),
+            Disk::Nvme(d) => d.write(lba, buffer),
             Disk::Usb(d) => d.write(lba, buffer),
         }
     }
@@ -102,14 +111,14 @@ impl Disk {
             Disk::Ata(d) => d.flush(),
             Disk::Ahci(d) => d.flush(),
             Disk::Nvme(d) => d.flush(),
-            Disk::Usb(_) => Ok(()), // USB stick เขียนลงจริงเมื่อคำสั่งเขียนจบ
+            Disk::Usb(d) => d.flush(),
         }
     }
 }
 
 // แฟลชไดรฟ์ที่เสียบเข้ามาตอนเปิดเครื่องอยู่ (usb::watch)
-pub fn add_usb(drive: u32, sectors: u32) -> Arc<Disk> {
-    let disk = Arc::new(Disk::Usb(UsbDisk::new(drive, sectors)));
+pub fn add_usb(drive: u32, sectors: u64, unit: u64) -> Arc<Disk> {
+    let disk = Arc::new(Disk::Usb(UsbDisk::new(drive, sectors, unit)));
     DISKS.lock().push(disk.clone());
     disk
 }
@@ -118,9 +127,9 @@ pub fn remove_usb(drive: u32) {
     DISKS.lock().retain(|d| !d.is_usb(drive));
 }
 
-fn check_range(lba: u32, bytes: usize, sectors: u32) -> Result<(), DiskError> {
+fn check_range(lba: u64, bytes: usize, sectors: u64) -> Result<(), DiskError> {
     let count = (bytes / SECTOR_SIZE) as u64;
-    if bytes % SECTOR_SIZE != 0 || lba as u64 + count > sectors as u64 {
+    if bytes % SECTOR_SIZE != 0 || lba.saturating_add(count) > sectors {
         return Err(DiskError::OutOfRange);
     }
     Ok(())

@@ -229,6 +229,17 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
         fs::sync();
         tasks::sleep(20);
     });
+    // ดิสก์ใหญ่ที่เพิ่ง format: ทำส่วนที่เหลือต่อ
+    if let Some(task) = tasks::spawn("bigdisk", false, || {
+        tasks::set_nice(0, 5);
+        let news = storage::finish();
+        if !news.is_empty() {
+            downloads::tell_everyone(news);
+        }
+        alloc::string::String::new()
+    }) {
+        tasks::release(task);
+    }
     // งานระบบ "keeper": เก็บ RAM คืนก่อนจะหมด และดูแล swap
     tasks::spawn("keeper", false, || vm::keeper());
     // งานระบบ "net": หาการ์ดแลน ขอ IP (DHCP) แล้วคอยรับข้อมูลจากเครือข่ายไปตลอด

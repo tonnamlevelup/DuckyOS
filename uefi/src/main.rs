@@ -98,6 +98,33 @@ fn find_rsdp(st: *mut SystemTable) -> Option<(*const u8, usize)> {
     find(&ACPI2_GUID).map(|t| (t, 36)).or_else(|| find(&ACPI1_GUID).map(|t| (t, 20)))
 }
 
+// ตาราง SMBIOS (ยี่ห้อและรุ่นของเครื่อง) รุ่น 3 / รุ่นเก่า
+const SMBIOS3_GUID: Guid = Guid(0xf2fd_1544, 0x9794, 0x4a2c, [0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94]);
+const SMBIOS_GUID: Guid = Guid(0xeb9d_2d31, 0x2d88, 0x11d3, [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d]);
+
+// เครื่องที่รู้แล้วว่า firmware ค้างใน ExitBootServices: ไปทางเลี่ยงให้เลย ไม่ต้องกด 2 (ดู docs/real-hardware.md)
+const HANGS: [&[u8]; 1] = [b"Latitude 7480"];
+
+fn firmware_hangs(st: *mut SystemTable) -> bool {
+    let tables = unsafe { core::slice::from_raw_parts((*st).tables, (*st).table_entries) };
+    let find = |guid: &Guid| tables.iter().find(|t| t.guid == *guid).map(|t| t.table);
+    // หัวตารางบอกว่าเนื้ออยู่ไหน ยาวเท่าไร
+    let (at, length) = unsafe {
+        if let Some(t) = find(&SMBIOS3_GUID) {
+            (read_unaligned(t.add(16) as *const u64), read_unaligned(t.add(12) as *const u32) as usize)
+        } else if let Some(t) = find(&SMBIOS_GUID) {
+            (read_unaligned(t.add(24) as *const u32) as u64, read_unaligned(t.add(22) as *const u16) as usize)
+        } else {
+            return false;
+        }
+    };
+    if at == 0 {
+        return false;
+    }
+    let text = unsafe { core::slice::from_raw_parts(at as *const u8, length.min(1 << 16)) };
+    HANGS.iter().any(|name| text.windows(name.len()).any(|w| w == *name))
+}
+
 #[repr(C)]
 struct Gop {
     query_mode: extern "efiapi" fn(*mut Gop, u32, *mut usize, *mut *mut ModeInfo) -> Status,
@@ -257,7 +284,7 @@ fn segments() -> impl Iterator<Item = (u64, usize, usize, usize)> {
 
 #[no_mangle]
 extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
-    print(st, "DuckyOS - UEFI loader, test 4\n");
+    print(st, "DuckyOS - UEFI loader, test 5\n");
     // ปิด watchdog (firmware รีสตาร์ทเครื่องเองถ้าตัวบูตไม่ทำงานเสร็จใน 5 นาที)
     let watchdog = boot_fn!(st, SET_WATCHDOG_TIMER, extern "efiapi" fn(usize, u64, usize, *const u16) -> Status);
     watchdog(0, 0, 0, core::ptr::null());
@@ -322,6 +349,10 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     }
 
     // log = เคอร์เนลพิมพ์ทุกขั้นขึ้นจอจนกว่า desktop จะขึ้น (bootlog.rs)
+    if firmware_hangs(st) {
+        print(st, "This computer needs the way of key 2: used by itself.\n");
+        unsafe { SKIP = true };
+    }
     let option = boot_option(st).or(Some(b"log\0\0\0\0\0\0\0\0\0\0\0\0\0"));
     let rsdp = find_rsdp(st);
 

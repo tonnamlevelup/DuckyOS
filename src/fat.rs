@@ -104,8 +104,8 @@ fn io<T>(result: Result<T, crate::disk::DiskError>) -> Result<T, FsError> {
 const GPT_ESP: [u8; 16] = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B];
 
 struct Part {
-    start: u32,
-    sectors: u32,
+    start: u64,
+    sectors: u64,
     number: u32,
     esp: bool,
 }
@@ -126,6 +126,7 @@ fn partitions(disk: &Disk) -> Vec<Part> {
         out.push(whole);
         return out;
     }
+    let unit = disk.unit();
     let mut gpt = false;
     for i in 0..4 {
         let e = &mbr[446 + i * 16..446 + (i + 1) * 16];
@@ -133,7 +134,7 @@ fn partitions(disk: &Disk) -> Vec<Part> {
             0 => {}
             0xEE => gpt = true,
             0x05 | 0x0F | 0x85 => {} // extended partition: ยังไม่ไล่ (ส่วนใหญ่ไม่มีบน USB)
-            t => out.push(Part { start: u32_at(e, 8), sectors: u32_at(e, 12), number: i as u32 + 1, esp: t == 0xEF }),
+            t => out.push(Part { start: u32_at(e, 8) as u64 * unit, sectors: u32_at(e, 12) as u64 * unit, number: i as u32 + 1, esp: t == 0xEF }),
         }
     }
     if !gpt {
@@ -141,10 +142,10 @@ fn partitions(disk: &Disk) -> Vec<Part> {
     }
     out.clear();
     let mut header = [0u8; SECTOR_SIZE];
-    if disk.read_sectors(1, &mut header).is_err() || &header[0..8] != b"EFI PART" {
+    if disk.read_sectors(unit, &mut header).is_err() || &header[0..8] != b"EFI PART" {
         return out;
     }
-    let table = u32_at(&header, 72);
+    let table = u32_at(&header, 72) as u64 * unit;
     let count = u32_at(&header, 80).min(128) as usize;
     let size = u32_at(&header, 84) as usize;
     if size < 128 || size > SECTOR_SIZE || SECTOR_SIZE % size != 0 {
@@ -153,16 +154,16 @@ fn partitions(disk: &Disk) -> Vec<Part> {
     let per = SECTOR_SIZE / size;
     let mut sector = [0u8; SECTOR_SIZE];
     for i in 0..count {
-        if i % per == 0 && disk.read_sectors(table + (i / per) as u32, &mut sector).is_err() {
+        if i % per == 0 && disk.read_sectors(table + (i / per) as u64, &mut sector).is_err() {
             break;
         }
         let e = &sector[(i % per) * size..(i % per + 1) * size];
         if e[0..16].iter().all(|&b| b == 0) {
             continue;
         }
-        let first = u32_at(e, 32);
-        let last = u32_at(e, 40);
-        out.push(Part { start: first, sectors: last.saturating_sub(first) + 1, number: i as u32 + 1, esp: e[0..16] == GPT_ESP });
+        let wide = |at: usize| u32_at(e, at) as u64 | (u32_at(e, at + 4) as u64) << 32;
+        let (first, last) = (wide(32), wide(40));
+        out.push(Part { start: first.saturating_mul(unit), sectors: (last.saturating_sub(first) + 1).saturating_mul(unit), number: i as u32 + 1, esp: e[0..16] == GPT_ESP });
     }
     out
 }
@@ -181,9 +182,11 @@ pub fn scan(disks: &[Arc<Disk>]) {
             }
         }
         for p in &parts {
-            if p.start as u64 + p.sectors as u64 > disk.sectors() as u64 {
+            if p.start.saturating_add(p.sectors) > disk.sectors() {
                 continue;
             }
+            // FAT นับ sector ด้วย 32 บิต: พาร์ทิชันที่เลย 2 TB ไปไม่เปิด
+            let (Ok(start), Ok(sectors)) = (u32::try_from(p.start), u32::try_from(p.sectors)) else { continue };
             let place = if p.number == 0 { disk.name() } else { alloc::format!("{}, partition {}", disk.name(), p.number) };
             let no_write = if p.esp {
                 Some("EFI system partition (holds boot loaders)")
@@ -192,7 +195,7 @@ pub fn scan(disks: &[Arc<Disk>]) {
             } else {
                 None
             };
-            if let Some(v) = Volume::open(disk.clone(), p.start, p.sectors, place, no_write) {
+            if let Some(v) = Volume::open(disk.clone(), start, sectors, place, no_write) {
                 found.push(v);
             }
         }
@@ -220,7 +223,7 @@ pub fn scan(disks: &[Arc<Disk>]) {
 impl Volume {
     fn open(disk: Arc<Disk>, start: u32, sectors: u32, place: String, no_write: Option<&'static str>) -> Option<Volume> {
         let mut b = [0u8; SECTOR_SIZE];
-        disk.read_sectors(start, &mut b).ok()?;
+        disk.read_sectors(start as u64, &mut b).ok()?;
         if b[510] != 0x55 || b[511] != 0xAA || &b[3..11] == b"NTFS    " {
             return None;
         }
@@ -312,14 +315,14 @@ impl Volume {
     }
 
     fn read(&self, lba: u32, buffer: &mut [u8]) -> Result<(), FsError> {
-        io(self.disk.read_sectors(self.start + lba, buffer))
+        io(self.disk.read_sectors(self.start as u64 + lba as u64, buffer))
     }
 
     fn write(&self, lba: u32, buffer: &[u8]) -> Result<(), FsError> {
         if !self.writable || self.no_write.is_some() {
             return Err(FsError::ReadOnly); // กันสุดท้าย: ห้ามเขียนจริง ๆ
         }
-        io(self.disk.write_sectors(self.start + lba, buffer))
+        io(self.disk.write_sectors(self.start as u64 + lba as u64, buffer))
     }
 
     fn cluster_lba(&self, cluster: u32) -> u32 {

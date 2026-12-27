@@ -374,8 +374,8 @@ fn direct(address: u64) -> bool {
 }
 
 impl NvmeDisk {
-    pub fn sectors(&self) -> u32 {
-        self.sectors.min(u32::MAX as u64) as u32
+    pub fn sectors(&self) -> u64 {
+        self.sectors
     }
 
     pub fn name(&self) -> String {

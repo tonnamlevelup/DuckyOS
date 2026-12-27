@@ -1483,6 +1483,20 @@ impl<D: Device> Volume<D> {
         let first_block = (bs == 1024) as u64;
         let per_group = 8 * bs as u32;
         let mut blocks = (bytes / bs as u64).min(u32::MAX as u64);
+        // หนึ่ง inode ต่อ 16 KiB (ค่าปกติของ Linux) อย่างน้อยพอใช้ และไม่เกินราวหนึ่งล้าน (ดิสก์เกิน 1 TB: สี่ล้าน)
+        let inode_size = 256usize;
+        let per_block = (bs / inode_size) as u32;
+        let ratio = if bytes < 512 << 20 { 4096 } else { 16384 };
+        let wanted = (bytes / ratio).clamp(256, if bytes > 1 << 40 { 4 << 20 } else { 1 << 20 }) as u32;
+        let step = per_block.max(8);
+        let whole = (blocks - first_block).div_ceil(per_group as u64) as u32;
+        let inodes_per_group = (wanted.div_ceil(whole).div_ceil(step).max(2) * step).min(8 * bs as u32);
+        // โครงสร้างของทุกกลุ่มต้องจบก่อนสำเนา superblock ในกลุ่มที่สอง: ดิสก์ใหญ่กว่านี้ สร้างเท่าที่ใส่ได้ คนเรียกค่อย grow
+        let each = 2 + (inodes_per_group / per_block) as u64;
+        let most = (per_group as u64 - 256) / each;
+        if reserve_sector.is_none() && whole as u64 > most && most > 1 {
+            blocks = first_block + most * per_group as u64;
+        }
         // กลุ่มท้ายที่สั้นเกินจะใส่อะไรได้: ตัดทิ้ง
         if (blocks - first_block) % (per_group as u64) < 64 && blocks > per_group as u64 {
             blocks -= (blocks - first_block) % per_group as u64;
@@ -1491,14 +1505,6 @@ impl<D: Device> Volume<D> {
             return Err(Error::Unsupported("the disk is too small"));
         }
         let count = (blocks - first_block).div_ceil(per_group as u64) as usize;
-        let inode_size = 256usize;
-        let per_block = (bs / inode_size) as u32;
-        // หนึ่ง inode ต่อ 16 KiB (ค่าปกติของ Linux) อย่างน้อยพอใช้ และไม่เกินราวหนึ่งล้าน
-        let ratio = if bytes < 512 << 20 { 4096 } else { 16384 };
-        let wanted = (bytes / ratio).clamp(256, 1 << 20) as u32;
-        let step = per_block.max(8);
-        let inodes_per_group = wanted.div_ceil(count as u32).div_ceil(step).max(2) * step;
-        let inodes_per_group = inodes_per_group.min(8 * bs as u32);
         let table_blocks = (inodes_per_group / per_block) as u64;
         let journal_blocks = (blocks / 64).clamp(1024, 16384);
         let gdt_blocks = (count * 32).div_ceil(bs) as u64;
@@ -1696,6 +1702,11 @@ impl<D: Device> Volume<D> {
 
     // สำเนา superblock และตารางกลุ่มในกลุ่ม 1, 3, 5, 7, 9, 25, ... (ไว้กู้เมื่อต้นดิสก์เสีย) เฉพาะที่อยู่ก่อน limit
     fn write_copies(&mut self, _now: u32, limit: u64) -> Result<()> {
+        self.write_copies_from(0, limit)
+    }
+
+    // changed = กลุ่มก่อนหน้านี้ตารางไม่เปลี่ยน: เขียนให้แค่สำเนา superblock (ขยายดิสก์หลาย TB ทีละก้าว ไม่ต้องเขียนใหม่หมดทุกก้าว)
+    fn write_copies_from(&mut self, changed: usize, limit: u64) -> Result<()> {
         let old = self.old_tables();
         let mut tables = Vec::new();
         for i in 0..old {
@@ -1715,7 +1726,7 @@ impl<D: Device> Volume<D> {
                 self.dev.write(self.sector(start), &block)?;
             }
             if (g / per_block) as u64 >= self.first_meta {
-                if g % per_block == 1 || g % per_block == per_block - 1 {
+                if (g / per_block + 1) * per_block > changed && (g % per_block == 1 || g % per_block == per_block - 1) {
                     let table = self.get(self.own_table(g / per_block * per_block))?.clone();
                     self.dev.write(self.sector(self.own_table(g)), &table)?;
                 }
@@ -1775,13 +1786,14 @@ impl<D: Device> Volume<D> {
             let head = if (g / per_block) as u64 >= self.first_meta { self.head_blocks(g) } else { copy * (1 + (count.div_ceil(per_block) as u64).min(self.first_meta)) };
             let (block_map, inode_map, table) = (start + head, start + head + 1, start + head + 2);
             let used = (head + 2 + table_blocks) as u32;
-            let mut map = vec![0u8; self.bs];
-            (0..used).chain(len..8 * self.bs as u32).for_each(|i| set_bit(&mut map, i, true));
-            self.dev.write(self.sector(block_map), &map)?;
-            let mut map = vec![0u8; self.bs];
-            (self.inodes_per_group..8 * self.bs as u32).for_each(|i| set_bit(&mut map, i, true));
-            self.dev.write(self.sector(inode_map), &map)?;
-            let mut at = 0;
+            // สองแผนที่กับต้นตาราง inode อยู่ติดกัน: เขียนรวดเดียว (ดิสก์หลาย TB มีหลายหมื่นกลุ่ม)
+            let together = table_blocks.min(64);
+            let mut piece = vec![0u8; (2 + together as usize) * self.bs];
+            let (map, rest) = piece.split_at_mut(self.bs);
+            (0..used).chain(len..8 * self.bs as u32).for_each(|i| set_bit(map, i, true));
+            (self.inodes_per_group..8 * self.bs as u32).for_each(|i| set_bit(&mut rest[..map.len()], i, true));
+            self.dev.write(self.sector(block_map), &piece)?;
+            let mut at = together;
             while at < table_blocks {
                 let n = (zero.len() / self.bs).min((table_blocks - at) as usize);
                 self.dev.write(self.sector(table + at), &zero[..n * self.bs])?;
@@ -1814,7 +1826,7 @@ impl<D: Device> Volume<D> {
         }
         self.keep_head()?;
         self.commit(now)?;
-        self.write_copies(now, u64::MAX)?;
+        self.write_copies_from(old_count, u64::MAX)?;
         self.dev.flush()
     }
 

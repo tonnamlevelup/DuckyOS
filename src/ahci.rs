@@ -187,8 +187,8 @@ impl AhciDisk {
         Some(disk)
     }
 
-    pub fn sectors(&self) -> u32 {
-        self.sectors.min(u32::MAX as u64) as u32
+    pub fn sectors(&self) -> u64 {
+        self.sectors
     }
 
     pub fn port(&self) -> u32 {

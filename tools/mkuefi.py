@@ -6,8 +6,8 @@
 #
 # Usage: python tools/mkuefi.py BOOTX64.EFI os-uefi.img [4096]
 # 4096: for drives whose sectors have 4096 bytes (some big USB SSDs; Windows: Win32_DiskDrive BytesPerSector). Everything
-# in a partition table is counted in sectors, so such a drive needs an image of its own. The OS boots from it, but its USB
-# driver only uses drives with 512-byte sectors: files stay in RAM.
+# in a partition table is counted in sectors, so such a drive needs an image of its own. The kernel uses the rest of the
+# drive for files at the first start.
 import struct
 import sys
 import uuid
