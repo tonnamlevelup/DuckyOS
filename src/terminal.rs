@@ -172,7 +172,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "ln", "zip", "unzip", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "nice", "renice", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount", "growdisk", "cryptdisk", "swapon", "swapoff", "quota", "setquota", "repquota", "osupdate", "debian",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "nice", "renice", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "wifi", "mount", "growdisk", "cryptdisk", "swapon", "swapoff", "quota", "setquota", "repquota", "osupdate", "debian",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf",
 ];
@@ -2259,6 +2259,13 @@ impl Terminal {
                     _ => self.error("usage: beep [HZ 20-20000] [MS]   e.g. beep 440 500"),
                 }
             }
+            "wifi" => match args {
+                "" | "scan" => self.start_job("wifi scan", crate::wifi::scan),
+                "log" => {
+                    let _ = writeln!(self, "{}", crate::wifi::log_text());
+                }
+                _ => self.error("wifi scan | wifi log"),
+            },
             "bluetooth" => {
                 let s = crate::bluetooth::info();
                 let (verb, who) = args.split_once(' ').unwrap_or((args, ""));

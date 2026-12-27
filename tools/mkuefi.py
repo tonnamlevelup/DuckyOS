@@ -4,7 +4,8 @@
 #   partition 1  EFI System Partition, 32 MiB FAT16, holds EFI/BOOT/BOOTX64.EFI (our loader + kernel)
 #   partition 2  "DuckyOS data", 32 MiB, all zero: the kernel keeps saved files here (storage.rs PART_GUID)
 #
-# Usage: python tools/mkuefi.py BOOTX64.EFI os-uefi.img [4096]
+# Usage: python tools/mkuefi.py BOOTX64.EFI os-uefi.img [4096] [WIFI-FIRMWARE]
+# WIFI-FIRMWARE: put this file of Intel on the disk as EFI/DuckyOS/WIFI.BIN (for your own disk, see third_party/intel-wifi)
 # 4096: for drives whose sectors have 4096 bytes (some big USB SSDs; Windows: Win32_DiskDrive BytesPerSector). Everything
 # in a partition table is counted in sectors, so such a drive needs an image of its own. The kernel uses the rest of the
 # drive for files at the first start.
@@ -27,8 +28,8 @@ ESP_TYPE = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
 DATA_TYPE = bytes([0x4D, 0x53, 0x59, 0x52, 0x59, 0x4F, 0x53, 0x52, 0x80, 0x00, 0x4D, 0x59, 0x52, 0x55, 0x53, 0x54])
 
 
-def fat16(efi):
-    """Build the ESP: FAT16, clusters of 2 KiB (one sector if that is bigger), one file EFI/BOOT/BOOTX64.EFI."""
+def fat16(efi, wifi=None):
+    """Build the ESP: FAT16, clusters of 2 KiB (one sector if that is bigger), EFI/BOOT/BOOTX64.EFI and maybe EFI/DUCKYOS/WIFI.BIN."""
     spc, reserved, fats, root_entries = max(1, 2048 // SECTOR), 4, 2, 512
     root_sectors = root_entries * 32 // SECTOR
     clusters_guess = (ESP_SECTORS - reserved - root_sectors) // spc
@@ -63,14 +64,20 @@ def fat16(efi):
         return struct.pack("<11sBBBHHHHHHHI", name, attr, 0, 0, 0, 0x5A21, 0x5A21, 0, 0, 0x5A21, cluster, size)
 
     file_cluster = alloc(efi)
-    boot_cluster = len(fat)  # BOOT directory comes next, EFI directory after it
+    wifi_cluster = alloc(wifi) if wifi else 0
+    boot_cluster = len(fat)  # BOOT directory comes next, EFI directory after it, then DUCKYOS
     efi_cluster = boot_cluster + 1
+    ducky_cluster = boot_cluster + 2
     boot_dir = entry(b".          ", 0x10, boot_cluster, 0) + entry(b"..         ", 0x10, efi_cluster, 0) + \
         entry(b"BOOTX64 EFI", 0x20, file_cluster, len(efi))
     assert alloc(boot_dir) == boot_cluster
     efi_dir = entry(b".          ", 0x10, efi_cluster, 0) + entry(b"..         ", 0x10, 0, 0) + \
-        entry(b"BOOT       ", 0x10, boot_cluster, 0)
+        entry(b"BOOT       ", 0x10, boot_cluster, 0) + (entry(b"DUCKYOS    ", 0x10, ducky_cluster, 0) if wifi else b"")
     assert alloc(efi_dir) == efi_cluster
+    if wifi:
+        ducky_dir = entry(b".          ", 0x10, ducky_cluster, 0) + entry(b"..         ", 0x10, efi_cluster, 0) + \
+            entry(b"WIFI    BIN", 0x20, wifi_cluster, len(wifi))
+        assert alloc(ducky_dir) == ducky_cluster
     if (len(fat) - 2) > clusters_guess:
         raise SystemExit("BOOTX64.EFI does not fit in the EFI partition")
 
@@ -125,7 +132,7 @@ def main():
         f.write(gpt_header(1, TOTAL - 1, 2, crc, disk_guid))
         f.write(entries)
         f.seek(ESP_START * SECTOR)
-        f.write(fat16(efi))
+        f.write(fat16(efi, open(sys.argv[4], "rb").read() if len(sys.argv) > 4 else None))
         f.seek((TOTAL - 1 - ENTRY_SECTORS) * SECTOR)
         f.write(entries)
         f.write(gpt_header(TOTAL - 1, 1, TOTAL - 1 - ENTRY_SECTORS, crc, disk_guid))

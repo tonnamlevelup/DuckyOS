@@ -116,6 +116,8 @@ mod audio;
 mod avx;
 mod bluetooth;
 mod bootlog;
+mod iwl;
+mod wifi;
 mod bt_crypto;
 mod bt_hid;
 mod bt_host;
@@ -194,6 +196,7 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     art::init();
     programs::init(multiboot_info); // ชุดโปรแกรมที่ GRUB โหลดมาให้ (programs.pak)
     serial_println!("programs: pak {} bytes", programs::pak_size());
+    wifi::init(multiboot_info);
 
     // USB: คีย์บอร์ด/เมาส์/แฟลชไดรฟ์ (ต้องก่อนเปิดดิสก์ เพราะไฟล์อาจเก็บอยู่ในแฟลชไดรฟ์)
     usb::init();

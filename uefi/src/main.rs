@@ -77,6 +77,7 @@ struct BootServices {
 const ALLOCATE_PAGES: usize = 2;
 const GET_MEMORY_MAP: usize = 4;
 const ALLOCATE_POOL: usize = 5;
+const HANDLE_PROTOCOL: usize = 16;
 const STALL: usize = 28;
 const EXIT_BOOT_SERVICES: usize = 26;
 const SET_WATCHDOG_TIMER: usize = 29;
@@ -96,6 +97,14 @@ fn find_rsdp(st: *mut SystemTable) -> Option<(*const u8, usize)> {
     let tables = unsafe { core::slice::from_raw_parts((*st).tables, (*st).table_entries) };
     let find = |guid: &Guid| tables.iter().find(|t| t.guid == *guid).map(|t| t.table);
     find(&ACPI2_GUID).map(|t| (t, 36)).or_else(|| find(&ACPI1_GUID).map(|t| (t, 20)))
+}
+
+// ทางลัดเรียกฟังก์ชันที่ n ใน Boot Services ตามชนิดที่บอก
+// transmute = มองตัวเลข (ที่อยู่ฟังก์ชัน) เป็น pointer ฟังก์ชันชนิดนั้น
+macro_rules! boot_fn {
+    ($st:expr, $index:expr, $ty:ty) => {
+        unsafe { core::mem::transmute::<usize, $ty>((*(*$st).boot_services).functions[$index]) }
+    };
 }
 
 // ตาราง SMBIOS (ยี่ห้อและรุ่นของเครื่อง) รุ่น 3 / รุ่นเก่า
@@ -125,6 +134,55 @@ fn firmware_hangs(st: *mut SystemTable) -> bool {
     HANGS.iter().any(|name| text.windows(name.len()).any(|w| w == *name))
 }
 
+const LOADED_IMAGE_GUID: Guid = Guid(0x5b1b_31a1, 0x9562, 0x11d2, [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+const FILE_SYSTEM_GUID: Guid = Guid(0x964e_5b22, 0x6459, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+
+// firmware ของการ์ด Wi-Fi จากดิสก์ที่บูตมา (\EFI\DuckyOS\WIFI.BIN) วางในหน้าของเราเอง: (ที่อยู่, ความยาว) ไม่มีไฟล์ = ไม่เป็นไร
+fn read_wifi_firmware(st: *mut SystemTable, image: Handle) -> Option<(u64, usize)> {
+    type Pointer = *mut c_void;
+    let protocol = boot_fn!(st, HANDLE_PROTOCOL, extern "efiapi" fn(Handle, *const Guid, *mut Pointer) -> Status);
+    let field = |object: Pointer, at: usize| unsafe { *((object as usize + at) as *const usize) };
+    let mut loaded: Pointer = null_mut();
+    if protocol(image, &LOADED_IMAGE_GUID, &mut loaded) != SUCCESS || loaded.is_null() {
+        return None;
+    }
+    let mut volume: Pointer = null_mut();
+    if protocol(field(loaded, 24) as Handle, &FILE_SYSTEM_GUID, &mut volume) != SUCCESS || volume.is_null() {
+        return None;
+    }
+    let open_volume: extern "efiapi" fn(Pointer, *mut Pointer) -> Status = unsafe { core::mem::transmute(field(volume, 8)) };
+    let mut root: Pointer = null_mut();
+    if open_volume(volume, &mut root) != SUCCESS || root.is_null() {
+        return None;
+    }
+    let open: extern "efiapi" fn(Pointer, *mut Pointer, *const u16, u64, u64) -> Status = unsafe { core::mem::transmute(field(root, 8)) };
+    let mut name = [0u16; 32];
+    for (i, b) in b"\\EFI\\DuckyOS\\WIFI.BIN".iter().enumerate() {
+        name[i] = *b as u16;
+    }
+    let mut file: Pointer = null_mut();
+    if open(root, &mut file, name.as_ptr(), 1, 0) != SUCCESS || file.is_null() {
+        return None;
+    }
+    let read: extern "efiapi" fn(Pointer, *mut usize, *mut u8) -> Status = unsafe { core::mem::transmute(field(file, 32)) };
+    let place: extern "efiapi" fn(Pointer, *mut u64) -> Status = unsafe { core::mem::transmute(field(file, 48)) };
+    let seek: extern "efiapi" fn(Pointer, u64) -> Status = unsafe { core::mem::transmute(field(file, 56)) };
+    let mut size = 0u64;
+    if seek(file, u64::MAX) != SUCCESS || place(file, &mut size) != SUCCESS || seek(file, 0) != SUCCESS || size == 0 || size > 8 << 20 {
+        return None;
+    }
+    let at = allocate_low(st, (size as usize).div_ceil(4096))?;
+    let mut done = 0usize;
+    while done < size as usize {
+        let mut n = (size as usize - done).min(1 << 20);
+        if read(file, &mut n, (at as usize + done) as *mut u8) != SUCCESS || n == 0 {
+            return None;
+        }
+        done += n;
+    }
+    Some((at, done))
+}
+
 #[repr(C)]
 struct Gop {
     query_mode: extern "efiapi" fn(*mut Gop, u32, *mut usize, *mut *mut ModeInfo) -> Status,
@@ -151,14 +209,6 @@ struct ModeInfo {
     pixel_format: u32, // 0 = RGB, 1 = BGR, 2 = บอกด้วย mask, 3 = ไม่มี framebuffer
     masks: [u32; 4],
     stride: u32, // พิกเซลต่อแถว (อาจมากกว่า width)
-}
-
-// ทางลัดเรียกฟังก์ชันที่ n ใน Boot Services ตามชนิดที่บอก
-// transmute = มองตัวเลข (ที่อยู่ฟังก์ชัน) เป็น pointer ฟังก์ชันชนิดนั้น
-macro_rules! boot_fn {
-    ($st:expr, $index:expr, $ty:ty) => {
-        unsafe { core::mem::transmute::<usize, $ty>((*(*$st).boot_services).functions[$index]) }
-    };
 }
 
 fn print(st: *mut SystemTable, text: &str) {
@@ -284,7 +334,7 @@ fn segments() -> impl Iterator<Item = (u64, usize, usize, usize)> {
 
 #[no_mangle]
 extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
-    print(st, "DuckyOS - UEFI loader, test 5\n");
+    print(st, "DuckyOS - UEFI loader, test 6\n");
     // ปิด watchdog (firmware รีสตาร์ทเครื่องเองถ้าตัวบูตไม่ทำงานเสร็จใน 5 นาที)
     let watchdog = boot_fn!(st, SET_WATCHDOG_TIMER, extern "efiapi" fn(usize, u64, usize, *const u16) -> Status);
     watchdog(0, 0, 0, core::ptr::null());
@@ -327,6 +377,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     // ชุดโปรแกรม: ก๊อปไปไว้ในหน้าของเราเอง (ต่ำกว่า 4 GiB นอกช่วงเคอร์เนล) เคอร์เนลกันไม่ให้ heap ทับเอง
     let Some(pak) = allocate_low(st, PAK.len().div_ceil(4096)) else { return fail(st, "out of memory (programs)") };
     unsafe { core::ptr::copy_nonoverlapping(PAK.as_ptr(), pak as *mut u8, PAK.len()) };
+    let wifi = read_wifi_firmware(st, image);
     unsafe {
         // identity map 4 GiB ด้วยหน้า 2 MiB (แบบเดียวกับ boot.s)
         let t = tables as *mut u64;
@@ -498,6 +549,17 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
             put8(at + 16 + i, *b);
         }
         at += 32;
+
+        if let Some((from, length)) = wifi {
+            put32(at, 3);
+            put32(at + 4, 16 + 5);
+            put32(at + 8, from as u32);
+            put32(at + 12, (from + length as u64) as u32);
+            for (i, b) in b"wifi\0".iter().enumerate() {
+                put8(at + 16 + i, *b);
+            }
+            at += 24;
+        }
 
         // แท็ก 1: ตัวเลือกของเคอร์เนล
         if let Some(text) = option {
