@@ -1,6 +1,13 @@
-# My Rust OS
+# DuckyOS
 
 OS แนว Unix เขียนด้วย Rust ทำเพื่อเรียนรู้ว่า OS ทำงานยังไง และเพื่อให้ได้ของที่ใช้งานจริงในที่สุด
+
+## ชื่อและโลโก้ (2026-12-27 ผู้ใช้เปลี่ยนชื่อจาก My Rust OS เป็น DuckyOS และส่งรูปเป็ดมาเอง)
+- ชื่อที่ผู้ใช้เห็น = "DuckyOS", ชื่อเครื่อง (prompt, hostname) = `duckyos`
+- **ชื่อเดิมที่ห้ามเปลี่ยน** (เปลี่ยนแล้วไฟล์/การอัปเดตของคนที่ใช้อยู่พัง): ป้าย ext4 "MyRustOS" (ext4.rs, storage.rs), "MYRUSTFS", `PART_GUID`, หัวไฟล์อัปเดต "MyRustOS update" (update.rs, mkupdate.py), ที่อยู่คลัง `tonnamlevelup/MyRustOS` (จนกว่าผู้ใช้จะเปลี่ยนชื่อ repo), ข้อความใน `LICENSES.txt` ของแพ็กเกจที่ออกไปแล้ว
+- ชื่อภายใน (`myos.h`, `MYOS_*`, `*_myos.c`) คงเดิม ผู้ใช้ไม่เห็น
+- `debian::new_host_name`: ลบ SingletonLock ของ Brave/Chromium/Discord ที่ค้างจากชื่อเครื่องเดิม ไม่งั้นมันคิดว่าเครื่องอื่นใช้โปรไฟล์อยู่
+- โลโก้: `Icon::Logo` (บนแผ่นดำ), `Duck` (ตัวขาว พื้นมืด), `DuckInk` (ตัวเข้ม พื้นสว่าง) วาดใน `tools/art/icons.html` แก้แล้วรัน `make_art.py icons` | `docs/logo.svg` = ของ README | แบบตัวอักษรใน fastfetch ย่อจาก `Duck` (`art::average`)
 
 ## ผู้ใช้
 - ยังไม่เคยเขียน Rust มาก่อน ทุกครั้งที่เขียนโค้ด ให้อธิบายเป็นภาษาไทยทั้งแนวคิด OS และไวยากรณ์ Rust ที่ใช้
@@ -274,7 +281,7 @@ OS แนว Unix เขียนด้วย Rust ทำเพื่อเร�
   - ยังไม่ได้ลองเครื่องจริง | ยังไม่มี: zip ใส่รหัส, สร้าง zip เกิน 4 GB, MP3 Layer I/II
 - **เสียบ/ถอด USB ขณะเปิดเครื่อง (2026-12-23)**: งาน "usb" (`usb::watch`) เทียบบิต CCS/CSC ของทุกรู 5 ครั้งต่อวินาที → `attach`/`detach` (Disable Slot ก่อนคืนหน่วยความจำ) ท่อเสีย (`broken`) = เริ่มใหม่ทั้งตัว | แฟลชไดรฟ์อ้างด้วย `drive` id: อันเดิม (ยี่ห้อ+serial) กลับมาใน 1 นาทีได้ id เดิม ดิสก์หลักจึงใช้ต่อได้ | `fat.rs`: ถอด = `gone` ไม่ลบช่อง (ที่อื่นอ้างด้วยลำดับ)
 - `src/usb.rs` + `src/usb_storage.rs` — ไดรเวอร์ xHCI ของเราเอง: คีย์บอร์ด/เมาส์ USB HID (boot protocol) + แฟลชไดรฟ์ (mass storage, SCSI READ/WRITE(10)) ไม่ต้องพึ่ง USB Legacy ของ BIOS
-- `uefi/` — ตัวบูต UEFI (`BOOTX64.EFI`, crate แยก target x86_64-unknown-uefi): อ่านเคอร์เนลจาก ESP, ขอ GOP framebuffer, memory map, สร้างข้อมูลแบบ Multiboot2 แล้วกระโดดเข้า `_start64` (หาจากป้าย "MYOS64EN") เคอร์เนลลิงก์ที่ 16 MiB | `tools/mkuefi.py` สร้าง `os-uefi.img` (GPT: ESP FAT16 32 MiB + พาร์ทิชันข้อมูล "MyRustOS data" 32 MiB) เขียนลง USB ด้วย Rufus
+- `uefi/` — ตัวบูต UEFI (`BOOTX64.EFI`, crate แยก target x86_64-unknown-uefi): อ่านเคอร์เนลจาก ESP, ขอ GOP framebuffer, memory map, สร้างข้อมูลแบบ Multiboot2 แล้วกระโดดเข้า `_start64` (หาจากป้าย "MYOS64EN") เคอร์เนลลิงก์ที่ 16 MiB | `tools/mkuefi.py` สร้าง `os-uefi.img` (GPT: ESP FAT16 32 MiB + พาร์ทิชันข้อมูล "DuckyOS data" 32 MiB) เขียนลง USB ด้วย Rufus
 - `src/vm.rs` — **หน่วยความจำของโปรแกรมแบบ Linux (2026-12-23)**: `Space` (cr3 + กุญแจ) → `AddressSpace` (`regions` = ช่วงที่ขอไว้ + สิทธิ์ R/W/X, ตารางหน้า) | ให้ RAM เมื่อแตะจริง (`resolve` → `touch` → `first_touch`), อ่านก่อนเขียน = หน้าศูนย์ร่วม, fork = copy-on-write (`duplicate`), mmap ไฟล์ใช้ RAM ก้อนเดียวกับ page cache (`fs::Pin`) เขียนกลับจากบิต dirty (`collect_written`), ที่อยู่ 64 TB + ASLR (`linux::somewhere`), NX + SMEP + CR0.WP
   - **SMAP (2026-12-24, ห้ามผ่อน)**: เคอร์เนลแตะแรมของโปรแกรมได้ผ่าน `UserBytes` (จาก `user_slice`/`user_room`) หรือ `peek`/`poke` เท่านั้น แตะตรง ๆ = page fault โปรแกรมนั้นถูกปิด | อย่าถือ `UserBytes` นานเกินจำเป็น | ส่งเครื่องให้เคอร์เนลอื่น = `smap_off()` ก่อน
   - `vm::usage()` = แรมไปอยู่ไหน (Task Manager, `free`) ไม่รอกุญแจ FS: keeper นับเนื้อไฟล์ไว้ให้เมื่อมีคนถาม
@@ -331,7 +338,7 @@ qemu-system-x86_64 -cdrom os.iso
 ```
 
 ทดสอบแบบไม่มีจอ: `qemu-system-x86_64 -cdrom os.iso -display none -serial stdio`
-ต้องเห็นข้อความ `Hello from my Rust OS!`
+ต้องเห็นข้อความ `Hello from DuckyOS!`
 
 ใช้ Rust stable ได้ ไม่ต้องใช้ nightly เพราะคอมไพล์เป็น staticlib สำหรับ target x86_64-unknown-linux-gnu แล้วลิงก์เองด้วย ld.lld
 ข้อจำกัด: `core` ที่คอมไพล์มาแล้วใช้ red zone และ SSE แก้แล้วโดยให้ทุก interrupt สลับไป stack IST และ `fxsave`/`fxrstor` ใน stub multitasking ใช้ IST เดียวได้เพราะสลับงานด้วยการก๊อปเฟรม (interrupt gate ไม่ซ้อนกัน) user mode ไม่ใช้ RSP0 ต่องาน: int 0x80 ใช้ IST เหมือนกัน แล้ว trap() ย้ายไป kernel stack ของงานเอง (ดู process.rs)

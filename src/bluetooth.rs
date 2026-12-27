@@ -310,7 +310,7 @@ fn start(hci: &mut Host) -> Option<String> {
     // ขอ event ทุกแบบที่ใช้ รวม LE (บิต 61) คำสั่งเสริมตัวไหนไม่รองรับก็ทำต่อได้
     let _ = hci.command(0x0C01, &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x3F]);
     let mut name = [0u8; 248];
-    name[..10].copy_from_slice(b"My Rust OS");
+    name[..7].copy_from_slice(b"DuckyOS");
     let _ = hci.command(0x0C13, &name);
     let _ = hci.command(0x0C24, &[0x0C, 0x01, 0x20]); // เราเป็นคอมพิวเตอร์ที่ส่งเสียงได้
     let _ = hci.command(0x0C45, &[2]); // ค้นหาแล้วส่งชื่อมาด้วย (EIR)

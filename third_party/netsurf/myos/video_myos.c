@@ -1,5 +1,5 @@
 /*
- * video_myos.c - <video> and <audio> in pages (My Rust OS port of NetSurf; GPL v2 like NetSurf)
+ * video_myos.c - <video> and <audio> in pages (DuckyOS port of NetSurf; GPL v2 like NetSurf)
  *
  * The kernel does the work (src/media.rs: loading, H.264, AAC, sound card); modern.js is what scripts of the page see.
  * This file shows the pictures: to the rest of NetSurf a video is a picture with the address "data:image/x-myos-video,

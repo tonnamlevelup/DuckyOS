@@ -1,7 +1,7 @@
 # grow-disk.ps1 - make disk.img bigger, so big programs from the App Store (Python, curl) fit
 #   .\grow-disk.ps1              makes it 128 MB (your files stay; the old one is kept as disk-old.img)
 #   .\grow-disk.ps1 -SizeMB 16384   (16 GB: enough for Debian, Brave and Discord together)
-# Close My Rust OS (QEMU) first.
+# Close DuckyOS (QEMU) first.
 #
 # How a disk of an older version (before ext4) looks: sector 0 = header, then two halves A and B. Each save goes to the half
 # that is not in use, so the newest files can be in B - and B starts in the middle of the disk, which moves
@@ -16,7 +16,7 @@ for ($i = 2; Test-Path $backup; $i++) { $backup = Join-Path (Split-Path $old) ([
 if ($SizeMB -lt 16 -or $SizeMB -gt 131072) { throw "Choose a size from 16 MB to 131072 MB (128 GB)." }
 
 # None = nobody else may have the file open: fails while QEMU is running
-try { $in = [IO.File]::Open($old, "Open", "Read", "None") } catch { throw "disk.img is in use. Close My Rust OS (QEMU) first." }
+try { $in = [IO.File]::Open($old, "Open", "Read", "None") } catch { throw "disk.img is in use. Close DuckyOS (QEMU) first." }
 try {
     if ($in.Length -ge [long]$SizeMB * 1MB) { throw "The disk is already $([int]($in.Length / 1MB)) MB." }
     $head = [byte[]]::new(512)
@@ -34,7 +34,7 @@ try {
         Write-Host "disk.img is now $SizeMB MB. Start the OS and press 'Use ... more' in Settings > Storage (or type: sudo growdisk)."
         return
     }
-    if ([Text.Encoding]::ASCII.GetString($head, 0, 8) -ne "MYRUSTFS" -or [BitConverter]::ToUInt32($head, 8) -ne 2) { throw "This is not a disk of My Rust OS (or a much older one)." }
+    if ([Text.Encoding]::ASCII.GetString($head, 0, 8) -ne "MYRUSTFS" -or [BitConverter]::ToUInt32($head, 8) -ne 2) { throw "This is not a disk of DuckyOS (or a much older one)." }
     $active = [BitConverter]::ToUInt32($head, 12)
     $length = [BitConverter]::ToUInt32($head, 20 + 8 * $active)
     $half = [Math]::Floor(($in.Length / 512 - 1) / 2) * 512

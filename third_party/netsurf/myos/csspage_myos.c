@@ -1,5 +1,5 @@
 /*
- * My Rust OS: custom properties (--name, var()) of one page.
+ * DuckyOS: custom properties (--name, var()) of one page.
  * Part of our NetSurf port, GPL version 2 like NetSurf itself.
  *
  * A style sheet is shared by all pages that use it, but var() means something else on every page: the values

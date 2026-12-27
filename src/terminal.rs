@@ -152,7 +152,7 @@ Background jobs (run while you keep working):
   nice [N] COMMAND, renice N PID   who gets the CPU first (19 = last, 0 = normal)
 Disks: df, mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
   swapon, swapoff   the part of memory that is on the disk (/swapfile)
-  osupdate          is there a newer My Rust OS?  sudo osupdate install | remove
+  osupdate          is there a newer DuckyOS?  sudo osupdate install | remove
   debian [COMMAND]  real Debian programs: sudo debian get NAME, or sudo apt install NAME
                     get also knows brave-browser and claude-code (then type: claude)
   growdisk (use the free space after the end), cryptdisk (is the disk encrypted?)
@@ -395,7 +395,7 @@ impl Terminal {
     // ข้อความต้อนรับ + prompt แรก
     pub fn start(&mut self) {
         self.color = Color::Yellow;
-        let _ = writeln!(self, "My Rust OS {} - terminal", crate::update::VERSION);
+        let _ = writeln!(self, "DuckyOS {} - terminal", crate::update::VERSION);
         self.color = Color::Normal;
         let _ = writeln!(self, "Type 'help' to see the commands.\n");
         self.prompt();
@@ -410,7 +410,7 @@ impl Terminal {
         users::cred_of(self.user())
     }
 
-    // prompt แบบ Linux: tom@myos:~/docs$   (~ = บ้าน, # = กำลังเป็น root)
+    // prompt แบบ Linux: tom@duckyos:~/docs$   (~ = บ้าน, # = กำลังเป็น root)
     fn prompt(&mut self) {
         if !self.queue.is_empty() {
             // บรรทัดเดิมยังไม่หมด (a && b): ทำต่อก่อน ยังไม่ขึ้น prompt | ทุกทางที่คำสั่งจบมาที่นี่เสมอ
@@ -424,7 +424,7 @@ impl Terminal {
         }
         let user = self.user().clone();
         self.color = if user.uid == 0 { Color::Red } else { Color::Green };
-        let _ = write!(self, "{}@myos", user.name);
+        let _ = write!(self, "{}@duckyos", user.name);
         self.color = Color::Normal;
         let _ = write!(self, ":");
         self.color = Color::Blue;
@@ -2392,9 +2392,9 @@ impl Terminal {
             },
             "uname" => {
                 if args == "-a" {
-                    let _ = writeln!(self, "MyRustOS myos {} x86_64", crate::update::VERSION);
+                    let _ = writeln!(self, "DuckyOS duckyos {} x86_64", crate::update::VERSION);
                 } else {
-                    let _ = writeln!(self, "MyRustOS");
+                    let _ = writeln!(self, "DuckyOS");
                 }
             }
             "licenses" => {
@@ -3086,7 +3086,7 @@ impl Terminal {
 
     fn os_update(&mut self, args: &str) {
         use crate::update::{self, Stage};
-        let _ = writeln!(self, "this is My Rust OS {}", update::VERSION);
+        let _ = writeln!(self, "this is DuckyOS {}", update::VERSION);
         let root = tasks::cred().is_root();
         match args {
             "" => self.start_job("osupdate", || match update::check() {

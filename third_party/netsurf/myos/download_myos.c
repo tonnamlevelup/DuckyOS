@@ -1,7 +1,7 @@
 /*
  * download_myos.c - files the page cannot show go to ~/Downloads (system call 53, src/downloads.rs).
  *
- * Part of the My Rust OS port of NetSurf; licensed like NetSurf (GPL v2).
+ * Part of the DuckyOS port of NetSurf; licensed like NetSurf (GPL v2).
  *
  * A small file is already here in full when NetSurf decides that it is a download: we hand it to the kernel.
  * Of a big one the kernel gave us only the headers (fetch_myos.c, X-Truncated): then the kernel loads it itself,

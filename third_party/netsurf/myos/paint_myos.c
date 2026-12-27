@@ -1,5 +1,5 @@
 /*
- * My Rust OS: what modern pages look like, drawn straight into the frame buffer.
+ * DuckyOS: what modern pages look like, drawn straight into the frame buffer.
  * Part of our NetSurf port, GPL version 2 like NetSurf itself.
  *
  * NetSurf fills rectangles with one solid colour. Here: round corners (border-radius), colours with alpha,

@@ -2,7 +2,7 @@
 #
 # Layout (GPT partition table):
 #   partition 1  EFI System Partition, 32 MiB FAT16, holds EFI/BOOT/BOOTX64.EFI (our loader + kernel)
-#   partition 2  "MyRustOS data", 32 MiB, all zero: the kernel keeps saved files here (storage.rs PART_GUID)
+#   partition 2  "DuckyOS data", 32 MiB, all zero: the kernel keeps saved files here (storage.rs PART_GUID)
 #
 # Usage: python tools/mkuefi.py BOOTX64.EFI os-uefi.img
 import struct
@@ -105,7 +105,7 @@ def main():
     out = sys.argv[2]
     entries = bytearray(128 * 128)
     entries[0:128] = gpt_entry(ESP_TYPE, ESP_START, ESP_START + ESP_SECTORS - 1, "EFI System")
-    entries[128:256] = gpt_entry(DATA_TYPE, DATA_START, DATA_START + DATA_SECTORS - 1, "MyRustOS data")
+    entries[128:256] = gpt_entry(DATA_TYPE, DATA_START, DATA_START + DATA_SECTORS - 1, "DuckyOS data")
     crc = zlib.crc32(bytes(entries)) & 0xFFFFFFFF
     disk_guid = uuid.uuid4().bytes_le
 

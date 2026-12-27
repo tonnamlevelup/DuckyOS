@@ -1,5 +1,5 @@
 /*
- * My Rust OS: display: grid for NetSurf.
+ * DuckyOS: display: grid for NetSurf.
  * Part of our NetSurf port, GPL version 2 like NetSurf itself.
  *
  * A grid container is a BOX_FLEX (so the rest of NetSurf treats it as one), layout_flex() sends it here.

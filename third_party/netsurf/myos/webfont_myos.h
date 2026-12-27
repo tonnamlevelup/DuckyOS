@@ -1,4 +1,4 @@
-/* webfont_myos.h - font files of web pages (My Rust OS port of NetSurf; GPL v2 like NetSurf) */
+/* webfont_myos.h - font files of web pages (DuckyOS port of NetSurf; GPL v2 like NetSurf) */
 #ifndef MYOS_WEBFONT_H
 #define MYOS_WEBFONT_H
 

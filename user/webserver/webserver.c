@@ -52,13 +52,13 @@ static void add_link(const char *s) {
 
 static void head(const char *status, const char *type, long size) {
     add("HTTP/1.1 "); add(status);
-    add("\r\nServer: MyRustOS\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nContent-Type: "); add(type);
+    add("\r\nServer: DuckyOS\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nContent-Type: "); add(type);
     if (size >= 0) { add("\r\nContent-Length: "); add_number(size); }
     add("\r\n\r\n");
 }
 static void trouble(const char *status, int body) {
     head(status, "text/html; charset=utf-8", -1);
-    if (body) { add("<!doctype html><title>"); add(status); add("</title><h1>"); add(status); add("</h1><p>My Rust OS web server\n"); }
+    if (body) { add("<!doctype html><title>"); add(status); add("</title><h1>"); add(status); add("</h1><p>DuckyOS web server\n"); }
     flush();
 }
 
@@ -180,10 +180,10 @@ static void serve(void) {
 }
 
 static const char welcome[] =
-    "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width\">\n<title>My Rust OS</title>\n"
+    "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width\">\n<title>DuckyOS</title>\n"
     "<style>\nbody { font: 18px/1.6 monospace; background: #16161c; color: #ddd; max-width: 40em; margin: 4em auto; padding: 0 1em }\n"
     "h1 { color: #e8703a }\ncode { color: #7ec87e }\n</style>\n"
-    "<h1>Hello from My Rust OS!</h1>\n<p>This page comes from a web server running on an operating system written from scratch in Rust.\n"
+    "<h1>Hello from DuckyOS!</h1>\n<p>This page comes from a web server running on an operating system written from scratch in Rust.\n"
     "<p lang=\"th\">\xE0\xB8\xAA\xE0\xB8\xA7\xE0\xB8\xB1\xE0\xB8\xAA\xE0\xB8\x94\xE0\xB8\xB5</p>\n"
     "<p>Change it: open <code>www/index.html</code> in the Text Editor, save, and reload this page.\n</html>\n";
 

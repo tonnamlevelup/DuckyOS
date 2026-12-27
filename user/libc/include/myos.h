@@ -1,4 +1,4 @@
-/* myos.h - system calls of My Rust OS (int 0x80, number in rax, arguments in rdi rsi rdx r10) */
+/* myos.h - system calls of DuckyOS (int 0x80, number in rax, arguments in rdi rsi rdx r10) */
 #ifndef MYOS_H
 #define MYOS_H
 #include <stddef.h>

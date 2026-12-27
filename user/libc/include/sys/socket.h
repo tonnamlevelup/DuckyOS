@@ -1,4 +1,4 @@
-/* sys/socket.h - only the types: My Rust OS programs reach the network through system call 24 (myos.h) */
+/* sys/socket.h - only the types: DuckyOS programs reach the network through system call 24 (myos.h) */
 #ifndef _SYS_SOCKET_H
 #define _SYS_SOCKET_H
 #include <sys/types.h>

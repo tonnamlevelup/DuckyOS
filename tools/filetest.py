@@ -1,4 +1,4 @@
-# filetest.py - runs INSIDE My Rust OS: python3 filetest.py SECONDS
+# filetest.py - runs INSIDE DuckyOS: python3 filetest.py SECONDS
 # Changes many files at random while the system saves them, then checks every byte.
 # The check that matters comes after a restart (what is on the disk, not in memory):
 #   md5sum -c yy.md5 | grep -v OK        (must print nothing)

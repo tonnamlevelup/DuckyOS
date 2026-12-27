@@ -1,4 +1,6 @@
-# My Rust OS
+<img src="docs/logo.svg" width="120" alt="DuckyOS logo">
+
+# DuckyOS
 
 ระบบปฏิบัติการแนว Unix สำหรับ x86_64 เขียนด้วย Rust ตั้งแต่ศูนย์ ทำเพื่อเรียนรู้ว่า OS ทำงานยังไง
 A Unix-like x86_64 operating system written from scratch in Rust, as a learning project.

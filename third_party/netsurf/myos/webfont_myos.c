@@ -1,5 +1,5 @@
 /*
- * webfont_myos.c - reads the font files of web pages: WOFF2, WOFF and TrueType (My Rust OS port of NetSurf; GPL v2)
+ * webfont_myos.c - reads the font files of web pages: WOFF2, WOFF and TrueType (DuckyOS port of NetSurf; GPL v2)
  *
  * Nothing here knows NetSurf, so tools/webfonttest can try it on Windows. The files come from strangers: every read
  * goes through a function that looks at the end first, and every size is limited.

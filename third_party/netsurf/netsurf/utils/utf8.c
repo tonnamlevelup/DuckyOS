@@ -121,7 +121,7 @@ size_t utf8_prev(const char *s, size_t o)
 
 	perror = parserutils_charset_utf8_prev((const uint8_t *) s, o, &prev);
 	if (perror != PARSERUTILS_OK) {
-		/* My Rust OS port: already at the start; stay there instead of aborting */
+		/* DuckyOS port: already at the start; stay there instead of aborting */
 		return 0;
 	}
 
@@ -137,7 +137,7 @@ size_t utf8_next(const char *s, size_t l, size_t o)
 	perror = parserutils_charset_utf8_next((const uint8_t *) s, l, o,
 					       &next);
 	if (perror != PARSERUTILS_OK) {
-		/* My Rust OS port: asked to step past the end (seen from desktop/textarea.c on
+		/* DuckyOS port: asked to step past the end (seen from desktop/textarea.c on
 		 * Wikipedia); stop at the end instead of aborting the whole browser */
 		return l;
 	}

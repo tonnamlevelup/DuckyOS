@@ -1,4 +1,4 @@
-# NetSurf on My Rust OS
+# NetSurf on DuckyOS
 
 NetSurf 3.11 (framebuffer frontend) runs as a ring-3 program (`netsurf` in the terminal / the "C" icon area).
 It draws into its own window through our window syscalls (18-23) and loads pages through our HTTP syscalls (24, 28, 31).

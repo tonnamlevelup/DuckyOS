@@ -1,4 +1,4 @@
-/* zlib.h - just what NetSurf uses, for My Rust OS (MIT).
+/* zlib.h - just what NetSurf uses, for DuckyOS (MIT).
    gz* read plain (uncompressed) files: NetSurf only reads its own Messages/Choices files with them.
    inflate is not provided (the kernel asks servers for uncompressed pages): it reports an error. */
 #ifndef MYOS_ZLIB_H

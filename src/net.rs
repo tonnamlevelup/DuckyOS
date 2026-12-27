@@ -578,7 +578,7 @@ impl Stack {
         icmp.extend_from_slice(&[8, 0, 0, 0]); // type 8 = echo request
         icmp.extend_from_slice(&id.to_be_bytes());
         icmp.extend_from_slice(&seq.to_be_bytes());
-        icmp.extend_from_slice(b"MyRustOS ping data 0123456789"); // ข้อมูลอะไรก็ได้ ฝั่งโน้นส่งกลับมาเหมือนเดิม
+        icmp.extend_from_slice(b"DuckyOS ping data 01234567890"); // ข้อมูลอะไรก็ได้ ฝั่งโน้นส่งกลับมาเหมือนเดิม
         let sum = checksum(&[&icmp]);
         icmp[2..4].copy_from_slice(&sum.to_be_bytes());
         self.send_ip(self.source_for(dst), dst, PROTO_ICMP, &icmp)

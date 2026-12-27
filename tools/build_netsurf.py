@@ -1,4 +1,4 @@
-"""Build NetSurf (GPLv2) and its libraries (MIT) for My Rust OS without make.
+"""Build NetSurf (GPLv2) and its libraries (MIT) for DuckyOS without make.
 
 usage: python tools/build_netsurf.py [-j N]
 
@@ -324,7 +324,7 @@ def generate_netsurf():
     t = os.path.join(GEN, "testament.h")
     if not os.path.exists(t):
         with open(t, "w") as f:
-            f.write('#define USERNAME "myos"\n#define GECOS "My Rust OS"\n#define WT_ROOT "/"\n'
+            f.write('#define USERNAME "myos"\n#define GECOS "DuckyOS"\n#define WT_ROOT "/"\n'
                     '#define WT_HOSTNAME "myos"\n#define WT_COMPILEDATE "2026-12-21"\n'
                     '#define WT_BRANCHPATH "release/3.11"\n#define WT_BRANCHISTAG 1\n#define WT_TAGIS "release/3.11"\n'
                     '#define WT_REVID "release/3.11"\n#define WT_NO_GIT 1\n#define WT_MODIFIED 0\n'

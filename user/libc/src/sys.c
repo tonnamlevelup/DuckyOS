@@ -1,5 +1,5 @@
 /* sys.c - system call wrappers, program start/exit, and small parts of the C library
-   that have little to do on My Rust OS (environment, signals, locale). */
+   that have little to do on DuckyOS (environment, signals, locale). */
 #include <myos.h>
 #include <errno.h>
 #include <stdlib.h>

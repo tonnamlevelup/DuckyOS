@@ -1,4 +1,4 @@
-/* video_myos.h - <video> and <audio> (My Rust OS port of NetSurf; GPL v2 like NetSurf). See video_myos.c */
+/* video_myos.h - <video> and <audio> (DuckyOS port of NetSurf; GPL v2 like NetSurf). See video_myos.c */
 #ifndef MYOS_VIDEO_H
 #define MYOS_VIDEO_H
 

@@ -1,4 +1,4 @@
-/* hello.c - the first C program for My Rust OS: tests our C library (printf, malloc, files, input) */
+/* hello.c - the first C program for DuckyOS: tests our C library (printf, malloc, files, input) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,7 +6,7 @@
 #include <time.h>
 
 int main(int argc, char **argv) {
-    printf("Hello from C on My Rust OS!\n");
+    printf("Hello from C on DuckyOS!\n");
     printf("argc = %d:", argc);
     for (int i = 0; i < argc; i++) printf(" [%s]", argv[i]);
     printf("\n");

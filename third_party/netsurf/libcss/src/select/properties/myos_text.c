@@ -1,4 +1,4 @@
-/* My Rust OS: the cascade of the properties in parse/properties/myos_text.c (none of them is inherited) */
+/* DuckyOS: the cascade of the properties in parse/properties/myos_text.c (none of them is inherited) */
 
 #include "bytecode/bytecode.h"
 #include "bytecode/opcodes.h"

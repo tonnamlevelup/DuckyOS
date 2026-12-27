@@ -1,10 +1,10 @@
 MYSTORE1
-serial 1798010308
+serial 1798368686
 app calculator
 kind app
 name Calculator
 about Sums with brackets
-by My Rust OS
+by DuckyOS
 version 1.2.0
 color 58 110 230
 accent 255 176 60
@@ -16,7 +16,7 @@ app calendar
 kind app
 name Calendar
 about Month view, any year
-by My Rust OS
+by DuckyOS
 version 1.3.0
 color 222 72 72
 accent 255 150 140
@@ -28,7 +28,7 @@ app clock
 kind app
 name Clock
 about Clock and stopwatch
-by My Rust OS
+by DuckyOS
 version 1.2.0
 color 24 160 140
 accent 230 90 80

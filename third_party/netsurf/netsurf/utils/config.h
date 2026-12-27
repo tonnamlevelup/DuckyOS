@@ -199,7 +199,7 @@ char *realpath(const char *path, char *resolved_path);
 	#define NO_IPV6
 #endif
 
-/* My Rust OS port: our own small libc has none of these; NetSurf's own fallbacks are used instead */
+/* DuckyOS port: our own small libc has none of these; NetSurf's own fallbacks are used instead */
 #if defined(__myos__)
 #define HAVE_STRCASESTR
 #define HAVE_STRCHRNUL

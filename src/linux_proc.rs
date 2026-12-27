@@ -97,7 +97,7 @@ fn settings(name: &str) -> Option<String> {
             let text = format!("nameserver {}", ip);
             text.clone() + if text.contains(" fe80:") { "%eth0\n" } else { "\n" }
         }
-        "hosts" if !real() => String::from("127.0.0.1\tlocalhost myos\n::1\tlocalhost\n"),
+        "hosts" if !real() => String::from("127.0.0.1\tlocalhost duckyos\n::1\tlocalhost\n"),
         _ => return None,
     })
 }
@@ -179,7 +179,7 @@ fn process_files(path: &str) -> Option<Node> {
             let idle: u64 = tasks::list().iter().filter(|t| t.name.as_str() == "idle").map(|t| t.cpu_seconds).sum();
             format!("{}.{:02} {}.00\n", ticks() / TIMER_HZ, ticks() % TIMER_HZ, idle)
         }
-        "version" => String::from("Linux version 5.15.0 (My Rust OS, Linux programs layer)\n"),
+        "version" => String::from("Linux version 5.15.0 (DuckyOS, Linux programs layer)\n"),
         "cmdline" => String::from("BOOT_IMAGE=/boot/kernel.bin\n"),
         "filesystems" => String::from("nodev\tproc\nnodev\ttmpfs\nnodev\tdevpts\n\text4\n\tvfat\n\texfat\n"),
         "cpuinfo" => (0..tasks::cores()).map(|i| cpu_text(i)).collect(),
@@ -223,9 +223,9 @@ fn system(path: &str) -> Option<Node> {
         "kernel" => return folder(&["cap_last_cap", "hostname", "ngroups_max", "osrelease", "ostype", "overflowgid", "overflowuid", "pid_max", "threads-max"], FILE),
         "vm" => return folder(&["max_map_count", "mmap_min_addr", "overcommit_memory", "swappiness"], FILE),
         "fs" => return folder(&["file-max", "nr_open", "pipe-max-size"], FILE),
-        "kernel/hostname" => String::from("myos\n"),
+        "kernel/hostname" => String::from("duckyos\n"),
         "kernel/ostype" => String::from("Linux\n"),
-        "kernel/osrelease" => String::from("5.15.0-myrustos\n"),
+        "kernel/osrelease" => String::from("5.15.0-duckyos\n"),
         "kernel/overflowuid" | "kernel/overflowgid" => String::from("65534\n"),
         "kernel/cap_last_cap" => String::from("40\n"),
         "kernel/ngroups_max" => format!("{}\n", crate::users::MAX_GROUPS),
@@ -331,7 +331,7 @@ fn of_process(pid: u32, path: &str) -> Option<Node> {
     // หมายเลข 1 ของ Linux = โปรแกรมแรกที่เป็นแม่ของทุกตัว ของเราคือตัว OS เอง (ในตารางงานเป็น "idle" ซึ่งใช้ CPU ที่เหลือทั้งหมด)
     if let Some(t) = task.as_mut().filter(|t| t.id == 1) {
         t.name = crate::strbuf::StrBuf::new();
-        t.name.push_str("myos");
+        t.name.push_str("duckyos");
         t.cpu_seconds = 0;
     }
     let about = about(pid);

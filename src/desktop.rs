@@ -3208,7 +3208,7 @@ impl Desktop {
     fn bar_titles(&self) -> Vec<String> {
         let win = self.active_window().and_then(|s| self.windows[s].as_ref());
         let kind = win.map(|w| w.kind);
-        let mut titles = vec![String::from(kind.map_or("My Rust OS", |k| k.name())), String::from("File")];
+        let mut titles = vec![String::from(kind.map_or("DuckyOS", |k| k.name())), String::from("File")];
         if let Some(Window { app: App::User(u), .. }) = win {
             if let Some(name) = usergfx::app(u.id) {
                 titles[0] = name;
@@ -3308,7 +3308,7 @@ impl Desktop {
     fn bar_items(&self, which: usize) -> Vec<MenuItem> {
         if which == LOGO_MENU {
             return vec![
-                item("About My Rust OS", "", MenuCmd::About, true),
+                item("About DuckyOS", "", MenuCmd::About, true),
                 separator(),
                 item("Settings", "", MenuCmd::NewWindow(AppKind::Settings), true),
                 item("App Store", "", MenuCmd::NewWindow(AppKind::Store), true),
@@ -3348,7 +3348,7 @@ impl Desktop {
                     item(if crate::theme::light() { "Dark theme" } else { "Light theme" }, "", MenuCmd::SwitchTheme, true),
                 ],
                 "Window" => self.window_items(),
-                _ => vec![item("About My Rust OS", "", MenuCmd::About, true), item("Settings", "", MenuCmd::NewWindow(AppKind::Settings), true)],
+                _ => vec![item("About DuckyOS", "", MenuCmd::About, true), item("Settings", "", MenuCmd::NewWindow(AppKind::Settings), true)],
             };
         };
         let kind = win.kind;
@@ -3800,7 +3800,7 @@ impl Desktop {
                 item("Open Trash", "", MenuCmd::OpenTrash, true),
                 item("Next wallpaper", "", MenuCmd::NextWallpaper, true),
                 separator(),
-                item("About My Rust OS", "", MenuCmd::About, true),
+                item("About DuckyOS", "", MenuCmd::About, true),
             ],
         };
         self.open_menu(x, y, items);
@@ -4995,11 +4995,9 @@ impl Desktop {
                 }
                 Target::Logo => {
                     glow(c, hover || self.bar_menu == Some(LOGO_MENU));
-                    // โลโก้แบบสีเดียว: สี่จุดเรียงเป็นรูปเพชร (รูปเดียวกับไอคอนเมนูแอป)
-                    let (x, y) = (r.x + r.w / 2, r.h / 2);
-                    for (dx, dy) in [(0, -5), (5, 0), (0, 5), (-5, 0)] {
-                        c.blend_round(Rect::new(x + dx - 3, y + dy - 3, 6, 6), 3, TASKBAR_TEXT.now(), 255);
-                    }
+                    // เป็ด: ตัวสีเดียวกับตัวหนังสือบนแถบ (แถบสว่าง = ตัวเข้ม)
+                    let duck = if crate::theme::light() { Icon::DuckInk } else { Icon::Duck };
+                    crate::art::draw_scaled(c, r.x + (r.w - 24) / 2, r.y + (r.h - 24) / 2, 24, duck.look().1);
                 }
                 Target::Start => icon(c, Icon::Start.look(), hover || self.start_open, "Apps"),
                 Target::Dock(kind) => {

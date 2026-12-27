@@ -1192,7 +1192,7 @@ pub fn plugged(disk: Arc<Disk>) -> String {
     crate::fs::FS.lock().touch(); // หน้าต่าง Files ที่เปิดอยู่จะเห็นเอง
     match names.first() {
         Some(name) => alloc::format!("USB drive {} is ready, open it in Files", name),
-        None => String::from("USB drive found, but there is nothing on it My Rust OS can open (it needs FAT32 or exFAT)"),
+        None => String::from("USB drive found, but there is nothing on it DuckyOS can open (it needs FAT32 or exFAT)"),
     }
 }
 

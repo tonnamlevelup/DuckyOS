@@ -1,7 +1,7 @@
 /*
- * surface_myos.c - libnsfb surface that draws into a My Rust OS window.
+ * surface_myos.c - libnsfb surface that draws into a DuckyOS window.
  *
- * Part of the My Rust OS port of NetSurf (MIT, like libnsfb).
+ * Part of the DuckyOS port of NetSurf (MIT, like libnsfb).
  *
  * libnsfb draws everything (text, boxes, images) into a plain pixel buffer in our own memory.
  * update() sends the changed rectangle to the kernel (system call 19, present), and input() turns

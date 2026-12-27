@@ -1,5 +1,5 @@
 /*
- * My Rust OS: SVG pictures in NetSurf.
+ * DuckyOS: SVG pictures in NetSurf.
  * Part of our NetSurf port, GPL version 2 like NetSurf itself.
  *
  * Two ways in: a file (<img src="logo.svg">, background-image) and <svg> written in the page itself, which is

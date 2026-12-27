@@ -548,8 +548,8 @@ fn text(b: &mut [u8], at: usize, room: usize, text: &str) {
 
 fn pcm_info() -> [u8; 288] {
     let mut b = [0u8; 288];
-    text(&mut b, 16, 64, "MyRustOS");
-    text(&mut b, 80, 80, "My Rust OS mixer");
+    text(&mut b, 16, 64, "DuckyOS");
+    text(&mut b, 80, 80, "DuckyOS mixer");
     text(&mut b, 160, 32, "subdevice #0");
     for at in [200, 204] {
         b[at..at + 4].copy_from_slice(&8u32.to_le_bytes()); // เปิดพร้อมกันได้ 8 สาย: ตัวผสมเสียงรวมให้
@@ -565,11 +565,11 @@ pub fn card_control(request: u64, argument: u64) -> i64 {
         (0x00, 4) => put(argument, &0x0002_0008u32.to_le_bytes()),
         (0x01, 376) => {
             let mut b = [0u8; 376];
-            text(&mut b, 8, 16, "MyRustOS");
-            text(&mut b, 24, 16, "MyRustOS");
-            text(&mut b, 40, 32, "My Rust OS mixer");
+            text(&mut b, 8, 16, "DuckyOS");
+            text(&mut b, 24, 16, "DuckyOS");
+            text(&mut b, 40, 32, "DuckyOS mixer");
             text(&mut b, 72, 80, &audio::info().card);
-            text(&mut b, 168, 80, "My Rust OS mixer");
+            text(&mut b, 168, 80, "DuckyOS mixer");
             put(argument, &b)
         }
         (0x10, 80) => put(argument + 8, &[0u8; 8]), // ปุ่มปรับเสียง: ไม่มี (ผู้ใช้ปรับจากแถบบน)

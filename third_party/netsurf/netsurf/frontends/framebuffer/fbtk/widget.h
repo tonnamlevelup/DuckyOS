@@ -187,7 +187,7 @@ struct fbtk_widget_s {
 			int len; /* text length */
 			int width; /* text width in px */
 			int idx_offset; /* caret pos in pixels */
-			bool selected; /* My Rust OS: whole text selected after a click, typing replaces it */
+			bool selected; /* DuckyOS: whole text selected after a click, typing replaces it */
 		} text;
 
 		/* application driven widget */

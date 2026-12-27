@@ -1,6 +1,6 @@
 /*
  * modern.js - what pages of today expect from a browser, on top of NetSurf's own bindings (which stop around 2010).
- * Part of the NetSurf port of My Rust OS, GPL version 2 like NetSurf itself.
+ * Part of the NetSurf port of DuckyOS, GPL version 2 like NetSurf itself.
  *
  * Runs once in every page before its first script. "N" are the functions of script_myos.c; they are taken off the
  * global object at once, so a page can never call them: they reach further than a page may.

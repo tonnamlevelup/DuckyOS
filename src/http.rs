@@ -339,7 +339,7 @@ fn begin(connection: &mut Connection, url: &Url, method: &str, extra_headers: &s
     let has = |name: &str| extra_headers.lines().any(|l| l.len() > name.len() && l[..name.len()].eq_ignore_ascii_case(name) && l.as_bytes()[name.len()] == b':');
     let mut request = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", method, url.path, host);
     if !has("user-agent") {
-        request.push_str("User-Agent: MyRustOS/0.1 (hobby OS; text browser)\r\n");
+        request.push_str("User-Agent: DuckyOS/0.1 (hobby OS; text browser)\r\n");
     }
     if !has("accept") {
         request.push_str("Accept: text/html,text/plain;q=0.9,*/*;q=0.5\r\n");

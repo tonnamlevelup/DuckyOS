@@ -1843,7 +1843,7 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Spa
         format!("LOGNAME={}", user_name),
         format!("PWD=/{}", seen(&root, cwd)),
         String::from("TERM=linux"),
-        String::from("TERM_PROGRAM=MyRustOS"), // โปรแกรมที่อยากรู้ว่ารันในเทอร์มินัลไหน (fastfetch)
+        String::from("TERM_PROGRAM=DuckyOS"), // โปรแกรมที่อยากรู้ว่ารันในเทอร์มินัลไหน (fastfetch)
         String::from("LANG=C.UTF-8"),
         String::from(if inside { "SHELL=/bin/bash" } else { "SHELL=/bin/sh" }),
     ];
@@ -3420,7 +3420,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         234 => kill_thread(b as u32, c as u32),
         63 => {
             let mut out = [0u8; 390];
-            for (i, text) in ["Linux", "myos", "5.15.0-myrustos", "#1 My Rust OS", "x86_64", "(none)"].iter().enumerate() {
+            for (i, text) in ["Linux", "duckyos", "5.15.0-duckyos", "#1 DuckyOS", "x86_64", "(none)"].iter().enumerate() {
                 out[i * 65..i * 65 + text.len()].copy_from_slice(text.as_bytes());
             }
             put(a, &out)

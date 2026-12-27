@@ -1,5 +1,5 @@
 /*
- * My Rust OS: lay a page out again after a script changed it.
+ * DuckyOS: lay a page out again after a script changed it.
  * Part of our NetSurf port, GPL version 2 like NetSurf itself.
  *
  * NetSurf builds its box tree (what is drawn) from the DOM once, when a page has loaded, so

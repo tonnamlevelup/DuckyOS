@@ -1,7 +1,7 @@
 /*
- * image_myos.c - PNG, JPEG and WebP pictures in NetSurf, decoded by the My Rust OS kernel.
+ * image_myos.c - PNG, JPEG and WebP pictures in NetSurf, decoded by the DuckyOS kernel.
  *
- * Part of the My Rust OS port of NetSurf; licensed like NetSurf (GPL v2).
+ * Part of the DuckyOS port of NetSurf; licensed like NetSurf (GPL v2).
  *
  * The kernel already has its own PNG / JPEG / WebP / BMP decoder (src/image.rs, src/webp.rs). Rather than carrying
  * libpng and libjpeg, NetSurf asks it: system call 29 reads the picture size from the header,

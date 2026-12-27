@@ -236,8 +236,12 @@ impl Login {
         let middle = |c: &mut Canvas, y: i32, text: &str, color: Rgb| {
             c.draw_text(p.x + (p.w - text_width(text)) / 2, p.y + y, text, color);
         };
+        // โลโก้เหนือกรอบ (จอเตี้ยจนไม่มีที่ = ไม่วาด)
+        if p.y >= 130 {
+            crate::art::Icon::Logo.draw(c, p.x + (p.w - 88) / 2, p.y - 112, 88);
+        }
         if self.setup {
-            middle(c, 28, "Welcome to My Rust OS", TEXT);
+            middle(c, 28, "Welcome to DuckyOS", TEXT);
             middle(c, 52, "Create the first account. It can use sudo.", DIM);
         } else if self.locked {
             // แม่กุญแจ

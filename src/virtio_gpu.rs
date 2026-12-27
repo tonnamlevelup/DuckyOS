@@ -368,7 +368,7 @@ impl Gpu {
         let format = crate::gfx::PixelFormat { red_shift: 16, green_shift: 8, blue_shift: 0 };
         let mut c = crate::gfx::Canvas::part(&mut pixels, NOTE, NOTE.w as usize, format);
         c.fill_rect(NOTE, crate::gfx::Rgb(30, 30, 34));
-        c.draw_text(24, 34, "My Rust OS is not using this display.", crate::gfx::Rgb(236, 236, 240));
+        c.draw_text(24, 34, "DuckyOS is not using this display.", crate::gfx::Rgb(236, 236, 240));
         c.draw_text(24, 62, "Minimize this window. Closing it turns the computer off.", crate::gfx::Rgb(160, 160, 168));
         let bytes = pixels.len() * 4;
         if let Some(id) = self.create(BGRX, NOTE.w as usize, NOTE.h as usize, pixels.as_ptr() as u64, bytes)? {

@@ -1,5 +1,5 @@
 /*
- * My Rust OS: the C half of modern.js.
+ * DuckyOS: the C half of modern.js.
  * Part of our NetSurf port, GPL version 2 like NetSurf itself.
  *
  * modern.js builds today's browser API out of the functions here (it calls them N.something). A page can replace

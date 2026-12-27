@@ -1,7 +1,7 @@
 /*
- * main_myos.c - start NetSurf on My Rust OS.
+ * main_myos.c - start NetSurf on DuckyOS.
  *
- * Part of the My Rust OS port of NetSurf; licensed like NetSurf (GPL v2).
+ * Part of the DuckyOS port of NetSurf; licensed like NetSurf (GPL v2).
  *
  * NetSurf reads its resources (translated messages, default style sheets, built-in pages, icons)
  * from files. They are compiled into the program (resources.inc, made by tools/build_netsurf.py)

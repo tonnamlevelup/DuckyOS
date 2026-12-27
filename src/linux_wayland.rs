@@ -140,7 +140,7 @@ fn first_settings() {
 // GSETTINGS_BACKEND: โปรแกรม GNOME เก็บค่าที่ตั้งไว้ลงไฟล์ตรง ๆ ไม่ต้องมี D-Bus
 pub fn environment(uid: u32) -> Vec<String> {
     let mut vars = alloc::vec![format!("XDG_RUNTIME_DIR=/{}", runtime_dir(uid)), format!("WAYLAND_DISPLAY={}", DISPLAY)];
-    for v in ["XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=MyRustOS", "GDK_BACKEND=wayland", "QT_QPA_PLATFORM=wayland", "GSK_RENDERER=cairo", "MOZ_ENABLE_WAYLAND=1", "GSETTINGS_BACKEND=keyfile"] {
+    for v in ["XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=DuckyOS", "GDK_BACKEND=wayland", "QT_QPA_PLATFORM=wayland", "GSK_RENDERER=cairo", "MOZ_ENABLE_WAYLAND=1", "GSETTINGS_BACKEND=keyfile"] {
         vars.push(String::from(v));
     }
     if !render::offered() {
@@ -1233,14 +1233,14 @@ impl Client {
     fn describe_output(&mut self, id: u32) {
         let version = self.versions.get(&id).copied().unwrap_or(1);
         let (w, h) = usergfx::screen_size();
-        self.tell(id, 0, &[I(0), I(0), I(w * 254 / 960), I(h * 254 / 960), I(0), S("My Rust OS"), S("desktop"), I(0)]);
+        self.tell(id, 0, &[I(0), I(0), I(w * 254 / 960), I(h * 254 / 960), I(0), S("DuckyOS"), S("desktop"), I(0)]);
         self.tell(id, 1, &[U(3), I(w), I(h), I(60_000)]);
         if version >= 2 {
             self.tell(id, 3, &[I(1)]);
         }
         if version >= 4 {
             self.tell(id, 4, &[S("screen-1")]);
-            self.tell(id, 5, &[S("My Rust OS desktop")]);
+            self.tell(id, 5, &[S("DuckyOS desktop")]);
         }
         if version >= 2 {
             self.tell(id, 2, &[]);

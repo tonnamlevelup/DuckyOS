@@ -1,4 +1,4 @@
-// ตัวบูต UEFI ของ My Rust OS (ไฟล์ EFI/BOOT/BOOTX64.EFI บนแผ่น USB)
+// ตัวบูต UEFI ของ DuckyOS (ไฟล์ EFI/BOOT/BOOTX64.EFI บนแผ่น USB)
 //
 // แนวคิด OS:
 // - เครื่องสมัยใหม่ไม่มี BIOS แบบเก่าแล้ว มี "UEFI firmware" แทน ตอนเปิดเครื่อง firmware หาไฟล์
@@ -183,7 +183,7 @@ fn boot_option(st: *mut SystemTable) -> Option<&'static [u8; 16]> {
 
 fn fail(st: *mut SystemTable, text: &str) -> Status {
     print(st, text);
-    print(st, "\nCannot start My Rust OS. Restarting in 10 seconds.\n");
+    print(st, "\nCannot start DuckyOS. Restarting in 10 seconds.\n");
     let stall = boot_fn!(st, STALL, extern "efiapi" fn(usize) -> Status);
     stall(10_000_000);
     1
@@ -252,7 +252,7 @@ fn segments() -> impl Iterator<Item = (u64, usize, usize, usize)> {
 
 #[no_mangle]
 extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
-    print(st, "My Rust OS - UEFI loader\n");
+    print(st, "DuckyOS - UEFI loader\n");
     // ปิด watchdog (firmware รีสตาร์ทเครื่องเองถ้าตัวบูตไม่ทำงานเสร็จใน 5 นาที)
     let watchdog = boot_fn!(st, SET_WATCHDOG_TIMER, extern "efiapi" fn(usize, u64, usize, *const u16) -> Status);
     watchdog(0, 0, 0, core::ptr::null());

@@ -1,5 +1,5 @@
 /*
- * thai_myos.c - where may a line of Thai end? (My Rust OS port of NetSurf; GPL v2 like NetSurf)
+ * thai_myos.c - where may a line of Thai end? (DuckyOS port of NetSurf; GPL v2 like NetSurf)
  *
  * The right answer needs a dictionary. We only use rules that are (nearly) always the edge of a syllable:
  * - before a vowel that is written in front of its consonant

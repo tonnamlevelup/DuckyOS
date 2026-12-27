@@ -153,7 +153,7 @@ fb_redraw_text(fbtk_widget_t *widget, fbtk_callback_info *cbi )
 		}
 
 		if (widget->u.text.selected && widget->u.text.len > 0) {
-			/* My Rust OS: show the selection like the other apps */
+			/* DuckyOS: show the selection like the other apps */
 			nsfb_bbox_t sel = { x, bbox.y0 + padding, x + widget->u.text.width, bbox.y1 - padding };
 			nsfb_plot_rectangle_fill(root->u.root.fb, &sel, FB_SELECT_COLOUR);
 		}
@@ -379,7 +379,7 @@ text_input(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 	}
 
 	if (widget->u.text.selected) {
-		/* My Rust OS: the first key after a click decides what happens to the selected text */
+		/* DuckyOS: the first key after a click decides what happens to the selected text */
 		bool modifier_key = value == NSFB_KEY_LSHIFT || value == NSFB_KEY_RSHIFT ||
 				value == NSFB_KEY_LCTRL || value == NSFB_KEY_RCTRL;
 		bool ctrl = (modifier & (FBTK_MOD_LCTRL | FBTK_MOD_RCTRL)) != 0;
@@ -573,7 +573,7 @@ text_input_click(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 
 	fb_text_font_style(widget, &fh, &border, &font_style);
 
-	/* My Rust OS: a click selects all of the text (typing replaces it); clicking again places the caret.
+	/* DuckyOS: a click selects all of the text (typing replaces it); clicking again places the caret.
 	 * Click handlers get both the press and the release: only the press counts. */
 	if (cbi->event != NULL && cbi->event->type != NSFB_EVENT_KEY_DOWN)
 		return 0;

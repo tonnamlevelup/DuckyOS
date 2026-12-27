@@ -1,5 +1,5 @@
 /*
- * address_myos.c - the address bar of NetSurf on My Rust OS (GPL v2 like NetSurf)
+ * address_myos.c - the address bar of NetSurf on DuckyOS (GPL v2 like NetSurf)
  */
 #include <ctype.h>
 #include <stdio.h>

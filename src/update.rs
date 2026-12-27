@@ -130,7 +130,7 @@ pub fn confirm() {
         Some(info) if info.version == VERSION && tries() > 0 => {
             serial_println!("update: version {} works", VERSION);
             let _ = fs::remove_any(&path("tries"));
-            crate::downloads::tell_everyone(format!("My Rust OS {} is ready", VERSION));
+            crate::downloads::tell_everyone(format!("DuckyOS {} is ready", VERSION));
         }
         // แผ่นบูตใหม่กว่ารุ่นที่เก็บไว้แล้ว: ไม่มีวันได้ใช้อีก
         Some(info) if newer(VERSION, &info.version) => {

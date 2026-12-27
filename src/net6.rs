@@ -190,7 +190,7 @@ impl Stack {
         let Some(src) = self.source6(&dst) else { return false };
         let mut body = Vec::from(&id.to_be_bytes()[..]);
         body.extend_from_slice(&seq.to_be_bytes());
-        body.extend_from_slice(b"MyRustOS ping data 0123456789");
+        body.extend_from_slice(b"DuckyOS ping data 01234567890");
         self.send_icmp6(src, Ip::V6(dst), 128, 64, &body)
     }
 

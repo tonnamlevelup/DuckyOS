@@ -1,5 +1,5 @@
 /*
- * thai_myos.h - Thai text for the framebuffer frontend (My Rust OS port of NetSurf; GPL v2 like NetSurf).
+ * thai_myos.h - Thai text for the framebuffer frontend (DuckyOS port of NetSurf; GPL v2 like NetSurf).
  *
  * Thai marks (vowels above and below, tones) sit on the letter before them and take no width of their own.
  * Thai is written without spaces between words, so lines need other places to break: see thai_myos.c.

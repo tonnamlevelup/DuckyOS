@@ -1,4 +1,4 @@
-# ตัวบูต UEFI ของ My Rust OS (โปรแกรม .efi ที่ firmware ของเครื่องรุ่นใหม่เรียกตอนเปิดเครื่อง)
+# ตัวบูต UEFI ของ DuckyOS (โปรแกรม .efi ที่ firmware ของเครื่องรุ่นใหม่เรียกตอนเปิดเครื่อง)
 # build แยกจากเคอร์เนล: cargo build --release --target x86_64-unknown-uefi (build.ps1 ทำให้)
 [package]
 name = "bootx64"

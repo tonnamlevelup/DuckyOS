@@ -1,4 +1,4 @@
-/* threads.c - tests for pthread on My Rust OS.
+/* threads.c - tests for pthread on DuckyOS.
    threads          run every test
    threads crash    one thread reads address 0: the whole program must end, the OS must not
    threads badptr   one thread gives the kernel a bad address: same

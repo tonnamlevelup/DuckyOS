@@ -1,7 +1,7 @@
 /*
- * fetch_myos.c - NetSurf fetcher for http: and https: on My Rust OS.
+ * fetch_myos.c - NetSurf fetcher for http: and https: on DuckyOS.
  *
- * Part of the My Rust OS port of NetSurf; licensed like NetSurf (GPL v2).
+ * Part of the DuckyOS port of NetSurf; licensed like NetSurf (GPL v2).
  *
  * Instead of libcurl + OpenSSL, the kernel does the network work: TCP, TLS (rustls) and HTTP live
  * in the kernel (src/http.rs). Each request goes to the kernel with system call 24 in "async" mode:

@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 const SIZES: [usize; 5] = [18, 28, 44, 56, 88]; // ตัวสุดท้ายเป็นต้นแบบของไอคอนที่กำลังขยายใน Dock
 const EACH: usize = (18 * 18 + 28 * 28 + 44 * 44 + 56 * 56 + 88 * 88) * 4;
-const COUNT: usize = Icon::Video as usize + 1; // Video = ตัวสุดท้ายใน enum
+const COUNT: usize = Icon::DuckInk as usize + 1; // DuckInk = ตัวสุดท้ายใน enum
 const FIRST: u32 = 0xE800; // ไอคอนภาพแทนด้วยตัวอักษรช่วงนี้ (ช่วง "ใช้ส่วนตัว" ของ Unicode) ส่งผ่าน (Rgb, char) เดิมได้เลย
 
 // ลำดับต้องตรงกับ tools/art/icons.html
@@ -27,6 +27,8 @@ pub enum Icon {
     Files, Terminal, NetSurf, Editor, Store, Tasks, Settings, Viewer, Music, Program, Trash, TrashFull, Start,
     Network, Sound, Bluetooth, Display, Palette, Keyboard, Storage, Accounts, About, Folder, File, Page,
     Calculator, Calendar, Clock, Zip, Video,
+    // โลโก้ของ DuckyOS: บนแผ่นดำ, ตัวเปล่าสีขาว (พื้นมืด), ตัวเปล่าสีเข้ม (พื้นสว่าง)
+    Logo, Duck, DuckInk,
 }
 
 impl Icon {
@@ -74,6 +76,27 @@ pub fn draw_scaled(c: &mut Canvas, x: i32, y: i32, size: i32, letter: char) -> b
     let Some(pixels) = picture(letter, SIZES.len() - 1) else { return false };
     c.draw_rgba_scaled(x, y, size, SIZES[SIZES.len() - 1], pixels);
     true
+}
+
+// สีเฉลี่ยของช่อง (x, y) เมื่อแบ่งไอคอนเป็น side x side ช่อง (โลโก้แบบตัวอักษรใน fastfetch) None = ช่องที่โปร่งเป็นส่วนใหญ่
+pub fn average(icon: Icon, x: usize, y: usize, side: usize) -> Option<(u8, u8, u8)> {
+    let full = SIZES[SIZES.len() - 1];
+    let pixels = picture(icon.look().1, SIZES.len() - 1)?;
+    let (mut sum, mut count) = ([0u32; 4], 0u32);
+    for py in y * full / side..(y + 1) * full / side {
+        for px in x * full / side..(x + 1) * full / side {
+            let p = &pixels[(py * full + px) * 4..][..4];
+            for (s, &v) in sum.iter_mut().zip(p) {
+                *s += v as u32;
+            }
+            count += 255;
+        }
+    }
+    if count == 0 || sum[3] * 2 < count {
+        return None;
+    }
+    let color = |i: usize| (sum[i] * 255 / sum[3]).min(255) as u8; // สีคูณความทึบไว้แล้ว: หารกลับ
+    Some((color(2), color(1), color(0)))
 }
 
 fn picture(letter: char, which: usize) -> Option<&'static [u8]> {

@@ -1,4 +1,4 @@
-/* My Rust OS: properties whose value is one string.
+/* DuckyOS: properties whose value is one string.
  *
  * The browser rewrites modern CSS (netsurf: myos/css_myos.c) before LibCSS reads it. What LibCSS has no
  * property for (grid, corners ...) arrives as -myos-NAME: "text", goes through the cascade like any other

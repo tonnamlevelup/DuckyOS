@@ -1,4 +1,4 @@
-/* font_myos.h - smooth text for web pages (My Rust OS port of NetSurf; GPL v2 like NetSurf) */
+/* font_myos.h - smooth text for web pages (DuckyOS port of NetSurf; GPL v2 like NetSurf) */
 #ifndef MYOS_FONT_H
 #define MYOS_FONT_H
 

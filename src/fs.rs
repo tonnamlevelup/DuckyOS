@@ -2048,7 +2048,7 @@ impl RamFs {
         let _ = self.write("docs/folders.txt", b"Folders work like on Unix:\n  cd docs, cd .., mkdir NAME, mv FILE FOLDER\n", false);
         let _ = self.write(
             "readme.txt",
-            b"Welcome to My Rust OS!\n\
+            b"Welcome to DuckyOS!\n\
               Files are saved on the disk (ext4, the file system of Linux), so they stay after a restart.\n\
               Try: ls -l, cat todo.txt, echo hello > note.txt, edit note.txt, df\n",
             false,

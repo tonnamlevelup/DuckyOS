@@ -1,7 +1,7 @@
 /*
  * menu_myos.h - the menus NetSurf shows in the top bar of the desktop (system call 51).
  *
- * Part of the My Rust OS port of NetSurf; licensed like NetSurf (GPL v2).
+ * Part of the DuckyOS port of NetSurf; licensed like NetSurf (GPL v2).
  */
 #ifndef MENU_MYOS_H
 #define MENU_MYOS_H

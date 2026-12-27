@@ -238,7 +238,7 @@ def main():
         keep.add(file)
         rows = art.strip("\n").split("\n")
         assert len(rows) == 16 and all(len(r) == 16 for r in rows), f"{app}: the icon must be 16 x 16"
-        lines += [f"app {app}", f"kind {'tools' if tools else 'app'}", f"name {name}", f"about {about}", "by " + MAKERS.get(app, "My Rust OS"), f"version {version}",
+        lines += [f"app {app}", f"kind {'tools' if tools else 'app'}", f"name {name}", f"about {about}", "by " + MAKERS.get(app, "DuckyOS"), f"version {version}",
                   "color %d %d %d" % color, "accent %d %d %d" % accent, "art " + "".join(rows),
                   f"file {file}", f"size {len(data)}", f"sha256 {hashlib.sha256(data).hexdigest()}"]
         print(f"{name} {version}: {len(data)} bytes")

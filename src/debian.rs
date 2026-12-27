@@ -409,7 +409,7 @@ fn settings() -> Result<(), FsError> {
     // ในห้องนี้เป็น root ด้วย sudo ไม่ได้ (เราไม่มี setuid): บอกว่าต้องทำอย่างไรแทน
     write("usr/local/bin/sudo", "#!/bin/sh\necho \"Leave this room first (type exit), then:  sudo debian $*\" >&2\nexit 1\n")?;
     FS.lock().chmod(&format!("{}/usr/local/bin/sudo", NEW), 0o755)?;
-    write("etc/hostname", "myos\n")
+    write("etc/hostname", "duckyos\n")
 }
 
 pub fn remove() -> Result<String, String> {
@@ -442,22 +442,41 @@ fn introduce(user: &User) {
     add("group", format!("{}:x:{}:", users::group_name(user.gid), user.gid));
 }
 
+// ห้องที่สร้างก่อน 2026-12-27 ตอนเครื่องยังชื่อ myos
+// Brave, Chromium, Discord ทิ้งทางลัด SingletonLock -> "ชื่อเครื่อง-pid" ไว้ถ้าไม่ได้ปิดดี ๆ พอชื่อเครื่องไม่ตรง มันคิดว่าเครื่องอื่นใช้โปรไฟล์อยู่แล้วไม่ยอมเปิด
+// ไม่มีเครื่องชื่อ myos อีกแล้ว กุญแจแบบนั้นจึงเป็นของค้างเสมอ ลบได้
+fn new_host_name(user: &User) {
+    let _root = AsUser::root();
+    let path = format!("{}/etc/hostname", ROOT);
+    if fs::read_any(&path).is_ok_and(|old| old[..] == b"myos\n"[..]) {
+        let _ = fs::write_any(&path, b"duckyos\n");
+    }
+    for folder in ["BraveSoftware/Brave-Browser", "chromium", "discord"] {
+        let lock = format!("{}/.config/{}/SingletonLock", user.home, folder);
+        let mut fs = FS.lock();
+        if fs.read_link(&lock).is_ok_and(|to| to.starts_with("myos-")) {
+            let _ = fs.remove(&lock);
+        }
+    }
+}
+
 // fastfetch ขึ้นชื่อ โลโก้ และเคอร์เนลของ OS เรา (ผู้ใช้ขอ 2026-12-26)
 // ทำผ่านไฟล์ตั้งค่าของมันเอง ไม่ได้แก้ /etc/os-release หรือชื่อที่ uname ตอบ: สองอย่างนั้นโปรแกรมติดตั้งใช้ตัดสินใจว่าจะลงอะไร
 // (ข้างในห้องเป็น Debian จริง และ WSL กับ FreeBSD ก็ตอบ "Linux" ด้วยเหตุผลเดียวกัน)
 fn name_tag() {
-    const MARK: &str = "// Made by My Rust OS";
+    const MARK: &str = "// Made by DuckyOS";
+    const OLD_MARK: &str = "// Made by My Rust OS"; // ชื่อเดิมของ OS จนถึง 2026-12-27
     // หน้าต่าง Terminal ตอนเปิดกว้าง 72 ตัว โลโก้กินไป 27: บรรทัดที่ยาวกว่า 45 ตัวจะตัดลงมาทับโลโก้
     let version = crate::update::VERSION;
     let text = format!(r#"{MARK} {version}. Take this line out to keep your own changes.
 {{
-  "logo": {{ "type": "file-raw", "source": "/etc/xdg/fastfetch/myrustos.txt", "width": {side}, "height": {rows}, "padding": {{ "top": 2, "left": 1, "right": 2 }} }},
+  "logo": {{ "type": "file-raw", "source": "/etc/xdg/fastfetch/duckyos.txt", "width": {side}, "height": {rows}, "padding": {{ "top": 2, "left": 1, "right": 2 }} }},
   "display": {{ "color": {{ "keys": "blue", "title": "yellow" }} }},
   "modules": [
     "title", "separator",
-    {{ "type": "os", "format": "My Rust OS {version} {{arch}}" }},
+    {{ "type": "os", "format": "DuckyOS {version} {{arch}}" }},
     "host",
-    {{ "type": "kernel", "format": "MyRustOS {version}, runs Linux 5.15" }},
+    {{ "type": "kernel", "format": "DuckyOS {version}, runs Linux 5.15" }},
     "uptime", "packages", "shell", {{ "type": "display", "key": "Display" }}, "de", "wm", "wmtheme", "theme", "icons", "font", "cursor", "terminal", "terminalfont",
     "cpu", "gpu", "memory", "swap", "disk", "localip", "battery", "poweradapter", "locale", "break", "colors"
   ]
@@ -468,7 +487,7 @@ fn name_tag() {
     let path = format!("{}/config.jsonc", folder);
     if let Ok(old) = fs::read_any(&path) {
         // ของเราเองรุ่นนี้แล้ว หรือผู้ใช้แก้เป็นของตัวเอง: ไม่แตะ
-        if old == text.as_bytes() || !old.starts_with(MARK.as_bytes()) {
+        if old == text.as_bytes() || !(old.starts_with(MARK.as_bytes()) || old.starts_with(OLD_MARK.as_bytes())) {
             return;
         }
     }
@@ -478,33 +497,15 @@ fn name_tag() {
             return;
         }
     }
-    let _ = fs::write_any(&format!("{}/myrustos.txt", folder), logo().as_bytes());
+    let _ = fs::write_any(&format!("{}/duckyos.txt", folder), logo().as_bytes());
     let _ = fs::write_any(&path, text.as_bytes());
 }
 
 const LOGO_SIDE: usize = 24; // กว้าง 24 ตัวอักษร สูง 12 แถว (หนึ่งตัวอักษร = สองจุดบนล่าง)
 
-// โลโก้ของ OS: สี่เหลี่ยมมุมมนสี่อันเรียงเป็นรูปเพชร (รูปเดียวกับไอคอนเมนูแอป) เป็นตัวอักษร ▀ ▄ กับรหัสสี
+// โลโก้ของ OS (เป็ด): ย่อจากไอคอน Duck เป็นตัวอักษร ▀ ▄ กับรหัสสี
 fn logo() -> String {
-    let dot = |x: usize, y: usize| -> Option<(u8, u8, u8)> {
-        let middle = LOGO_SIDE as f32 / 2.0 - 0.5;
-        let (dx, dy) = (x as f32 - middle, y as f32 - middle);
-        // หมุน 45 องศา: รูปเพชรกลายเป็นตาราง 2 x 2 ธรรมดา
-        let (u, v) = ((dx + dy) * 0.7071, (dy - dx) * 0.7071);
-        let (a, b) = (u.max(-u), v.max(-v));
-        let (near, far, round) = (1.1, 9.3, 2.8);
-        // ห่างจากกลางมุมโค้งเท่าไร (อยู่ในช่วงขอบตรง = 0)
-        let over = |t: f32| (near + round - t).max(t - (far - round)).max(0.0);
-        if over(a) * over(a) + over(b) * over(b) > round * round {
-            return None;
-        }
-        Some(match (u < 0.0, v < 0.0) {
-            (true, true) => (255, 138, 76),    // บน
-            (false, true) => (92, 192, 255),   // ขวา
-            (true, false) => (111, 220, 124),  // ซ้าย
-            (false, false) => (199, 155, 255), // ล่าง
-        })
-    };
+    let dot = |x: usize, y: usize| crate::art::average(crate::art::Icon::Duck, x, y, LOGO_SIDE);
     let mut out = String::new();
     for row in 0..LOGO_SIDE / 2 {
         for x in 0..LOGO_SIDE {
@@ -528,6 +529,7 @@ pub fn enter(command: &str, cwd: &str) -> Result<(Vec<u8>, String, String, Strin
     }
     let user = users::by_uid(tasks::cred().uid).ok_or("no such user")?;
     introduce(&user);
+    new_host_name(&user);
     name_tag();
     let number = FS.lock().add_root(ROOT).ok_or("too many separate roots")?;
     let path = format!("{}/usr/bin/bash", ROOT);

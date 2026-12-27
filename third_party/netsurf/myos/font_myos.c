@@ -1,5 +1,5 @@
 /*
- * font_myos.c - smooth text for web pages (My Rust OS port of NetSurf; GPL v2 like NetSurf)
+ * font_myos.c - smooth text for web pages (DuckyOS port of NetSurf; GPL v2 like NetSurf)
  *
  * Web pages use letters of any size. font_web.bin (made by `python tools/make_art.py fonts` from Inter and Noto Sans
  * Thai, both under the OFL) has one picture of every letter, 40 pixels high, regular and bold. A letter is made smaller

@@ -1,5 +1,5 @@
 /*
- * My Rust OS: Duktape's API on top of QuickJS-ng, see duktape.h.
+ * DuckyOS: Duktape's API on top of QuickJS-ng, see duktape.h.
  * Part of our NetSurf port, GPL version 2 like NetSurf itself; QuickJS-ng is MIT.
  *
  * How it fits together:

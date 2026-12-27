@@ -1,5 +1,5 @@
 /*
- * My Rust OS: CSS selectors for scripts.
+ * DuckyOS: CSS selectors for scripts.
  * Part of our NetSurf port, GPL version 2 like NetSurf itself.
  *
  * LibCSS matches selectors only while it styles a page, so this is a small matcher of its own:

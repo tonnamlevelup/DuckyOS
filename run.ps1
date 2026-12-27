@@ -1,4 +1,4 @@
-# run.ps1 - start My Rust OS in QEMU with the disk that keeps your files
+# run.ps1 - start DuckyOS in QEMU with the disk that keeps your files
 #   -cdrom os.iso      : boot from the OS image (build it with .\build.ps1)
 #   -drive disk.img    : the hard disk where files are saved
 #   -smp N             : N CPU cores (up to 4 of the ones this PC has)
@@ -84,7 +84,7 @@ try {
 } catch {
     Write-Host "Port 8080 of Windows is in use: http://localhost:8080 will not reach this copy of the OS."
 }
-$common = @("-smp", $cores, "-accel", "whpx", "-accel", "tcg", "-cdrom", $iso,
+$common = @("-name", "DuckyOS", "-smp", $cores, "-accel", "whpx", "-accel", "tcg", "-cdrom", $iso,
     "-drive", "file=$disk,format=raw,index=0,media=disk", "-m", "$($memory)M", "-nic", "user,model=rtl8139$forward",
     "-audiodev", "dsound,id=snd0,timer-period=1000", "-device", "intel-hda", "-device", "hda-output,audiodev=snd0")
 $card = @("-display", "sdl,gl=on", "-vga", "none", "-device", "virtio-vga-gl,id=card,max_outputs=2,xres=1920,yres=1080",

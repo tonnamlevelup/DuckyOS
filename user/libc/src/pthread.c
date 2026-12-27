@@ -1,4 +1,4 @@
-/* pthread.c - threads for C programs on My Rust OS.
+/* pthread.c - threads for C programs on DuckyOS.
 
    The kernel only knows three things: start a thread, end it, and "futex": sleep while a number in
    memory has a given value / wake whoever sleeps on that address. Everything else is built from that here.

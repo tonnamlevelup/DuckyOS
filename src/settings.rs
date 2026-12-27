@@ -1195,9 +1195,8 @@ impl Settings {
     }
 
     fn draw_about(&self, c: &mut Canvas, b: Rect) {
-        c.fill_circle(b.x + 28, b.y + 76, 26, Rgb(222, 99, 52));
-        c.draw_text_scaled(b.x + 20, b.y + 60, "R", WHITE, 2);
-        c.draw_text(b.x + 72, b.y + 58, &format!("My Rust OS {}", crate::update::VERSION), TEXT.now());
+        crate::art::Icon::Logo.draw(c, b.x, b.y + 48, 56);
+        c.draw_text(b.x + 72, b.y + 58, &format!("DuckyOS {}", crate::update::VERSION), TEXT.now());
         c.draw_text(b.x + 72, b.y + 78, "A Unix-like hobby OS written in Rust", DIM.now());
         let heap = crate::heap::stats();
         let up = self.up;

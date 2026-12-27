@@ -164,7 +164,7 @@ const STATUS_COLOR: u8 = 0x70; // ดำบนเทา (แถบสถาน�
 // boot.s ส่งพารามิเตอร์มาสองตัว: address ของข้อมูลบูต และเลขยืนยันจาก GRUB
 #[no_mangle]
 pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
-    serial_println!("Hello from my Rust OS!");
+    serial_println!("Hello from DuckyOS!");
 
     // เปิด heap ก่อนอย่างอื่น เพราะระบบไฟล์และ desktop ใช้ Vec/String
     if magic != multiboot::BOOTLOADER_MAGIC || !heap::init(multiboot_info) {
@@ -451,7 +451,7 @@ fn start_interrupts(mouse_ok: bool) {
 // ฟังก์ชันอื่นนอก kernel_main ก็เขียนจอได้แล้ว เพราะ println! ใช้ WRITER ตัวกลาง
 fn print_banner() {
     vga::set_color(LIGHT_GREEN);
-    println!("Hello from my Rust OS!");
+    println!("Hello from DuckyOS!");
     vga::set_color(WHITE);
     println!("Kernel booted in 64-bit mode.");
 }

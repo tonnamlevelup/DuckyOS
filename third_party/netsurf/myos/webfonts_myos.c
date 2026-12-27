@@ -1,5 +1,5 @@
 /*
- * webfonts_myos.c - @font-face: which font file a text wants (My Rust OS port of NetSurf; GPL v2 like NetSurf)
+ * webfonts_myos.c - @font-face: which font file a text wants (DuckyOS port of NetSurf; GPL v2 like NetSurf)
  *
  * css_myos.c finds the rules, csspage_myos.c hands them over for each page, font_myos.c asks for letters. A file is
  * fetched when the first letter needs it; until it is there the text stands in our own font, then the page is laid
