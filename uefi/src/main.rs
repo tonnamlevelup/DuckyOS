@@ -252,7 +252,7 @@ fn segments() -> impl Iterator<Item = (u64, usize, usize, usize)> {
 
 #[no_mangle]
 extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
-    print(st, "DuckyOS - UEFI loader\n");
+    print(st, "DuckyOS - UEFI loader, test 3\n");
     // ปิด watchdog (firmware รีสตาร์ทเครื่องเองถ้าตัวบูตไม่ทำงานเสร็จใน 5 นาที)
     let watchdog = boot_fn!(st, SET_WATCHDOG_TIMER, extern "efiapi" fn(usize, u64, usize, *const u16) -> Status);
     watchdog(0, 0, 0, core::ptr::null());
@@ -369,6 +369,12 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     };
     print(st, "Starting the kernel...\n");
 
+    // วาดลงจอตรง ๆ ได้ไหม (จากนี้ไปไม่มีทางอื่นบอกคนดู)
+    unsafe {
+        MARKS = (fb, stride as usize);
+        square(0);
+    }
+
     // 3) แผนที่หน่วยความจำ + ExitBootServices
     let get_map = boot_fn!(st, GET_MEMORY_MAP, extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> Status);
     let pool = boot_fn!(st, ALLOCATE_POOL, extern "efiapi" fn(u32, usize, *mut *mut u8) -> Status);
@@ -380,6 +386,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     if pool(2, capacity, &mut map) != SUCCESS {
         return fail(st, "cannot allocate the memory map");
     }
+    unsafe { square(1) };
     let mut exited = false;
     for _ in 0..4 {
         map_size = capacity;
@@ -397,10 +404,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     }
     // ---- ตั้งแต่ตรงนี้ firmware ไม่อยู่แล้ว: ห้ามเรียก print/บริการใด ๆ ----
 
-    unsafe {
-        MARKS = (fb, stride as usize);
-        square(0);
-    }
+    unsafe { square(2) };
 
     // 4) เตรียมข้อมูลบูตแบบ multiboot2 ใน staging (ยังวางที่จริงไม่ได้ เพราะช่วงเคอร์เนลอาจยังเป็นของ firmware)
     unsafe {
@@ -541,7 +545,7 @@ struct Plan {
 static mut PLAN: Plan = Plan { entry: 0, info_address: 0, staging: 0, page_tables: 0, stack_top: 0, info_length: 0 };
 
 // firmware ไม่อยู่แล้ว พิมพ์ข้อความไม่ได้: วาดสี่เหลี่ยมขาวแทน กี่อัน = มาถึงขั้นไหน
-// 1 = firmware ปล่อยเครื่องแล้ว, 2 = ใช้ตารางหน้าของเราแล้ว, 3 = ก๊อปเคอร์เนลเสร็จ (จากนี้เคอร์เนลพิมพ์เอง)
+// 1 = วาดจอได้, 2 = กำลังขอให้ firmware ปล่อยเครื่อง, 3 = ปล่อยแล้ว, 4 = ใช้ตารางหน้าของเราแล้ว, 5 = ก๊อปเคอร์เนลเสร็จ (จากนี้เคอร์เนลพิมพ์เอง)
 static mut MARKS: (u64, usize) = (0, 0); // (หน่วยความจำจอ, พิกเซลต่อแถว)
 
 unsafe fn square(n: usize) {
@@ -556,12 +560,12 @@ unsafe fn square(n: usize) {
 // รันบน stack และตารางหน้าของเรา: ก๊อปเคอร์เนล + ข้อมูลบูตเข้าที่ แล้วกระโดดไป _start64
 extern "sysv64" fn finish() -> ! {
     unsafe {
-        square(1);
+        square(3);
         for (dest, offset, file_size, mem_size) in segments() {
             core::ptr::copy(KERNEL.as_ptr().add(offset), dest as *mut u8, file_size);
             core::ptr::write_bytes((dest as *mut u8).add(file_size), 0, mem_size - file_size); // .bss = ศูนย์
         }
-        square(2);
+        square(4);
         core::ptr::copy(PLAN.staging as *const u8, PLAN.info_address as *mut u8, PLAN.info_length);
         core::arch::asm!("jmp {entry}", entry = in(reg) PLAN.entry, in("rdi") PLAN.info_address, options(noreturn));
     }
