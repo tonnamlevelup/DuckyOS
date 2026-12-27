@@ -617,13 +617,14 @@ pub fn mount() -> Mounted {
                 serial_println!("disk: press any key to go on without it (then files are in RAM only)");
             }
         }
+        // ไดรฟ์ที่หลุดแล้วกลับมาเรื่อย ๆ ก็ต้องจบเหมือนกัน
+        if (seconds() + 86400 - start) % 86400 >= patience {
+            break;
+        }
         if new.is_empty() {
             let pressed = core::iter::from_fn(crate::ps2::poll).any(|d| matches!(d, crate::ps2::Data::Keyboard(code) if code < 0x80)) | crate::usb::key_pressed();
             if pressed && ours {
                 serial_println!("disk: a key was pressed, going on without the drive");
-                break;
-            }
-            if (seconds() + 86400 - start) % 86400 >= patience {
                 break;
             }
             continue;

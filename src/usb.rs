@@ -308,6 +308,8 @@ pub struct Xhci {
     ports: Vec<Port>,
     step: &'static str, // กำลังทำขั้นไหนของการเปิดอุปกรณ์ และตัวควบคุมตอบอะไรครั้งล่าสุด (0 = ไม่ตอบ): ไว้บอกเมื่อทำไม่สำเร็จ
     code: u32,
+    missing: u32,          // คำสั่งไดรฟ์ล่าสุด: ข้อมูลมาขาดไปกี่ไบต์
+    other_size: Vec<bool>, // ไดรฟ์ที่รูนี้บอกขนาด sector ผิด ให้ใช้อีกขนาด
     was_reset: bool, // รูที่กำลังเปิดเพิ่งถูกรีเซ็ต
     lost: Vec<Lost>,
 }
@@ -491,6 +493,8 @@ impl Xhci {
             ports: alloc::vec![Port::default(); max_ports + 1],
             step: "",
             code: 0,
+            missing: 0,
+            other_size: alloc::vec![false; max_ports + 1],
             was_reset: false,
             lost: Vec::new(),
         })
@@ -592,7 +596,7 @@ impl Xhci {
         wait_ms(300, || reg(address) & PORT_RESET_CHANGE != 0);
         let status = reg(address);
         set_reg(address, (status & PORT_WRITE_MASK) | PORT_RESET_CHANGE | 1 << 19); // 19 = แบบแรงเสร็จแล้ว
-        delay_ms(20); // ให้อุปกรณ์พักหลัง reset ตามสเปก
+        delay_ms(50); // ให้อุปกรณ์พักหลัง reset (สเปก 10 แต่ SSD บางตัวไม่ทัน)
     }
 
     // เริ่มคุยกับอุปกรณ์ที่ช่องนี้ reset = เคยคุยแล้วพัง บังคับให้เริ่มใหม่
@@ -1244,20 +1248,47 @@ impl Xhci {
         }
         // READ CAPACITY(10): ตอบ sector สุดท้าย + ขนาด sector (big endian)
         self.step = "capacity";
-        let mut capacity = [0u8; 8];
+        let mut capacity = [0u8; 12];
         self.scsi(device, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, false)?;
         if let Kind::Storage { buffer, .. } = &device.kind {
-            capacity.copy_from_slice(&buffer.0[..8]);
+            capacity[4..].copy_from_slice(&buffer.0[..8]);
         }
-        let last = u32::from_be_bytes([capacity[0], capacity[1], capacity[2], capacity[3]]);
-        let block = u32::from_be_bytes([capacity[4], capacity[5], capacity[6], capacity[7]]);
+        if trouble("big") || trouble("liar") {
+            capacity[4..].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 2, 0]);
+        }
+        // 0xFFFFFFFF = "ใหญ่เกินที่คำตอบแบบนี้บอกได้ ถามแบบ (16)": ขนาด sector ที่ตอบมาพร้อมกันก็เชื่อไม่ได้
+        // (SSD ของ Dell ตอบ 512 ตรงนี้ แต่จริง ๆ คือ 4096)
+        if capacity[4..8] == [0xFF; 4] {
+            self.step = "capacity (16)";
+            if !trouble("liar") && self.scsi(device, &[0x9E, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0], 32, false).is_some() {
+                if let Kind::Storage { buffer, .. } = &device.kind {
+                    capacity.copy_from_slice(&buffer.0[..12]);
+                }
+            } else {
+                // ถามแบบ (16) ไม่ได้: ไดรฟ์ใหญ่ขนาดนี้มักเป็น 4096 ลองขนาดนั้นก่อน (อ่านได้ไม่ครบ = ด้านล่างสลับเป็น 512) และใช้แค่ 2 TB แรก
+                capacity = [0, 0, 0, 0, 0x1F, 0xFF, 0xFF, 0xFF, 0, 0, 0x10, 0];
+            }
+        }
+        let last = u64::from_be_bytes([capacity[0], capacity[1], capacity[2], capacity[3], capacity[4], capacity[5], capacity[6], capacity[7]]);
+        let block = u32::from_be_bytes([capacity[8], capacity[9], capacity[10], capacity[11]]);
+        serial_println!("usb: port {} drive says: last sector {}, {} bytes each", device.place, last, block);
         if block != 512 && block != 4096 {
             serial_println!("usb: drive uses {}-byte sectors, not supported", block);
             return Some((0, 1));
         }
-        // 0xFFFFFFFF = ใหญ่เกินที่คำสั่งนี้บอกได้ ใช้เท่าที่ READ(10) ไปถึง
-        let unit = block as u64 / 512;
-        Some((last.saturating_add(1) as u64 * unit, unit))
+        // ลองอ่าน sector แรกจริง ๆ: ขนาดที่บอกผิด = ข้อมูลมาไม่พอดี → ครั้งหน้าที่ลองรูนี้ใช้อีกขนาด
+        let root = device.place.root as usize;
+        let told = block as u64 / 512;
+        let unit = if self.other_size[root] { 9 - told } else { told }; // 1 ↔ 8
+        self.step = "first read";
+        let length = unit as usize * 512;
+        if self.scsi(device, &[0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0], length, false).is_none() || self.missing != 0 {
+            serial_println!("usb: port {} can't read with {}-byte sectors", device.place, length);
+            self.other_size[root] = !self.other_size[root];
+            return None;
+        }
+        // ขนาดที่ต้องเดา: นับความจุแบบน้อยไว้ก่อน
+        Some((last.saturating_add(1).saturating_mul(told.min(unit)) / unit * unit, unit))
     }
 
     // ส่งคำสั่ง SCSI หนึ่งคำสั่ง ข้อมูลอยู่ใน buffer ของอุปกรณ์ (length ไบต์) write = ส่งออกไปที่ไดรฟ์
@@ -1294,7 +1325,8 @@ impl Xhci {
             let (ring, dci) = if write { (out_ring, out_dci) } else { (in_ring, in_dci) };
             ring.push([data as u32, (data >> 32) as u32, length as u32, (1 << 10) | (1 << 5) | (1 << 2)]);
             self.ring_doorbell(slot, dci);
-            let (code, _) = self.wait_transfer(slot, dci, 5000)?;
+            let (code, missing) = self.wait_transfer(slot, dci, 5000)?;
+            self.missing = missing;
             if code != 1 && code != 13 {
                 return None;
             }
@@ -1335,6 +1367,7 @@ impl Xhci {
             })
         };
         if result.is_none() {
+            serial_println!("usb: port {} drive {} failed at sector {} ({} sectors), answer {}", device.place, if write { "write" } else { "read" }, lba, count, self.code);
             device.broken = true;
         }
         self.devices.push(device);
@@ -1343,18 +1376,27 @@ impl Xhci {
 
     fn storage_whole(&mut self, device: &mut Device, unit: u64, lba: u64, data: &mut [u8], write: bool) -> Option<()> {
         for (i, chunk) in data.chunks_mut(65536).enumerate() {
-            let at = u32::try_from((lba + i as u64 * 128) / unit).ok()?;
+            let at = (lba + i as u64 * 128) / unit;
             let count = (chunk.len() as u64 / 512 / unit) as u16;
-            let opcode = if write { 0x2A } else { 0x28 }; // WRITE(10) / READ(10)
-            let a = at.to_be_bytes();
             let c = count.to_be_bytes();
-            let command = [opcode, 0, a[0], a[1], a[2], a[3], 0, c[0], c[1], 0];
+            let mut long = [0u8; 16];
+            // ที่อยู่เกิน 32 บิตต้องใช้คำสั่งแบบ (16)
+            let command = if let Ok(at) = u32::try_from(at) {
+                let a = at.to_be_bytes();
+                long[..10].copy_from_slice(&[if write { 0x2A } else { 0x28 }, 0, a[0], a[1], a[2], a[3], 0, c[0], c[1], 0]); // WRITE(10) / READ(10)
+                &long[..10]
+            } else {
+                long[0] = if write { 0x8A } else { 0x88 };
+                long[2..10].copy_from_slice(&at.to_be_bytes());
+                long[12..14].copy_from_slice(&c);
+                &long[..]
+            };
             if write {
                 if let Kind::Storage { buffer, .. } = &mut device.kind {
                     buffer.0[..chunk.len()].copy_from_slice(chunk);
                 }
             }
-            self.scsi(device, &command, chunk.len(), write)?;
+            self.scsi(device, command, chunk.len(), write)?;
             if !write {
                 if let Kind::Storage { buffer, .. } = &device.kind {
                     chunk.copy_from_slice(&buffer.0[..chunk.len()]);
@@ -1557,6 +1599,7 @@ fn most_tries() -> u8 {
 
 // build ทดสอบ (env MYOS_USB_TROUBLE=1) แล้วเลือกปัญหาตอนเปิด QEMU: -fw_cfg name=opt/usb,string=KIND
 // KIND = slow (ทุกอย่างโผล่ช้า 1.5 วินาที), late (12 วินาที), never (ไม่โผล่เลยจนเข้า desktop),
+// big (ไดรฟ์ตอบความจุแบบเก่าว่าใหญ่เกิน พร้อมขนาด sector ผิด), liar (big และตอบแบบ (16) ไม่ได้),
 // stuck (ไดรฟ์ไม่ตอบจนกว่ารูจะถูกรีเซ็ต), notready (ไดรฟ์บอกว่ายังไม่พร้อมอยู่ 9 วินาที)
 fn trouble(kind: &str) -> bool {
     static CHOSEN: SpinLock<Option<Vec<u8>>> = SpinLock::new(None);
