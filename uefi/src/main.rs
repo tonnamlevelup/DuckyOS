@@ -158,18 +158,23 @@ fn print(st: *mut SystemTable, text: &str) {
 // ทางถอย: ถ้าเครื่องมีปัญหากับการใช้หลายคอร์ กด 1 ตอนบูตเพื่อใช้คอร์เดียว
 // แป้นที่กดในวินาทีแรก: 1 = คอร์เดียว, 0 = ไม่ใช้รุ่นที่อัปเดตไว้บนดิสก์
 fn boot_option(st: *mut SystemTable) -> Option<&'static [u8; 16]> {
-    print(st, "Press 1 now to use only one CPU core, 0 to start without updates.\n");
+    print(st, "Press 1 now to use only one CPU core, 0 to start without updates,\n2 if it stops at \"Starting the kernel\".\n");
     let stall = boot_fn!(st, STALL, extern "efiapi" fn(usize) -> Status);
     let input = unsafe { (*st).console_in } as *mut TextInput;
     if input.is_null() {
         return None;
     }
-    for _ in 0..20 {
+    for _ in 0..40 {
         let mut key = [0u16; 2];
         if unsafe { ((*input).read_key)(input, &mut key) } == SUCCESS {
             if key[1] == '1' as u16 {
                 print(st, "Using one core.\n");
                 return Some(b"cores=1 log\0\0\0\0\0");
+            }
+            if key[1] == '2' as u16 {
+                print(st, "Taking over without waiting for the firmware.\n");
+                unsafe { SKIP = true };
+                return None;
             }
             if key[1] == '0' as u16 {
                 print(st, "Starting without updates.\n");
@@ -252,7 +257,7 @@ fn segments() -> impl Iterator<Item = (u64, usize, usize, usize)> {
 
 #[no_mangle]
 extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
-    print(st, "DuckyOS - UEFI loader, test 3\n");
+    print(st, "DuckyOS - UEFI loader, test 4\n");
     // ปิด watchdog (firmware รีสตาร์ทเครื่องเองถ้าตัวบูตไม่ทำงานเสร็จใน 5 นาที)
     let watchdog = boot_fn!(st, SET_WATCHDOG_TIMER, extern "efiapi" fn(usize, u64, usize, *const u16) -> Status);
     watchdog(0, 0, 0, core::ptr::null());
@@ -381,26 +386,47 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     let exit = boot_fn!(st, EXIT_BOOT_SERVICES, extern "efiapi" fn(Handle, usize) -> Status);
     let (mut map_size, mut key, mut desc_size, mut version) = (0usize, 0usize, 0usize, 0u32);
     get_map(&mut map_size, null_mut(), &mut key, &mut desc_size, &mut version); // ถามขนาดก่อน
-    let capacity = map_size + 16 * desc_size.max(48); // เผื่อ: การจอง buffer เองทำให้แผนที่ยาวขึ้น
+    let capacity = map_size * 2 + 16384; // เผื่อเยอะ: การจอง buffer เองทำให้แผนที่ยาวขึ้น
     let mut map: *mut u8 = null_mut();
     if pool(2, capacity, &mut map) != SUCCESS {
         return fail(st, "cannot allocate the memory map");
     }
     unsafe { square(1) };
+    // จากนี้บอกคนดูด้วยการวาดเอง: หลังขอ ExitBootServices ครั้งแรก (แม้ไม่สำเร็จ) สเปกห้ามเรียกบริการอื่นนอกจากเรื่องหน่วยความจำ
+    let skip = unsafe { SKIP };
     let mut exited = false;
-    for _ in 0..4 {
+    for round in 0..8 {
         map_size = capacity;
-        if get_map(&mut map_size, map, &mut key, &mut desc_size, &mut version) != SUCCESS {
-            break;
+        let status = get_map(&mut map_size, map, &mut key, &mut desc_size, &mut version);
+        if status != SUCCESS {
+            unsafe { say(round, "GetMemoryMap error", status as u64) };
+            continue;
         }
-        // ถ้าแผนที่เปลี่ยนระหว่างนี้ (key ไม่ตรง) firmware ปฏิเสธ ต้องขอแผนที่ใหม่แล้วลองอีก
-        if exit(image, key) == SUCCESS {
+        if skip {
+            unsafe { say(round, "taking over without ExitBootServices, map bytes", map_size as u64) };
             exited = true;
             break;
         }
+        unsafe { say(round, "ExitBootServices, map bytes", map_size as u64) };
+        // ถ้าแผนที่เปลี่ยนระหว่างนี้ (key ไม่ตรง) firmware ปฏิเสธ ต้องขอแผนที่ใหม่แล้วลองอีก
+        let status = exit(image, key);
+        if status == SUCCESS {
+            exited = true;
+            break;
+        }
+        unsafe { say(round, "ExitBootServices error", status as u64) };
     }
     if !exited {
-        return fail(st, "ExitBootServices failed");
+        unsafe { say(9, "The firmware keeps the machine. Restart and press 2 at the start.", 0) };
+        loop {
+            unsafe { core::arch::asm!("cli", "hlt") };
+        }
+    }
+    if skip {
+        unsafe {
+            core::arch::asm!("cli"); // นาฬิกาของ firmware ยังเดินอยู่: ห้ามให้มันได้ทำงานอีก
+            stop_dma();
+        }
     }
     // ---- ตั้งแต่ตรงนี้ firmware ไม่อยู่แล้ว: ห้ามเรียก print/บริการใด ๆ ----
 
@@ -553,6 +579,60 @@ unsafe fn square(n: usize) {
     for y in 64..80 {
         for x in 0..16 {
             core::ptr::write_volatile((screen as *mut u32).add(y * stride + n * 24 + x), 0x00FF_FFFF);
+        }
+    }
+}
+
+// ทางเลี่ยง (กด 2 ตอนบูต): firmware บางเครื่องค้างใน ExitBootServices จึงไม่เรียก แล้วหยุดอุปกรณ์เอง
+static mut SKIP: bool = false;
+
+#[allow(dead_code)]
+#[path = "../../src/font.rs"]
+mod font;
+
+// พิมพ์หนึ่งบรรทัด + เลขฐาน 16 ลงจอตรง ๆ ใต้แถวสี่เหลี่ยม
+unsafe fn say(line: usize, text: &str, value: u64) {
+    let (screen, stride) = MARKS;
+    let hex = (0..18).map(|i| match i {
+        0 => b'0',
+        1 => b'x',
+        _ => b"0123456789ABCDEF"[(value >> ((17 - i) * 4) & 0xF) as usize],
+    });
+    for (column, c) in text.bytes().chain(core::iter::once(b' ')).chain(hex).enumerate().take(100) {
+        for row in 0..16 {
+            let bits = font::FONT[c as usize * 16 + row];
+            for x in 0..8 {
+                let color = if bits & (0x80 >> x) != 0 { 0x00FF_FFFF } else { 0 };
+                core::ptr::write_volatile((screen as *mut u32).add((300 + line * 18 + row) * stride + column * 8 + x), color);
+            }
+        }
+    }
+}
+
+// ไม่ได้ให้ firmware หยุดอุปกรณ์: ตัดสิทธิ์เขียน RAM (bus master) ของทุกอุปกรณ์ PCI เอง ยกเว้นจอกับสะพาน
+// ไดรเวอร์ของเคอร์เนลเปิดกลับเมื่อจะใช้
+unsafe fn stop_dma() {
+    use core::arch::asm;
+    let select = |at: u32| asm!("out dx, eax", in("dx") 0xCF8u16, in("eax") 0x8000_0000 | at);
+    let read = |at: u32| -> u32 {
+        select(at);
+        let v: u32;
+        asm!("in eax, dx", in("dx") 0xCFCu16, out("eax") v);
+        v
+    };
+    for place in 0..0x1_0000u32 {
+        let at = place << 8;
+        if read(at) as u16 == 0xFFFF {
+            continue;
+        }
+        let class = (read(at + 8) >> 24) as u8;
+        if class == 3 || class == 6 {
+            continue;
+        }
+        let command = read(at + 4);
+        if command & 0b100 != 0 {
+            select(at + 4);
+            asm!("out dx, ax", in("dx") 0xCFCu16, in("ax") (command as u16) & !0b100);
         }
     }
 }
