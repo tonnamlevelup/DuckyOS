@@ -4,18 +4,23 @@
 #   partition 1  EFI System Partition, 32 MiB FAT16, holds EFI/BOOT/BOOTX64.EFI (our loader + kernel)
 #   partition 2  "DuckyOS data", 32 MiB, all zero: the kernel keeps saved files here (storage.rs PART_GUID)
 #
-# Usage: python tools/mkuefi.py BOOTX64.EFI os-uefi.img
+# Usage: python tools/mkuefi.py BOOTX64.EFI os-uefi.img [4096]
+# 4096: for drives whose sectors have 4096 bytes (some big USB SSDs; Windows: Win32_DiskDrive BytesPerSector). Everything
+# in a partition table is counted in sectors, so such a drive needs an image of its own. The OS boots from it, but its USB
+# driver only uses drives with 512-byte sectors: files stay in RAM.
 import struct
 import sys
 import uuid
 import zlib
 
-SECTOR = 512
-ESP_START = 2048
+SECTOR = int(sys.argv[3]) if len(sys.argv) > 3 else 512
+assert SECTOR in (512, 4096)
+ENTRY_SECTORS = 128 * 128 // SECTOR  # the list of partitions
+ESP_START = 1024 * 1024 // SECTOR
 ESP_SECTORS = 32 * 1024 * 1024 // SECTOR
 DATA_START = ESP_START + ESP_SECTORS
 DATA_SECTORS = 32 * 1024 * 1024 // SECTOR
-TOTAL = DATA_START + DATA_SECTORS + 2048
+TOTAL = DATA_START + DATA_SECTORS + 1024 * 1024 // SECTOR
 
 ESP_TYPE = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
 # must match PART_GUID in src/storage.rs (raw bytes as stored on disk)
@@ -23,8 +28,8 @@ DATA_TYPE = bytes([0x4D, 0x53, 0x59, 0x52, 0x59, 0x4F, 0x53, 0x52, 0x80, 0x00, 0
 
 
 def fat16(efi):
-    """Build the ESP: FAT16, 4 sectors per cluster, one file EFI/BOOT/BOOTX64.EFI."""
-    spc, reserved, fats, root_entries = 4, 4, 2, 512
+    """Build the ESP: FAT16, clusters of 2 KiB (one sector if that is bigger), one file EFI/BOOT/BOOTX64.EFI."""
+    spc, reserved, fats, root_entries = max(1, 2048 // SECTOR), 4, 2, 512
     root_sectors = root_entries * 32 // SECTOR
     clusters_guess = (ESP_SECTORS - reserved - root_sectors) // spc
     fat_sectors = ((clusters_guess + 2) * 2 + SECTOR - 1) // SECTOR
@@ -95,7 +100,7 @@ def gpt_entry(type_guid, first, last, name):
 def gpt_header(current, backup, entries_lba, entries_crc, disk_guid):
     h = bytearray(SECTOR)
     struct.pack_into("<8sIIIIQQQQ16sQIII", h, 0, b"EFI PART", 0x00010000, 92, 0, 0,
-                     current, backup, 34, TOTAL - 34, disk_guid, entries_lba, 128, 128, entries_crc)
+                     current, backup, ENTRY_SECTORS + 2, TOTAL - ENTRY_SECTORS - 2, disk_guid, entries_lba, 128, 128, entries_crc)
     struct.pack_into("<I", h, 16, zlib.crc32(bytes(h[:92])) & 0xFFFFFFFF)
     return bytes(h)
 
@@ -121,9 +126,9 @@ def main():
         f.write(entries)
         f.seek(ESP_START * SECTOR)
         f.write(fat16(efi))
-        f.seek((TOTAL - 33) * SECTOR)
+        f.seek((TOTAL - 1 - ENTRY_SECTORS) * SECTOR)
         f.write(entries)
-        f.write(gpt_header(TOTAL - 1, 1, TOTAL - 33, crc, disk_guid))
+        f.write(gpt_header(TOTAL - 1, 1, TOTAL - 1 - ENTRY_SECTORS, crc, disk_guid))
     print("%s is ready (%d MB): write it to a USB stick with Rufus (DD mode)" % (out, TOTAL * SECTOR // (1 << 20)))
 
 

@@ -11,3 +11,4 @@ disk.img
 disk-*.img
 *.ppm
 serial.log
+os-uefi-4096.img
