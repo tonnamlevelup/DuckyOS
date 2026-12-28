@@ -5,6 +5,8 @@ extern crate alloc;
 #[path = "../../../src/wlan.rs"]
 #[allow(dead_code)]
 mod wlan;
+#[path = "../../../src/wifi_speed.rs"]
+mod wifi_speed;
 use std::io::{BufRead, Write};
 use wlan::*;
 
@@ -58,11 +60,52 @@ fn talk() {
     }
 }
 
+// ตารางความเร็วเทียบกับตัวเลขในมาตรฐาน 802.11n/ac และทุกแบบที่เราเตอร์ประกาศได้
+fn speeds() {
+    use wifi_speed::*;
+    for (width, streams, mcs, short, mbps10) in [
+        (20, 1, 0, false, 65), (20, 1, 7, false, 650), (20, 1, 7, true, 722), (20, 2, 7, true, 1444), (20, 2, 8, true, 1733), (40, 1, 7, true, 1500),
+        (40, 2, 7, true, 3000), (40, 2, 9, true, 4000), (80, 1, 0, false, 292), (80, 1, 9, true, 4333), (80, 2, 7, true, 6500), (80, 2, 9, true, 8666), (80, 2, 9, false, 7800),
+    ] {
+        assert_eq!(speed_of(width, streams, mcs, short), mbps10, "{width} MHz, {streams} stream(s), MCS {mcs}, short {short}");
+    }
+    let mut all = 0;
+    for (width, ac) in [(20, false), (40, false), (20, true), (40, true), (80, true)] {
+        for top in if ac { 7..=9u8 } else { 0..=7 } {
+            for second in [None, Some(top)] {
+                for short in [false, true] {
+                    let f = Fast { width, ac, short, best: [Some(top), second], ..Fast::default() };
+                    let steps = ladder(&f);
+                    assert!(steps.first() == Some(&(1, 0)));
+                    assert!(steps.windows(2).all(|w| speed_of(width, w[0].0, w[0].1, false) < speed_of(width, w[1].0, w[1].1, false)));
+                    for &s in &steps {
+                        let (list, single) = rate_list(&f, s, SPEEDS[0]);
+                        assert!(list[15] == SPEEDS[0] | ANTENNA && (single > 0) == (s.0 == 2) && single < 16);
+                        for r in list {
+                            // แบบใหม่บอกชนิดเดียว ความกว้างไม่เกินที่ตกลงกัน และมีเสาส่งเสมอ
+                            let new = r & (1 << 26 | 1 << 8);
+                            assert!(r & 3 << 14 != 0 && (new == 0 || new == if ac { 1 << 26 } else { 1 << 8 }) && r >> 11 & 3 <= wide_code(width));
+                            assert!(!ac || new == 0 || r & 0xF <= top as u32);
+                        }
+                        all += 1;
+                    }
+                }
+            }
+        }
+    }
+    let f = Fast { width: 80, ac: true, best: [Some(9), Some(9)], short: true, ..Fast::default() };
+    assert_eq!(ladder(&f).last(), Some(&(2, 9)));
+    let (list, single) = rate_list(&f, (2, 9), SPEEDS[0]);
+    assert_eq!((list[0], list[4], single), (1 << 26 | 0x19 | 3 << 14 | 1 << 30 | 2 << 11 | 1 << 13, 1 << 26 | 0x18 | 3 << 14, 14));
+    println!("speeds OK, {} retry lists", all);
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("talk") {
         return talk();
     }
     assert!(self_test(), "a known answer is wrong");
+    speeds();
     let k = master_key("ThisIsAPassword", b"ThisIsASSID").unwrap();
     assert_eq!(hex(&k), "0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721af");
     assert!(master_key("short", b"x").is_none() && master_key("ไทยไทยไทย", b"x").is_none());

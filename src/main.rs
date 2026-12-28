@@ -133,6 +133,7 @@ mod splash;
 mod iwl;
 mod wifi;
 mod wifi_fake;
+mod wifi_speed;
 mod wlan;
 mod bt_crypto;
 mod bt_hid;

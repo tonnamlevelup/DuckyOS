@@ -858,6 +858,14 @@ impl Keeper {
             fast_one = link.station.as_ref().filter(|s| s.network.fast.is_some()).map(|s| s.network.bssid);
             gone = link.trouble.clone().or(link.lost.take());
         }
+        // เข้าร่วมได้แต่ขอที่อยู่เน็ตไม่ได้เลย: ข้อมูลอาจไม่ผ่านในโหมดเร็ว ลองแบบเดิมก่อนโทษเราเตอร์
+        if let Some(b) = fast_one.filter(|b| gone.is_none() && online() && now() > self.since + 1500 && now() < self.since + 6000 && !self.slow.contains(b)) {
+            if crate::net::status() == crate::net::Status::NoAddress {
+                log(String::from("no address after 15 s in the fast mode"));
+                self.slow.push(b);
+                gone = Some(String::from("no data came through, trying the slower mode"));
+            }
+        }
         if let Some(why) = gone {
             let was = self.here.clone();
             // เพิ่งต่อแบบ n/ac ได้ไม่ถึงนาทีก็หลุด: รอบหน้าใช้แบบเดิมกับเราเตอร์ตัวนี้

@@ -1117,7 +1117,12 @@ fn real_end(disk: &Disk, from: u64, fresh: bool) -> Result<Real, DiskError> {
     if wraps.is_some() && holds(bad, 8)? {
         return Ok(Real { end: bad, lies: true });
     }
+    let mut round = 0;
     while bad - good > (1 << 21).max((good - from) / 32) {
+        if fresh {
+            round += 1;
+            crate::bootlog::step(895, &alloc::format!("Finding out how much of the drive works, step {} (please wait)", round));
+        }
         let middle = (good + (bad - good) / 2) / step * step;
         if middle < good + step {
             break;

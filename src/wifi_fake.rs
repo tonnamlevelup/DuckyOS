@@ -29,8 +29,10 @@ const PLACES: [(&str, &str, &str, u8, i32, &[u8]); 7] = [
     ("Grandma", "Grandma", "12345678", 3, -88, &[]),
 ];
 
-// สั่งให้เกิดเหตุ: 1 = ตัดสาย, 2 = เปลี่ยนกุญแจกลุ่ม, 3 = เงียบไป 15 วินาที, 4 = การ์ดพัง
+// สั่งให้เกิดเหตุ: 1 = ตัดสาย, 2 = เปลี่ยนกุญแจกลุ่ม, 3 = เงียบไป 15 วินาที, 4 = การ์ดพัง,
+// 5 = โหมด n/ac เข้าร่วมได้แต่ข้อมูลไม่ผ่าน (อยู่แบบนั้นตลอด)
 pub static EVENT: AtomicU32 = AtomicU32::new(0);
+static DEAF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub struct Router {
     nic: Nic,
@@ -198,6 +200,7 @@ impl Router {
             }
             3 => self.silent = now() + 1500,
             4 => return Err(String::from("the pretend card broke")),
+            5 => DEAF.store(true, Ordering::Relaxed),
             _ => {}
         }
         if now() < self.silent {
@@ -344,6 +347,8 @@ impl Router {
                 }
                 if body[6..8] == [0x88, 0x8E] {
                     self.answered(&body[8..], password, name);
+                } else if self.fast && DEAF.load(Ordering::Relaxed) {
+                    return true;
                 } else if self.pair.is_some() || password.is_empty() {
                     let mut e = f[16..22].to_vec();
                     e.extend_from_slice(&f[10..16]);
