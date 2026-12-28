@@ -63,7 +63,7 @@ Rust stable with the targets `x86_64-unknown-linux-gnu` and `x86_64-unknown-uefi
 |---|---|
 | `third_party/netsurf` (NetSurf 3.11 and its libraries, nsgenbind) | NetSurf GPL v2, the rest MIT, see [its README](third_party/netsurf/README.md) |
 | `third_party/quickjs` (QuickJS-ng) | MIT, see [its README](third_party/quickjs/README.md) |
-| `src/intel_commands.rs`, `src/intel_gpu.rs` (register numbers and the context layout of the i915 driver of Linux) | MIT, see [the notice](third_party/i915/LICENSE) |
+| `src/intel_commands.rs`, `src/intel_gpu.rs` (register numbers, hardware workarounds, the blank 3D state and the context layout of the i915 driver of Linux) | MIT, see [the notice](third_party/i915/LICENSE) |
 | `src/webp_tables.rs` (numbers of the VP8 and WebP standards, taken from the crate image 0.24.9) | MIT, text in the file |
 | `user/lua` (Lua 5.4.7) | MIT |
 | `src/aac_tables.rs` (numbers of the AAC standard, taken from Symphonia) | MPL 2.0, notice in the file |

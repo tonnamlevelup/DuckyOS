@@ -1,10 +1,9 @@
 MyRustOS update
-version 0.3.1
-file myos-0.3.1.os
-size 5870671
-sha256 97e9f5358dc0c9de322c6ba9f0072b6bd61d260e46f7a0b47c3273dbc24ff2b3
-kernel 8f56268d8287763ef21c0af177b25008b242aa5741deb4860d14dc40f5e7ba00
+version 0.3.2
+file myos-0.3.2.os
+size 5915996
+sha256 2ea8905522a0e4b4c84bc085dd91a8625e8c2773735a703d7ce1ef188f5c16e2
+kernel d83490e3542791a212d9ff81c480dc816f99099ee8ea4f550016c366b453b165
 programs cf68228f3d88bdd343ed5cf8d0c1b3533ecc7bf42a385eccdddd5421a47b3b59
-note USB mouse no longer drops out after one bad signal
-note 3D pages in Brave are faster
-note New command to try the Intel graphics driver: sudo gpu intel
+note Test: Brave can draw 3D with the Intel graphics card. Type: sudo gpu intel, then open Brave again
+note Turn it off: sudo gpu intel off

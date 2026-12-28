@@ -264,6 +264,7 @@ fn go(plan: Plan) -> ! {
         }
         crate::virtio_gpu::let_go(); // จอกลับเป็นแบบที่ได้ตอนบูต ซึ่งเคอร์เนลทุกรุ่นใช้เป็น
         crate::virtio_input::let_go();
+        crate::intel_render::let_go();
         crate::vm::smap_off();
         crate::avx::off(); // รุ่นถัดไปเปิดเองถ้ารู้จัก
         outb(0x21, 0xFF);

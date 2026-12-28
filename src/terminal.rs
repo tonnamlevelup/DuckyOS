@@ -2571,23 +2571,31 @@ impl Terminal {
                     crate::compose::check_job()
                 })
             }
+            "gpu" if args.trim() == "intel off" && tasks::cred().is_root() => {
+                let _ = writeln!(self, "{}", crate::intel_render::turn_off());
+            }
+            "gpu" if args.trim().starts_with("intel hang") && crate::intel_gpu::faking() => {
+                use crate::intel_fake::{BATCHES, HANG};
+                use core::sync::atomic::Ordering::Relaxed;
+                HANG.store(BATCHES.load(Relaxed) + args.trim()[10..].trim().parse().unwrap_or(0), Relaxed);
+            }
             "gpu" if args.trim() == "intel" => {
                 if !tasks::cred().is_root() {
                     return self.error("gpu intel: only root can do that (use sudo). Save your work first: the computer may freeze");
                 }
                 let path = self.path("gpu-test.txt");
-                self.start_job("gpu intel", move || crate::intel_gpu::test(&path));
+                self.start_job("gpu intel", move || crate::intel_render::turn_on(&path));
             }
             "gpu" if args.trim() == "test" => self.start_job("gpu test", crate::virgl::test),
             "gpu" => {
-                if crate::intel_gpu::is_here() {
-                    let _ = writeln!(self, "3D driver for this Intel card: being written. Try it: sudo gpu intel (save your work first)");
-                }
                 for card in crate::gpu::cards() {
                     let _ = writeln!(self, "{}", card.name());
                     for (label, value) in card.details() {
                         let _ = writeln!(self, "  {:<12} {}", label, value);
                     }
+                }
+                for line in crate::intel_render::about() {
+                    let _ = writeln!(self, "{}", line);
                 }
                 if !crate::compose::active() {
                     let _ = writeln!(self, "The CPU draws the screen, the card shows it.");

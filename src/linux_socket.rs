@@ -825,6 +825,10 @@ fn events(object: &Object) -> u16 {
         Object::Unix(s) => s.events(),
         Object::Socket(s) => s.events(),
         Object::Timer(t) => if t.lock().rings() > 0 { IN } else { 0 },
+        Object::Fence(job) => {
+            crate::intel_render::pump();
+            if crate::intel_render::is_done(*job) { IN } else { 0 }
+        }
         Object::Pty(p, master) => p.events(*master),
         Object::Signals(set) => if more::signals_waiting(set.load(Ordering::SeqCst)) { IN } else { 0 },
         Object::Process(pid) => if more::ended(*pid) { IN } else { 0 },
@@ -850,6 +854,7 @@ fn bells(object: &Object) -> tasks::Bells {
         Object::Socket(_) => tasks::NET,
         Object::Sound(_) | Object::Ear(_) => tasks::SOUND,
         Object::Timer(t) => tasks::bell(Arc::as_ptr(t), 0),
+        Object::Fence(_) => crate::intel_render::bell(),
         Object::Event(e) => tasks::bell(Arc::as_ptr(e), 0),
         Object::Epoll(l) => watched_bells(l),
         _ => tasks::RARE,

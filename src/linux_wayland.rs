@@ -22,6 +22,7 @@
 use super::unix::{Local, Who};
 use super::*;
 use crate::gfx::Rect;
+use crate::intel_render::{self, Block};
 use crate::render::{self, Picture};
 use crate::usergfx::{self, CardPart, CardPicture, Image, Plain, Pointer, Style, Want};
 use alloc::collections::{BTreeMap, VecDeque};
@@ -60,7 +61,13 @@ const CARD_PICTURES: &str = "zwp_linux_dmabuf_v1";
 const FORMATS: [(&[u8; 4], bool); 4] = [(b"AR24", false), (b"XR24", true), (b"AB24", false), (b"XB24", true)];
 // และในภาษาของการ์ด (virgl): น้ำเงินก่อน / แดงก่อน มีและไม่มีความทึบ
 const CARD_FORMATS: [u32; 4] = [1, 2, 67, 134];
+const PLAIN_FORMATS: usize = 2; // สองแบบแรก (น้ำเงินก่อน) CPU ใช้ได้เลยไม่ต้องสลับสี: การ์ดจอ Intel ให้แค่นี้
 const ANY_LAYOUT: [u32; 2] = [0x00FF_FFFF, 0xFFFF_FFFF]; // "การ์ดเรียงจุดในหน่วยความจำยังไงก็ได้" (DRM_FORMAT_MOD_INVALID)
+
+// รูปแบบสีกับวิธีเรียงจุดที่บอกโปรแกรมว่ารับได้
+fn offered_layout() -> (&'static [(&'static [u8; 4], bool)], [u32; 2]) {
+    if render::offered() { (&FORMATS, ANY_LAYOUT) } else { (&FORMATS[..PLAIN_FORMATS], [0, 0]) }
+}
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static DOORS: SpinLock<Vec<(u32, Arc<Local>)>> = SpinLock::new(Vec::new()); // ผู้ใช้คนไหน → socket ที่รอรับสาย
@@ -150,7 +157,7 @@ pub fn environment(uid: u32) -> Vec<String> {
     for v in ["XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=DuckyOS", "GDK_BACKEND=wayland", "QT_QPA_PLATFORM=wayland", "GSK_RENDERER=cairo", "MOZ_ENABLE_WAYLAND=1", "GSETTINGS_BACKEND=keyfile"] {
         vars.push(String::from(v));
     }
-    if !render::offered() {
+    if !dri::offered() {
         vars.push(String::from("LIBGL_ALWAYS_SOFTWARE=1"));
     }
     if !crate::theme::light() {
@@ -326,7 +333,7 @@ enum Thing {
     Dialogs,
     Dialog(u32),
     CardPictures,
-    NewPicture(Option<Option<Arc<Picture>>>), // ภาพที่กำลังจะกลายเป็น Buffer (Some(None) = ส่งของที่ใช้ไม่ได้มา)
+    NewPicture(Option<Option<(Source, usize, usize)>>), // ภาพที่กำลังจะกลายเป็น Buffer (Some(None) = ส่งของที่ใช้ไม่ได้มา)
     CardAdvice,
 }
 
@@ -339,6 +346,7 @@ struct Pool {
 enum Source {
     Memory(Arc<Pool>),
     Card(Arc<Picture>),
+    Shared(Arc<Block>), // การ์ดจอ Intel วาดลง RAM ธรรมดา: CPU อ่านได้เลย (หลังการ์ดวาดเสร็จ)
     Plain(Arc<Plain>), // สำเนาที่เราทำเอง
 }
 
@@ -346,6 +354,7 @@ impl Source {
     fn copy(&self, last: &mut Option<(u32, Arc<fs::Pin>)>, at: usize, out: &mut [u32]) {
         match self {
             Source::Memory(pool) => pool.copy(last, at, out),
+            Source::Shared(block) => block.copy(at, out),
             Source::Plain(p) => match p.pixels.get(at / 4..at / 4 + out.len()) {
                 Some(row) => out.copy_from_slice(row),
                 None => out.fill(0),
@@ -399,7 +408,11 @@ impl Buffer {
 
     // แบบที่ CPU อ่านได้ (การ์ดไม่ได้ประกอบ desktop แล้ว หรือเป็นรูปลูกศร): ช้า ต้องรอการ์ดส่งภาพกลับมา
     fn readable(self: Arc<Buffer>) -> Arc<Buffer> {
-        if !self.on_card() {
+        if let Source::Shared(block) = &self.source {
+            // โปรแกรมบอกว่าภาพพร้อมทั้งที่การ์ดยังวาดอยู่ได้ (ส่วนใหญ่เสร็จในไม่กี่มิลลิวินาที) การ์ดค้าง = ไม่รอเกินนี้
+            intel_render::wait(block.busy(), crate::pic::nanoseconds() + 250_000_000);
+        }
+        if !self.on_card() && !(self.flip && matches!(self.source, Source::Shared(_))) {
             return self;
         }
         let Some(plain) = self.snapshot() else { return self };
@@ -790,7 +803,7 @@ impl Client {
                 1 => {
                     let registry = a.u()?;
                     self.add(registry, Thing::Registry)?;
-                    for (i, (name, version)) in GLOBALS.iter().enumerate().filter(|(_, g)| g.0 != CARD_PICTURES || render::offered()) {
+                    for (i, (name, version)) in GLOBALS.iter().enumerate().filter(|(_, g)| g.0 != CARD_PICTURES || dri::offered()) {
                         self.tell(registry, 0, &[U(i as u32 + 1), S(name), U(*version)]);
                     }
                 }
@@ -1125,24 +1138,39 @@ impl Client {
                 0 => self.drop_thing(id),
                 1 => {
                     let fd = self.fds.pop_front().ok_or("no file came with it")?;
-                    let picture = if let Object::Picture(p) = &fd.object.0 { Some(p.clone()) } else { None };
+                    let picture = match &fd.object.0 {
+                        Object::Picture(p) => Some(Source::Card(p.clone())),
+                        Object::Block(b) => Some(Source::Shared(b.clone())),
+                        _ => None,
+                    };
                     close_fd(fd);
-                    let (plane, offset) = (a.u()?, a.u()?);
+                    let (plane, offset, stride, high, low) = (a.u()?, a.u()?, a.u()?, a.u()?, a.u()?);
                     if plane > 3 || kept.is_some() && plane == 0 {
                         return Err("bad plane");
                     }
-                    *kept = Some(picture.filter(|p| plane == 0 && offset == 0 && p.shape.target == 2));
+                    let good = |s: &Source| match s {
+                        Source::Card(p) => offset == 0 && p.shape.target == 2,
+                        // เรียงจุดแถวต่อแถวเท่านั้น (LINEAR) แบบอื่น CPU อ่านไม่รู้เรื่อง
+                        Source::Shared(b) => offset % 4 == 0 && stride % 4 == 0 && [[0, 0], ANY_LAYOUT].contains(&[high, low]) && b.layout[0].load(Ordering::Relaxed) == 0,
+                        _ => false,
+                    };
+                    *kept = Some(picture.filter(|p| plane == 0 && good(p)).map(|p| (p, offset as usize, stride as usize)));
                 }
                 2 | 3 => {
                     let picture = kept.take().ok_or("no picture was given")?;
                     let new = if code == 3 { a.u()? } else { 0 };
                     let (width, height, format, flags) = (a.i()?, a.i()?, a.u()?, a.u()?);
                     let format = FORMATS.iter().find(|f| u32::from_le_bytes(*f.0) == format);
-                    let fits = |p: &Arc<Picture>| width > 0 && height > 0 && width as u32 <= p.shape.width && height as u32 <= p.shape.height && CARD_FORMATS.contains(&p.shape.format);
+                    let fits = |(source, offset, stride): &(Source, usize, usize)| width > 0 && height > 0 && width <= 16384 && height <= 16384 && match source {
+                        Source::Card(p) => width as u32 <= p.shape.width && height as u32 <= p.shape.height && CARD_FORMATS.contains(&p.shape.format),
+                        Source::Shared(b) => width as usize * 4 <= *stride && *offset as u64 + *stride as u64 * height as u64 <= b.size && format.is_some_and(|f| FORMATS[..PLAIN_FORMATS].contains(f)),
+                        _ => false,
+                    };
                     match (picture.filter(fits), format) {
-                        (Some(p), Some((_, opaque))) => {
+                        (Some((source, offset, stride)), Some((_, opaque))) => {
                             let new = if code == 3 { new } else { self.next_id += 1; self.next_id - 1 };
-                            let buffer = Arc::new(Buffer { flip: flags & 1 != 0, ..Buffer::new(Source::Card(p), new, (width, height), *opaque) });
+                            let stride = if matches!(source, Source::Shared(_)) { stride } else { width as usize * 4 };
+                            let buffer = Arc::new(Buffer { flip: flags & 1 != 0, offset, stride, ..Buffer::new(source, new, (width, height), *opaque) });
                             if code == 3 {
                                 self.add(new, Thing::Buffer(buffer))?;
                             } else {
@@ -1196,15 +1224,16 @@ impl Client {
             }
             "wp_cursor_shape_manager_v1" => self.add(new, Thing::CursorShapes),
             "xdg_wm_dialog_v1" => self.add(new, Thing::Dialogs),
-            CARD_PICTURES if !render::offered() => Err("no such global"),
+            CARD_PICTURES if !dri::offered() => Err("no such global"),
             CARD_PICTURES => {
                 self.add(new, Thing::CardPictures)?;
                 if version < 4 {
-                    for (name, _) in FORMATS {
-                        let format = u32::from_le_bytes(*name);
+                    let (formats, layout) = offered_layout();
+                    for (name, _) in formats {
+                        let format = u32::from_le_bytes(**name);
                         self.tell(new, 0, &[U(format)]);
                         if version == 3 {
-                            self.tell(new, 1, &[U(format), U(ANY_LAYOUT[0]), U(ANY_LAYOUT[1])]);
+                            self.tell(new, 1, &[U(format), U(layout[0]), U(layout[1])]);
                         }
                     }
                 }
@@ -1217,10 +1246,11 @@ impl Client {
     // บอกโปรแกรมว่าควรวาดด้วยการ์ดใบไหน และภาพแบบไหนที่เรารับ
     fn advise(&mut self, id: u32) -> Res<()> {
         static TABLE: SpinLock<Option<Arc<fs::Handle>>> = SpinLock::new(None);
+        let (formats, layout) = offered_layout();
         let handle = {
             let mut kept = TABLE.lock();
             if kept.is_none() {
-                let rows: Vec<u8> = FORMATS.iter().flat_map(|f| [u32::from_le_bytes(*f.0), 0, ANY_LAYOUT[1], ANY_LAYOUT[0]]).flat_map(u32::to_le_bytes).collect();
+                let rows: Vec<u8> = formats.iter().flat_map(|f| [u32::from_le_bytes(*f.0), 0, layout[1], layout[0]]).flat_map(u32::to_le_bytes).collect();
                 let new = fs::open_nameless().ok().filter(|h| h.write(Some(0), &rows).is_ok()).ok_or("no memory")?;
                 *kept = Some(Arc::new(new));
             }
@@ -1230,11 +1260,12 @@ impl Client {
         let file = File { path: String::from("memfd"), handle, pos: 0, readable: true, writable: false, append: false, seals };
         self.out_fds.push(Fd::new(Object::File(Arc::new(SpinLock::new(file))), 0));
         let card = [(dri::MAJOR << 8 | dri::RENDER) as u32, 0];
-        self.tell(id, 1, &[U(FORMATS.len() as u32 * 16)]);
+        self.tell(id, 1, &[U(formats.len() as u32 * 16)]);
         self.tell(id, 2, &[A(&card)]);
         self.tell(id, 4, &[A(&card)]);
         self.tell(id, 6, &[U(0)]);
-        self.tell(id, 5, &[A(&[1 << 16, 2 | 3 << 16])]); // แถวที่ 0-3 ของตาราง (เลข 16 บิต)
+        let rows = [1 << 16, 2 | 3 << 16]; // แถวที่ 0-3 ของตาราง (เลข 16 บิต)
+        self.tell(id, 5, &[A(&rows[..formats.len() / 2])]);
         self.tell(id, 3, &[]);
         self.tell(id, 0, &[]);
         Ok(())
@@ -1580,7 +1611,7 @@ impl Client {
         }
         let on_card = layers.iter().any(|l| l.0.on_card());
         let card = (on_card && render::offered()).then(|| self.card_picture(&list, area));
-        let layers = if on_card && card.is_none() { layers.into_iter().map(|(b, x, y, scale)| (b.readable(), x, y, scale)).collect() } else { layers };
+        let layers = if card.is_none() { layers.into_iter().map(|(b, x, y, scale)| (b.readable(), x, y, scale)).collect() } else { layers };
         match mapped {
             Some(w) => {
                 if let Some(style) = self.popup_style(id) {

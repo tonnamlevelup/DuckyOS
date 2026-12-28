@@ -53,7 +53,7 @@ fn device(name: &str) -> Option<Node> {
             if crate::audio::ready() {
                 all.push((String::from("snd"), FOLDER));
             }
-            if crate::render::offered() {
+            if dri::offered() {
                 all.push((String::from("dri"), FOLDER));
             }
             Node::Folder(all)
@@ -126,8 +126,8 @@ fn hardware(name: &str) -> Option<Node> {
         return dri::about(rest.trim_start_matches('/'));
     }
     match name {
-        "" => folder(if crate::render::offered() { &["dev", "devices", "kernel"] } else { &["devices", "kernel"] }),
-        "dev" if crate::render::offered() => folder(&["char"]),
+        "" => folder(if dri::offered() { &["dev", "devices", "kernel"] } else { &["devices", "kernel"] }),
+        "dev" if dri::offered() => folder(&["char"]),
         "devices" => folder(&["system"]),
         "devices/system" => folder(&["cpu"]),
         "kernel" => folder(&["mm"]),
@@ -518,8 +518,9 @@ pub fn describe(object: &Object) -> String {
         Object::Sound(_) => String::from("/dev/snd/pcmC0D0p"),
         Object::Ear(_) => String::from("/dev/snd/pcmC0D0c"),
         Object::SoundCard => String::from("/dev/snd/controlC0"),
-        Object::Card(_) => String::from("/dev/dri/renderD128"),
-        Object::Picture(_) => String::from("/dmabuf:"),
+        Object::Card(_) | Object::Intel(_) => String::from("/dev/dri/renderD128"),
+        Object::Picture(_) | Object::Block(_) => String::from("/dmabuf:"),
+        Object::Fence(_) => String::from("anon_inode:sync_file"),
         Object::Zero => String::from("/dev/zero"),
         Object::Full => String::from("/dev/full"),
         Object::Random => String::from("/dev/urandom"),
@@ -539,7 +540,7 @@ pub fn device_number(object: &Object, name: &str) -> u64 {
     match object {
         Object::Null => 0x103,
         Object::SoundCard => 116 << 8,
-        Object::Card(_) => dri::MAJOR << 8 | dri::RENDER,
+        Object::Card(_) | Object::Intel(_) => dri::MAJOR << 8 | dri::RENDER,
         Object::Sound(_) => 116 << 8 | 16,
         Object::Ear(_) => 116 << 8 | 24,
         Object::Zero => 0x105,

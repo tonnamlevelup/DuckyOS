@@ -542,7 +542,7 @@ fn with_3d(command: &str) -> String {
 fn wants_3d(command: &str) -> bool {
     let first = command.split_whitespace().next().unwrap_or("");
     let known = matches!(first.rsplit('/').next(), Some("brave-browser" | "brave-browser-stable" | "chromium"));
-    known && !crate::render::offered() && !["--use-angle", "--use-gl", "--enable-unsafe-swiftshader", "--disable-gpu"].iter().any(|f| command.contains(f))
+    known && !crate::linux::draws_with_card() && !["--use-angle", "--use-gl", "--enable-unsafe-swiftshader", "--disable-gpu"].iter().any(|f| command.contains(f))
 }
 
 fn has_mesa() -> bool {

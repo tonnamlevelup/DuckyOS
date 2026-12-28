@@ -254,12 +254,18 @@ pub fn picture_control(request: u64) -> i64 {
 
 // ---------- /dev/dri และ /sys ----------
 
+// โปรแกรมสั่งการ์ดจอวาดได้ไหม: การ์ดของ QEMU (render.rs) หรือการ์ด Intel ในเครื่องจริง (intel_render.rs)
+pub fn offered() -> bool {
+    render::offered() || crate::intel_render::ready()
+}
+
 pub fn device(name: &str) -> Option<Node> {
-    if !render::offered() {
+    if !offered() {
         return None;
     }
     Some(match name {
         "" => Node::Folder(alloc::vec![(String::from("renderD128"), 2)]),
+        "renderD128" if !render::offered() => Node::Thing(Object::Intel(i915::File::open())),
         "renderD128" => Node::Thing(Object::Card(Card::open())),
         _ => return None,
     })
@@ -267,15 +273,18 @@ pub fn device(name: &str) -> Option<Node> {
 
 // libdrm ถามจาก /sys ว่าไฟล์อุปกรณ์นี้คือการ์ดใบไหนบนบัส PCI
 pub fn about(name: &str) -> Option<Node> {
-    if !render::offered() {
+    if !offered() {
         return None;
     }
     static PLACE: SpinLock<Option<(String, [u32; 3])>> = SpinLock::new(None);
     let (place, [id, class, sub]) = {
         let mut kept = PLACE.lock();
         if kept.is_none() {
-            let d = crate::pci::find(crate::virtio::VENDOR, 0x1050)?;
-            *kept = Some((format!("0000:{:02x}:{:02x}.{}", d.bus, d.slot, d.function), [d.read32(0), d.read32(8), d.read32(0x2C)]));
+            let intel = if render::offered() { None } else { crate::intel_render::card() };
+            let d = if intel.is_some() { crate::pci::Device { bus: 0, slot: 2, function: 0 } } else { crate::pci::find(crate::virtio::VENDOR, 0x1050)? };
+            *kept = Some(if let Some(card) = intel.filter(|_| crate::intel_gpu::faking()) {
+                (String::from("0000:00:02.0"), [card.id << 16 | 0x8086, 0x0300_0000 | card.revision, 0x06DC_1028])
+            } else { (format!("0000:{:02x}:{:02x}.{}", d.bus, d.slot, d.function), [d.read32(0), d.read32(8), d.read32(0x2C)]) });
         }
         kept.clone()?
     };
@@ -308,7 +317,7 @@ pub fn about(name: &str) -> Option<Node> {
         "device/revision" => text(format!("0x{:02x}\n", class & 0xFF)),
         "device/subsystem_vendor" => text(format!("0x{:04x}\n", sub & 0xFFFF)),
         "device/subsystem_device" => text(format!("0x{:04x}\n", sub >> 16)),
-        "device/uevent" => text(format!("DRIVER=virtio-pci\nPCI_CLASS={:X}\nPCI_ID={:04X}:{:04X}\nPCI_SUBSYS_ID={:04X}:{:04X}\nPCI_SLOT_NAME={}\n", class >> 8, id & 0xFFFF, id >> 16, sub & 0xFFFF, sub >> 16, place)),
+        "device/uevent" => text(format!("DRIVER={}\nPCI_CLASS={:X}\nPCI_ID={:04X}:{:04X}\nPCI_SUBSYS_ID={:04X}:{:04X}\nPCI_SLOT_NAME={}\n", if id & 0xFFFF == 0x8086 { "i915" } else { "virtio-pci" }, class >> 8, id & 0xFFFF, id >> 16, sub & 0xFFFF, sub >> 16, place)),
         _ => None,
     }
 }
