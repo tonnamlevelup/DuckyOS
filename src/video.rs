@@ -183,6 +183,13 @@ impl Video {
         self.wake();
     }
 
+    // พักเครื่อง: หยุดไว้ก่อน
+    pub fn stop_for_now(&mut self) {
+        if let Some(m) = self.media.as_ref().ok().filter(|m| m.is_playing()) {
+            m.play(false);
+        }
+    }
+
     pub fn key(&mut self, key: Key) {
         match key {
             Key::Char(' ') => self.toggle(),

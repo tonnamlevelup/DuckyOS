@@ -301,6 +301,13 @@ pub fn run() -> String {
         }
         *INFO.lock() = new;
         round += 1;
-        tasks::sleep(if cells.is_empty() { 3000 } else { 500 });
+        // ฝาพับต้องรู้เร็วกว่าแบต: ดูทุกครึ่งวินาทีระหว่างรอ
+        for _ in 0..if cells.is_empty() { 60 } else { 10 } {
+            match reader.lid_open() {
+                Some(open) => crate::rest::lid_is(open),
+                None => {}
+            }
+            tasks::sleep(50);
+        }
     }
 }

@@ -68,6 +68,8 @@ mod socket;
 mod unix;
 #[path = "linux_wayland.rs"]
 mod wayland;
+#[path = "linux_dbus.rs"]
+mod dbus;
 #[path = "linux_more.rs"]
 mod more;
 #[path = "linux_proc.rs"]
@@ -1820,6 +1822,7 @@ pub fn log_in(uid: u32) {
 
 pub fn log_out() {
     wayland::log_out();
+    crate::notify::forget();
 }
 
 // โปรแกรมแรกที่ terminal เปิด: เตรียมทุกอย่างแล้วคืน (address space, จุดเริ่ม, rsp) ให้ process.rs พาเข้า ring 3
@@ -1843,6 +1846,7 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Spa
         format!("LOGNAME={}", user_name),
         format!("PWD=/{}", seen(&root, cwd)),
         String::from("TERM=linux"),
+        String::from(if crate::theme::light() { "COLORFGBG=0;15" } else { "COLORFGBG=15;0" }), // พื้นสว่างหรือมืด (vim, htop เลือกสีตามนี้)
         String::from("TERM_PROGRAM=DuckyOS"), // โปรแกรมที่อยากรู้ว่ารันในเทอร์มินัลไหน (fastfetch)
         String::from("LANG=C.UTF-8"),
         String::from(if inside { "SHELL=/bin/bash" } else { "SHELL=/bin/sh" }),

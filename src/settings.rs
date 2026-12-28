@@ -379,9 +379,14 @@ impl Settings {
     }
 
     // ตัวเลือกใต้ภาพพื้นหลัง: แถว row (ตัวอักษร, ธีม, ตอนเปิด, ตอนปิด, ตอนลาก, การวางรูปของตัวเอง) ช่องที่ i
+    fn lid_rect(&self, i: usize) -> Rect {
+        let b = self.body();
+        Rect::new(b.x + 170 + i as i32 * 118, b.bottom() - 50, 112, 32)
+    }
+
     fn look_rect(&self, row: i32, i: usize) -> Rect {
         let b = self.body();
-        Rect::new(b.x + 142 + i as i32 * 112, b.y + 290 + row * 40, 108, 34)
+        Rect::new(b.x + 142 + i as i32 * 112, b.y + 290 + row * 37, 108, 32)
     }
 
     fn language_rect(&self, i: usize) -> Rect {
@@ -932,6 +937,11 @@ impl Settings {
                 self.click_bluetooth(x, y);
             }
             Page::Wifi => self.click_wifi(x, y),
+            Page::Battery => {
+                if let Some(i) = (0..2).find(|&i| crate::rest::has_lid() && self.lid_rect(i).contains(x, y)) {
+                    crate::rest::set_lid_sleeps(i == 0);
+                }
+            }
             Page::Personalization => {
                 if let Some(i) = (0..2).find(|&i| self.style_rect(i).contains(x, y)) {
                     return Some(Action::Style(i == 0));
@@ -944,7 +954,7 @@ impl Settings {
                     self.wallpaper = i;
                     return Some(Action::Wallpaper(i));
                 }
-                if let Some(i) = (0..2).find(|&i| self.wallpaper == CUSTOM && self.look_rect(5, i).contains(x, y)) {
+                if let Some(i) = (0..2).find(|&i| self.wallpaper == CUSTOM && self.look_rect(6, i).contains(x, y)) {
                     wallpaper::set_whole(i == 1);
                     return Some(Action::Wallpaper(CUSTOM));
                 }
@@ -954,6 +964,10 @@ impl Settings {
                 }
                 if let Some(i) = (0..2).find(|&i| self.look_rect(1, i).contains(x, y)) {
                     crate::theme_choice::choose(i == 1);
+                    return Some(Action::LookChanged);
+                }
+                if let Some(i) = (0..2).find(|&i| self.look_rect(5, i).contains(x, y)) {
+                    crate::notify::set_quiet(i == 1);
                     return Some(Action::LookChanged);
                 }
                 if let Some(i) = (0..2).find(|&i| self.look_rect(4, i).contains(x, y)) {
@@ -1288,7 +1302,15 @@ impl Settings {
             Page::Sound => self.draw_sound(c, x, y, b),
             Page::Bluetooth => self.draw_bluetooth(c, x, y, b),
             Page::Wifi => self.draw_wifi(c, x, y, b),
-            Page::Battery => self.draw_battery(c, b),
+            Page::Battery => {
+                self.draw_battery(c, b);
+                if crate::rest::has_lid() {
+                    let at = |i: usize| { let r = self.lid_rect(i); Rect::new(r.x + x, r.y + y, r.w, r.h) };
+                    c.draw_text(b.x, at(0).y + 8, "When the lid closes", DIM.now());
+                    radio(c, at(0), "Sleep", crate::rest::lid_sleeps());
+                    radio(c, at(1), "Do nothing", !crate::rest::lid_sleeps());
+                }
+            }
             Page::Display => self.draw_display(c, x, y, b),
             Page::Personalization => {
                 self.draw_papers(c, x, y, b);
@@ -1441,15 +1463,17 @@ impl Settings {
         let motion = |closing: bool| MOTIONS.map(|(m, name)| (name, crate::anim::chosen(closing) == m));
         let (smooth, light, wobbly) = (crate::smooth::on(), crate::theme::light(), crate::wobble::on());
         let whole = wallpaper::whole();
-        let rows: [(&str, &[(&str, bool)], &str); 6] = [
+        let quiet = crate::notify::quiet();
+        let rows: [(&str, &[(&str, bool)], &str); 7] = [
             ("Text", &[("Smooth", smooth), ("Pixel", !smooth)], "Terminal and Editor: pixels"),
-            ("Theme", &[("Dark", !light), ("Light", light)], "Terminal: always dark"),
+            ("Theme", &[("Dark", !light), ("Light", light)], "The Terminal follows it"),
             ("Opening an app", &motion(false), ""),
             ("Closing an app", &motion(true), ""),
             ("Dragging", &[("Wobbly", wobbly), ("Plain", !wobbly)], "Windows bend like jelly"),
+            ("Notifications", &[("Show", !quiet), ("Quiet", quiet)], "From apps like Discord"),
             ("Your picture", &[("Fill", !whole), ("Whole", whole)], "Whole: nothing is cut off"),
         ];
-        let shown = if self.wallpaper == CUSTOM { 6 } else { 5 };
+        let shown = if self.wallpaper == CUSTOM { 7 } else { 6 };
         for (row, (label, choices, note)) in rows.into_iter().take(shown).enumerate() {
             let at = |i: usize| {
                 let r = self.look_rect(row as i32, i);

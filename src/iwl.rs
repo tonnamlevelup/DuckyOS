@@ -7,6 +7,8 @@
 //   กล่องเดียวกันนี้รับทั้งคำตอบ ข่าว (ค้นหาเสร็จแล้ว) และเฟรมวิทยุที่ได้ยิน
 // - ไม่ใช้ interrupt: งาน "wifi" และ "net" วนดูกล่องขาเข้าเอง
 // - การเข้าร่วม = บอก firmware ทีละเรื่อง: ช่องสัญญาณ (PHY) → เราเป็นใคร คุยกับใคร (MAC) → ผูกสองอย่างนี้ (binding) → เพิ่มเราเตอร์เป็น "สถานี"
+// - 802.11n/ac: เข้าร่วมด้วยช่องกว้าง 20 MHz ก่อนเสมอ เราเตอร์รับแล้วค่อยขยายเป็น 40/80 MHz สองสาย (`joined`)
+//   ขารับ เราเตอร์ส่งเป็นชุดได้ (`batch`) ขาส่งยังทีละเฟรม | ความเร็วที่ใช้ส่งเลือกเองจาก `ladder` ตามที่ส่งผ่าน/ไม่ผ่าน
 //   แล้วจองเวลาอยู่ในช่องนั้นจนคุยกันเสร็จ | การเข้ารหัสทำใน wlan.rs ด้วย CPU การ์ดเห็นแต่เฟรมที่เข้ารหัสแล้ว
 //
 // ลำดับการสั่งงานและเลขรีจิสเตอร์อ่านจากไดรเวอร์ iwm(4) ของ OpenBSD (ISC และ BSD ดูข้อความใน third_party/intel-wifi/README.md)
@@ -15,7 +17,7 @@
 use crate::pci;
 use crate::usb::delay_us;
 use crate::wifi::log;
-use crate::wlan::{Mac, Network};
+use crate::wlan::{Batch, Fast, Mac, Network};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -305,7 +307,11 @@ pub struct Card {
     pub signal: i32,
     event: Option<u32>,  // จองเวลาในช่องไว้ (เลขที่ firmware ให้)
     event_began: bool,
-    speed: usize,        // ลำดับใน SPEEDS ที่ใช้อยู่
+    speed: usize,        // ลำดับใน SPEEDS (หรือ ladder) ที่ใช้อยู่
+    fast: Option<Fast>,  // คุยกันแบบ n/ac อยู่
+    ladder: Vec<(u8, u8)>, // (กี่สาย, MCS) จากช้าไปเร็ว
+    heard_rate: u32,     // ความเร็วของเฟรมล่าสุดที่เราเตอร์ส่งมา (ภาษาของการ์ด)
+    wide: Vec<(u8, u16)>, // ช่อง, ธงว่ากว้าง 40/80 MHz ได้ไหม
     sent: u32,           // ตั้งแต่ปรับความเร็วครั้งก่อน
     retried: u32,
     pub heard: Vec<Network>,
@@ -322,6 +328,9 @@ impl Card {
         let device = pci::find_any(0x8086, &DEVICES).ok_or("no Intel 8265 Wi-Fi card in this computer")?;
         if !firmware.fits() {
             return Err(String::from("this firmware file is another version than the driver knows (it needs iwlwifi-8265-36.ucode)"));
+        }
+        if !rates_are_right() {
+            return Err(String::from("the speed table is wrong"));
         }
         device.enable_io_and_dma();
         let base = device.mmio_base(0).ok_or("the card has no memory window")? as usize;
@@ -365,6 +374,10 @@ impl Card {
             event: None,
             event_began: false,
             speed: 4,
+            fast: None,
+            ladder: Vec::new(),
+            heard_rate: 0,
+            wide: Vec::new(),
             sent: 0,
             retried: 0,
             heard: Vec::new(),
@@ -891,6 +904,9 @@ impl Card {
                                 crate::wlan::remember(&mut self.heard, n);
                             }
                         } else if theirs && self.frames.len() < 1024 {
+                            if frame[0] & 0x0C == 8 {
+                                self.heard_rate = u32_at(&self.phy, 56);
+                            }
                             self.frames.push(frame.to_vec());
                         }
                     }
@@ -1000,6 +1016,7 @@ impl Card {
         ];
         let rules = self.read_settings(3)?;
         self.channels = NUMBERS.iter().enumerate().filter(|(i, _)| u16_at(&rules, i * 2) & 1 != 0).map(|(_, &n)| n).collect();
+        self.wide = NUMBERS.iter().enumerate().map(|(i, &n)| (n, u16_at(&rules, i * 2))).collect();
         self.channels.truncate(self.firmware.channels);
         log(format!("address {}, antennas {:#x}/{:#x}, {} channels", crate::wifi::address(&self.mac), self.tx_antennas, self.rx_antennas, self.channels.len()));
         if self.channels.is_empty() || self.tx_antennas == 0 || self.rx_antennas == 0 {
@@ -1186,11 +1203,35 @@ impl Card {
         self.command(SF_CFG, &c).map(|_| ())
     }
 
-    // ช่องสัญญาณกว้าง 20 MHz
+    // ช่องสัญญาณกว้าง 20 MHz ฟังเสาเดียว
     fn tune(&mut self, id: u32, action: u32, channel: u8) -> Res<()> {
-        let rx = self.rx_antennas << 1 | 1 << 10 | 1 << 12;
+        self.tune_wide(id, action, channel, (20, 0), 1)
+    }
+
+    fn tune_wide(&mut self, id: u32, action: u32, channel: u8, (width, place): (u8, u8), streams: u32) -> Res<()> {
+        let rx = self.rx_antennas << 1 | streams << 10 | streams << 12;
         let band = (channel <= 14) as u32;
-        self.command(PHY_CONTEXT, &words(&[id, action, 0, 0, band | (channel as u32) << 8, self.tx_antennas, rx, 0, 0])).map(|_| ())
+        let shape = band | (channel as u32) << 8 | wide_code(width) << 16 | (place as u32) << 24;
+        self.command(PHY_CONTEXT, &words(&[id, action, 0, 0, shape, self.tx_antennas, rx, 0, 0])).map(|_| ())
+    }
+
+    fn two_streams(&self) -> bool {
+        self.tx_antennas & 3 == 3 && self.rx_antennas & 3 == 3
+    }
+
+    // ตัดความสามารถของเราเตอร์ให้เหลือเท่าที่การ์ดและกฎของช่องนี้ยอม
+    pub fn limit(&self, n: &mut Network) {
+        let Some(f) = &mut n.fast else { return };
+        let flags = self.wide.iter().find(|w| w.0 == n.channel).map_or(0, |w| w.1);
+        if flags & 1 << 10 == 0 {
+            f.at_most(40);
+        }
+        if flags & 1 << 9 == 0 {
+            f.at_most(20);
+        }
+        if !self.two_streams() {
+            f.best[1] = None;
+        }
     }
 
     // เราเป็นใคร คุยกับใคร | id = เลขประจำตัวที่เราเตอร์ให้ (None = ยังไม่ได้เข้าร่วม)
@@ -1210,7 +1251,11 @@ impl Card {
         c.extend_from_slice(&[0, 0]);
         let flag = |on: bool, bit: u32| if on { bit } else { 0 };
         let filter = 0x4 | flag(id.is_none(), 0x40); // ของที่ส่งถึงทุกคน + beacon ระหว่างที่ยังไม่ได้เข้าร่วม
-        c.extend(words(&[cck, ofdm, flag(n.protect, 0x8), flag(n.features & 1 << 5 != 0, 0x20), flag(n.features & 1 << 10 != 0, 0x10), filter, 0]));
+        // มีเครื่องรุ่นเก่าอยู่ในวง: ขอจองอากาศก่อนส่งแบบใหม่
+        let fast = n.fast.filter(|_| id.is_some());
+        let old = fast.is_some_and(|f| matches!(f.mixed, 1 | 3) || f.mixed == 2 && f.width > 20);
+        let guard = flag(n.protect, 0x8) | flag(old, 1 << 23 | 1 << 24);
+        c.extend(words(&[cck, ofdm, guard, flag(n.features & 1 << 5 != 0, 0x20), flag(n.features & 1 << 10 != 0, 0x10), filter, flag(fast.is_some(), 0b11)]));
         // สี่ระดับความสำคัญ เรียงตาม FIFO: BK BE VI VO (รอสั้นสุด, ยาวสุด, ช่องเวลา, ส่งต่อเนื่องได้นาน)
         for (i, (low, high, slots, burst)) in [(15u16, 1023u16, 7u8, 0u16), (15, 1023, 3, 0), (7, 15, 2, 94 * 32), (3, 7, 2, 47 * 32)].into_iter().enumerate() {
             c.extend_from_slice(&low.to_le_bytes());
@@ -1258,10 +1303,33 @@ impl Card {
             put32(&mut c, 24, 1 << 12);
         } else {
             put16(&mut c, 2, 0xFFFF); // ไม่รวมหลายเฟรมส่งทีเดียว
-            put32(&mut c, 24, 0xC00_0000 | 0x3000_0000);
+            let mut mask = 0xC00_0000 | 0x3000_0000;
+            if let Some(f) = self.fast.filter(|_| change != 0) {
+                // ช่องกว้าง, สองสาย, ขนาดชุดที่เราเตอร์รับได้ และช่วงห่างในชุด
+                let size = (if f.ac { f.batch_ac } else { f.batch & 3 } as u32).min(3);
+                let gap = Some((f.batch >> 2 & 7) as u32).filter(|g| *g >= 4).unwrap_or(0);
+                put32(&mut c, 20, wide_code(f.width) << 26 | (f.best[1].is_some() as u32) << 28 | size << 19 | gap << 23);
+                mask |= 7 << 19 | 7 << 23;
+            }
+            put32(&mut c, 24, mask);
             put32(&mut c, 40, 0xF << DATA_QUEUE);
         }
         self.accepted(ADD_STA, &c, 1, "the router as a station")
+    }
+
+    // เราเตอร์ขอส่งเป็นชุด: การ์ดต้องรู้ก่อน จะได้ตอบรับทั้งชุดทีเดียว (ตอบภายในไม่กี่ไมโครวินาที CPU ทำไม่ทัน)
+    pub fn batch(&mut self, b: Batch) -> Res<()> {
+        let mut c = [0u8; 48];
+        c[0] = 1;
+        match b {
+            Batch::Start { tid, first, window, .. } => {
+                (c[17], c[28]) = (1 << 3, tid);
+                put16(&mut c, 30, first);
+                put16(&mut c, 44, window);
+            }
+            Batch::Stop { tid } => (c[17], c[29]) = (1 << 4, tid),
+        }
+        self.accepted(ADD_STA, &c, 1, "receiving in batches")
     }
 
     fn quota(&mut self, on: bool) -> Res<()> {
@@ -1284,6 +1352,8 @@ impl Card {
         self.signal = n.dbm;
         self.low_band = n.channel <= 14;
         self.protect = n.protect;
+        self.fast = None;
+        self.heard_rate = 0;
         self.speed = 4;
         self.sent = 0;
         self.retried = 0;
@@ -1314,6 +1384,14 @@ impl Card {
 
     // เราเตอร์รับเราแล้ว: เปิดใช้เต็มที่
     pub fn joined(&mut self, n: &Network, id: u16) -> Res<()> {
+        if let Some(f) = n.fast {
+            self.tune_wide(0, MODIFY, n.channel, (f.width, f.place), if self.two_streams() { 2 } else { 1 })?;
+            self.ladder = ladder(&f);
+            // สัญญาณแรงเริ่มสูงหน่อย ที่เหลือปรับเองทุกวินาที
+            self.speed = self.ladder.len() * if n.dbm > -60 { 3 } else { 2 } / 6;
+            self.fast = Some(f);
+            log(format!("fast mode: 802.11{}, {} MHz, {} stream(s)", if f.ac { "ac" } else { "n" }, f.width, 1 + f.best[1].is_some() as u8));
+        }
         self.station(None, 0x80 | 0x2, None)?;
         self.mac_context(MODIFY, n, Some(id))?;
         self.smart_fifo(true)?;
@@ -1411,13 +1489,21 @@ impl Card {
         let data = frame[0] & 0x0C == 0x08;
         let to_all = frame[4] & 1 != 0;
         let table = data && self.steady && !careful && !to_all;
+        // หัวของเฟรมแบบ QoS ยาว 26 ไบต์ การ์ดอ่านทีละ 4: เติมช่องว่าง 2 ไบต์หลังหัว
+        let (head, gap) = if data && frame[0] & 0x80 != 0 { (26, 2) } else { (24, 0) };
+        if frame.len() < head {
+            return false;
+        }
         let mut c = [0u8; 60];
         (c[0], c[2], c[3]) = (TX as u8, slot as u8, DATA_QUEUE as u8);
         let t = &mut c[4..];
         put16(t, 0, frame.len() as u16);
         let ack = if to_all { 0 } else { 0x8 };
         let protect = if data && !to_all && self.protect { 0x1 } else { 0 };
-        put32(t, 4, 0x1000 | 0x2000 | ack | protect | if table { 0x10 } else { 0 });
+        put32(t, 4, 0x1000 | 0x2000 | ack | protect | if table { 0x10 } else { 0 } | if gap > 0 { 1 << 20 } else { 0 });
+        if gap > 0 {
+            put16(t, 2, 1 << 13);
+        }
         if !table {
             put32(t, 12, ANTENNA | if self.low_band { SLOWEST } else { SPEEDS[0] });
         }
@@ -1430,11 +1516,13 @@ impl Card {
         t[51] = if data { 0 } else { 8 };
         put16(t, 52, if data { 0 } else if frame[0] == 0 { 3 } else { 2 });
         self.packets.put(place, &c);
-        self.packets.put(place + 60, frame);
+        self.packets.put(place + 60, &frame[..head]);
+        self.packets.put(place + 60 + head, &[0; 2][..gap]);
+        self.packets.put(place + 60 + head + gap, &frame[head..]);
         // สามก้อน: 16 ไบต์แรก, ที่เหลือของคำสั่ง + หัว MAC, เนื้อ
         let mut entry = [0u8; 128];
-        let parts = [(0usize, 16usize), (16, 68), (84, frame.len() - 24)];
-        let count = if frame.len() > 24 { 3 } else { 2 };
+        let parts = [(0usize, 16usize), (16, 44 + head + gap), (60 + head + gap, frame.len() - head)];
+        let count = if frame.len() > head { 3 } else { 2 };
         entry[3] = count as u8;
         for (i, (at, length)) in parts[..count].iter().enumerate() {
             let a = address + *at as u64;
@@ -1455,6 +1543,12 @@ impl Card {
         (c[4], c[6], c[7]) = (self.protect as u8, 1, 3);
         put16(&mut c, 12, 4000);
         (c[14], c[15]) = (3, 0x3F);
+        if let Some(f) = self.fast {
+            let (list, single) = rate_list(&f, self.ladder[self.speed.min(self.ladder.len() - 1)], if self.low_band { SLOWEST } else { SPEEDS[0] });
+            c[5] = single;
+            list.iter().enumerate().for_each(|(i, r)| put32(&mut c, 20 + i * 4, *r));
+            return self.command(RATE_TABLE, &c).map(|_| ());
+        }
         for i in 0..16 {
             let step = i / 2;
             let rate = if step <= self.speed { SPEEDS[self.speed - step] } else if self.low_band { SLOWEST } else { SPEEDS[0] };
@@ -1470,7 +1564,7 @@ impl Card {
         }
         if self.retried * 2 > self.sent && self.speed > 0 {
             Some(self.speed - 1)
-        } else if self.retried * 8 < self.sent && self.speed + 1 < SPEEDS.len() {
+        } else if self.retried * 8 < self.sent && self.speed + 1 < if self.fast.is_some() { self.ladder.len() } else { SPEEDS.len() } {
             Some(self.speed + 1)
         } else {
             None
@@ -1484,17 +1578,105 @@ impl Card {
         self.send_rates()
     }
 
-    // Mbps ที่ใช้ส่งอยู่
+    // Mbps ที่ใช้อยู่: ที่เราเตอร์ส่งมา (ขารับคือตัวที่ผู้ใช้รู้สึก) ยังไม่เคยได้ยิน = ที่เราส่ง
     pub fn mbps(&self) -> u32 {
-        [6, 9, 12, 18, 24, 36, 48, 54][self.speed]
+        let r = self.heard_rate;
+        let width = [20, 40, 80, 80][(r >> 11 & 3) as usize];
+        let short = r & 1 << 13 != 0;
+        if r & 1 << 26 != 0 {
+            return speed_of(width, (r >> 4 & 3) as u8 + 1, (r & 0xF) as u8, short) / 10;
+        }
+        if r & 1 << 8 != 0 {
+            return speed_of(width, (r >> 3 & 3) as u8 + 1, (r & 7) as u8, short) / 10;
+        }
+        match (self.fast, self.ladder.get(self.speed)) {
+            (Some(f), Some(&(streams, mcs))) => speed_of(f.width, streams, mcs, f.short) / 10,
+            _ => [6, 9, 12, 18, 24, 36, 48, 54][self.speed.min(7)],
+        }
     }
 }
 
 const MAC_CONTEXT_SIZE: usize = 148;
 
+fn wide_code(width: u8) -> u32 {
+    match width {
+        80 => 2,
+        40 => 1,
+        _ => 0,
+    }
+}
+
+// ความเร็วของ 802.11n/ac หน่วย 0.1 Mbps
+fn speed_of(width: u8, streams: u8, mcs: u8, short: bool) -> u32 {
+    const ONE: [u32; 10] = [65, 130, 195, 260, 390, 520, 585, 650, 780, 867]; // 20 MHz สายเดียว
+    let base = ONE[mcs.min(9) as usize] * streams as u32;
+    // จำนวนคลื่นย่อยที่ขนข้อมูล: 52, 108, 234
+    let wide = base * [52, 108, 234][wide_code(width) as usize] / 52;
+    if short { wide * 10 / 9 } else { wide }
+}
+
+// ทุกแบบที่เราเตอร์รับได้ เรียงจากช้าไปเร็ว ตัวที่ใช้สองสายแต่ไม่เร็วกว่าสายเดียวตัดทิ้ง (สายเดียวทนกว่า)
+fn ladder(f: &Fast) -> Vec<(u8, u8)> {
+    let mut all: Vec<(u32, u8, u8)> = Vec::new();
+    for (i, best) in f.best.iter().enumerate() {
+        let streams = i as u8 + 1;
+        for mcs in 0..=best.unwrap_or(0) {
+            if best.is_some() && !(mcs == 9 && f.width == 20) {
+                all.push((speed_of(f.width, streams, mcs, false), streams, mcs));
+            }
+        }
+    }
+    all.sort();
+    let mut out: Vec<(u32, u8, u8)> = Vec::new();
+    for a in all {
+        if out.last().is_none_or(|l| a.0 > l.0) {
+            out.push(a);
+        }
+    }
+    out.into_iter().map(|(_, s, m)| (s, m)).collect()
+}
+
+// ลำดับที่การ์ดใช้ส่งซ้ำ 16 ครั้ง: เต็มความกว้างก่อน แล้วแคบลง แล้วช้าลง ท้ายสุดคือแบบเก่าที่ช้าสุด
+// คืนตำแหน่งที่เลิกใช้สองสายด้วย
+fn rate_list(f: &Fast, (streams, mcs): (u8, u8), slowest: u32) -> ([u32; 16], u8) {
+    let mut out = [slowest | ANTENNA; 16];
+    let mut mcs = mcs as i32;
+    let mut end = 16;
+    for (i, o) in out.iter_mut().enumerate() {
+        if mcs < 0 {
+            end = i;
+            break;
+        }
+        let width = match (f.width, i) {
+            (80, 0..=1) => 80,
+            (80, 2..=3) | (40, 0..=1) => 40,
+            _ => 20,
+        };
+        let m = if width == 20 { mcs.min(8) } else { mcs } as u32;
+        let shape = if f.ac { 1 << 26 | (streams as u32 - 1) << 4 | m } else { 1 << 8 | (streams as u32 - 1) << 3 | m };
+        let both = if streams > 1 { 3 << 14 } else { ANTENNA };
+        let ask = if width > 20 { 1 << 30 } else { 0 }; // ช่องกว้าง: ขอจองก่อน (RTS) เพื่อนบ้านในช่องข้าง ๆ จะได้หลบ
+        *o = shape | both | ask | wide_code(width) << 11 | if f.short && width == f.width { 1 << 13 } else { 0 };
+        if width == 20 {
+            mcs -= 1;
+        }
+    }
+    (out, if streams > 1 { end as u8 } else { 0 })
+}
+
+// ตรวจตารางกับตัวเลขในมาตรฐาน (ตอนเปิดการ์ด)
+fn rates_are_right() -> bool {
+    let f = Fast { width: 80, ac: true, best: [Some(9), Some(9)], short: true, ..Fast::default() };
+    let steps = ladder(&f);
+    let (list, single) = rate_list(&f, (2, 9), SPEEDS[0]);
+    speed_of(80, 2, 9, true) / 10 == 866 && speed_of(20, 1, 7, false) == 650 && speed_of(40, 2, 7, true) == 3000
+        && steps.first() == Some(&(1, 0)) && steps.last() == Some(&(2, 9)) && steps.windows(2).all(|w| speed_of(80, w[0].0, w[0].1, false) < speed_of(80, w[1].0, w[1].1, false))
+        && list[0] == 1 << 26 | 0x19 | 3 << 14 | 1 << 30 | 2 << 11 | 1 << 13 && list[4] == 1 << 26 | 0x18 | 3 << 14 && list[15] == SPEEDS[0] | ANTENNA && single == 14
+}
+
 fn blank() -> Network {
     Network {
         ssid: Vec::new(), bssid: [0; 6], channel: 1, dbm: 0, security: crate::wlan::Security::Open, rsn: Vec::new(), rates: Vec::new(),
-        interval: 100, features: 0, protect: false, dtim: (0, 1), clock: 0, heard: 0,
+        interval: 100, features: 0, protect: false, dtim: (0, 1), clock: 0, heard: 0, fast: None,
     }
 }

@@ -89,6 +89,10 @@ mod e1000;
 mod rtl8168;
 mod net_jobs;
 mod downloads;
+mod notify;
+mod rest;
+mod blur;
+mod dbus_wire;
 mod zip;
 mod archive;
 mod aac;
@@ -289,6 +293,7 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     }
     acpi::init(multiboot_info); // วิธีปิดเครื่องของเครื่องนี้
     // แบตเตอรี่ (โน้ตบุ๊ก): เครื่องที่ไม่มี งานนี้จบเองทันที
+    rest::init();
     if let Some(task) = tasks::spawn("battery", false, battery::run) {
         tasks::release(task);
     }

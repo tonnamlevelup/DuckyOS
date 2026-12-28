@@ -136,8 +136,13 @@ fn mss_for(ip: Ip) -> usize {
     if ip.is_v6() { MSS - 20 } else { MSS }
 }
 
-const RX_WINDOW: usize = 32 * 1024; // รับข้อมูลค้างไว้ได้เท่านี้ (บอกฝั่งโน้นว่าส่งมาได้อีกเท่าไร)
-const MAX_SEND_BUFFER: usize = 64 * 1024;
+// รับข้อมูลค้างไว้ได้เท่านี้ (บอกฝั่งโน้นว่าส่งมาได้อีกเท่าไร) นี่คือตัวกำหนดความเร็วของเว็บที่อยู่ไกล:
+// ฝั่งโน้นส่งได้หนึ่งหน้าต่างต่อหนึ่งรอบไปกลับ | เดิม 32 KB กับรอบไปกลับ 20 ms = ไม่เกิน 13 Mbps ไม่ว่าสายจะเร็วแค่ไหน
+const RX_WINDOW: usize = 1 << 20;
+// ช่องหน้าต่างในหัว TCP มีแค่ 16 บิต: ตกลงกันตอนต่อสายว่าให้คูณ 2^SCALE (RFC 7323)
+const SCALE: u8 = 5;
+const MAX_SEND_BUFFER: usize = 512 * 1024;
+const MOST_EARLY: usize = 1024; // ก้อนที่มาก่อนคิวเก็บไว้ได้กี่ก้อนต่อสาย
 
 // อ่านเลข 2/4 ไบต์แบบ "big endian" (ไบต์สำคัญมาก่อน) ซึ่งเป็นลำดับมาตรฐานของเครือข่าย
 // x86 เก็บแบบ little endian จึงต้องกลับลำดับเอง
@@ -180,6 +185,46 @@ fn seq_le(a: u32, b: u32) -> bool {
     a == b || seq_lt(a, b)
 }
 
+// บัฟเฟอร์ที่ใส่ท้ายหยิบหัว: หยิบแล้วแค่ขยับจุดเริ่ม ไม่ต้องเลื่อนข้อมูลทั้งก้อนทุกครั้ง
+#[derive(Default)]
+struct Bytes {
+    data: Vec<u8>,
+    start: usize,
+}
+
+impl Bytes {
+    fn len(&self) -> usize {
+        self.data.len() - self.start
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn all(&self) -> &[u8] {
+        &self.data[self.start..]
+    }
+    fn push(&mut self, more: &[u8]) {
+        self.data.extend_from_slice(more);
+    }
+    fn skip(&mut self, n: usize) {
+        self.start += n.min(self.len());
+        if self.is_empty() {
+            self.data.clear();
+            self.start = 0;
+            if self.data.capacity() > 256 * 1024 {
+                self.data = Vec::new(); // สายที่เงียบแล้วไม่กินแรม
+            }
+        } else if self.start > 64 * 1024 && self.start > self.data.len() / 2 {
+            self.data.drain(..self.start);
+            self.start = 0;
+        }
+    }
+    fn take(&mut self, n: usize) -> Vec<u8> {
+        let part = Vec::from(&self.all()[..n.min(self.len())]);
+        self.skip(part.len());
+        part
+    }
+}
+
 // ---------- TCP ----------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -207,12 +252,22 @@ struct Tcp {
     // ฝั่งส่ง: tx เก็บข้อมูลตั้งแต่ snd_una (ส่งแล้วแต่ยังไม่ได้รับ ACK + ยังไม่ได้ส่ง)
     snd_una: u32, // ไบต์แรกที่ฝั่งโน้นยังไม่ตอบรับ
     snd_nxt: u32, // ไบต์ถัดไปที่จะส่ง
-    tx: Vec<u8>,
+    tx: Bytes,
     peer_window: u32,
     peer_mss: usize,
+    scale: Option<u8>, // ฝั่งโน้นให้คูณหน้าต่างของมันเท่าไร (None = ไม่ได้ตกลงกัน เราก็ห้ามคูณ)
+    // ส่งเร็วแค่ไหนดี: เริ่มน้อย ๆ แล้วเพิ่มขึ้นทุกครั้งที่ได้ ACK ของหาย = ลดครึ่ง (congestion control แบบ Reno)
+    flight: usize,     // ปล่อยค้างกลางทางได้กี่ไบต์
+    calm: usize,       // เกินนี้แล้วเพิ่มช้า ๆ
+    repeats: u32,      // ACK เดิมซ้ำกี่ครั้งติดกัน (3 = มีก้อนหาย ส่งซ้ำเลยไม่ต้องรอหมดเวลา)
+    recover: Option<u32>, // กำลังซ่อมก้อนที่หาย จนกว่าจะได้ ACK ถึงตรงนี้
     // ฝั่งรับ
     rcv_nxt: u32, // ไบต์ถัดไปที่เรารอรับ
-    rx: Vec<u8>,  // ข้อมูลที่รับแล้ว รอโปรแกรมมาอ่าน
+    rx: Bytes,    // ข้อมูลที่รับแล้ว รอโปรแกรมมาอ่าน
+    early: Vec<(u32, Vec<u8>)>, // ก้อนที่มาถึงก่อนก้อนที่ควรมาก่อน เรียงตามลำดับ
+    fin_at: Option<u32>, // ฝั่งโน้นบอกว่าข้อมูลจบตรงนี้
+    selective: bool,   // บอกฝั่งโน้นได้ว่ามีก้อนไหนแล้วบ้าง (SACK)
+    unacked: u32,      // ก้อนที่รับแล้วแต่ยังไม่ได้ตอบ (ตอบทีละสองก้อน หรือท้ายรอบ)
     advertised: usize,
     // ปิดการเชื่อมต่อ
     want_fin: bool,     // โปรแกรมสั่งปิดแล้ว (ส่งข้อมูลหมดแล้วค่อยส่ง FIN)
@@ -240,12 +295,21 @@ impl Tcp {
             error: None,
             snd_una: iss,
             snd_nxt: iss.wrapping_add(1),
-            tx: Vec::new(),
+            tx: Bytes::default(),
             peer_window: 0,
             peer_mss: 536,
+            scale: None,
+            flight: 10 * MSS,
+            calm: usize::MAX,
+            repeats: 0,
+            recover: None,
             rcv_nxt: 0,
-            rx: Vec::new(),
-            advertised: RX_WINDOW,
+            rx: Bytes::default(),
+            early: Vec::new(),
+            fin_at: None,
+            selective: false,
+            unacked: 0,
+            advertised: 65535,
             want_fin: false,
             fin_sent: false,
             fin_acked: false,
@@ -256,6 +320,65 @@ impl Tcp {
             closed_at: 0,
             listener: 0,
         }
+    }
+}
+
+// ---------- ก้อนที่มาไม่ตรงคิว ----------
+
+impl Tcp {
+    // เก็บก้อนที่มาก่อนเวลา (เน็ตสลับลำดับ หรือก้อนก่อนหน้าหาย): ฝั่งโน้นไม่ต้องส่งใหม่ทั้งหมด
+    fn keep_early(&mut self, seq: u32, data: &[u8]) {
+        let end = seq.wrapping_add(data.len() as u32);
+        let limit = self.rcv_nxt.wrapping_add((RX_WINDOW - self.rx.len().min(RX_WINDOW)) as u32);
+        if data.is_empty() || self.early.len() >= MOST_EARLY || seq_lt(limit, end) {
+            return;
+        }
+        let at = self.early.iter().position(|e| seq_lt(seq, e.0)).unwrap_or(self.early.len());
+        // มีครบอยู่แล้วในก้อนก่อนหน้า
+        if at > 0 && seq_le(end, self.early[at - 1].0.wrapping_add(self.early[at - 1].1.len() as u32)) {
+            return;
+        }
+        self.early.insert(at, (seq, Vec::from(data)));
+    }
+
+    // ก้อนที่รออยู่ต่อติดกันแล้วหรือยัง
+    fn use_early(&mut self) {
+        let mut used = 0;
+        for (seq, data) in &self.early {
+            if seq_lt(self.rcv_nxt, *seq) {
+                break;
+            }
+            used += 1;
+            let known = self.rcv_nxt.wrapping_sub(*seq) as usize;
+            if known < data.len() {
+                self.rx.push(&data[known..]);
+                self.rcv_nxt = self.rcv_nxt.wrapping_add((data.len() - known) as u32);
+            }
+        }
+        self.early.drain(..used);
+    }
+
+    // ตัวเลือกท้ายหัวของ ACK: ช่วงที่มีแล้ว (ไม่เกินสามช่วง) ฝั่งโน้นจะส่งเฉพาะที่ขาด
+    fn held(&self) -> Vec<u8> {
+        if !self.selective || self.early.is_empty() {
+            return Vec::new();
+        }
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        for (seq, data) in &self.early {
+            let end = seq.wrapping_add(data.len() as u32);
+            match spans.last_mut() {
+                Some(last) if seq_le(*seq, last.1) => last.1 = if seq_lt(last.1, end) { end } else { last.1 },
+                _ => spans.push((*seq, end)),
+            }
+        }
+        // ช่วงท้าย ๆ คือที่เพิ่งมา: ฝั่งโน้นอยากรู้มากที่สุด
+        let spans: Vec<_> = spans.into_iter().rev().take(3).collect();
+        let mut out = alloc::vec![1, 1, 5, 2 + 8 * spans.len() as u8];
+        for (from, to) in spans {
+            out.extend_from_slice(&from.to_be_bytes());
+            out.extend_from_slice(&to.to_be_bytes());
+        }
+        out
     }
 }
 
@@ -626,9 +749,26 @@ impl Stack {
     // สร้างก้อน TCP: หัว 20 ไบต์ (+ ตัวเลือก MSS ตอน SYN) + ข้อมูล แล้วส่ง
     fn send_segment(&mut self, index: usize, flags: u8, seq: u32, data: &[u8]) -> bool {
         let s = &self.sockets[index];
-        let window = RX_WINDOW.saturating_sub(s.rx.len()).min(65535) as u16;
+        let room = RX_WINDOW.saturating_sub(s.rx.len());
         let mss = mss_for(s.remote_ip);
-        let options: &[u8] = if flags & FLAG_SYN != 0 { &[2, 4, (mss >> 8) as u8, mss as u8] } else { &[] };
+        // ในก้อน SYN หน้าต่างยังไม่คูณ หลังจากนั้นคูณเฉพาะเมื่อทั้งสองฝั่งตกลงแล้ว
+        let shift = if flags & FLAG_SYN != 0 { 0 } else { s.scale.map_or(0, |_| SCALE) };
+        let window = (room >> shift).min(65535) as u16;
+        let options = if flags & FLAG_SYN != 0 {
+            let mut o = alloc::vec![2, 4, (mss >> 8) as u8, mss as u8];
+            // ตอบสายที่โทรเข้ามา: เสนอเฉพาะที่เขาเสนอมาก่อน
+            if flags & FLAG_ACK == 0 || s.scale.is_some() {
+                o.extend_from_slice(&[1, 3, 3, SCALE]);
+            }
+            if flags & FLAG_ACK == 0 || s.selective {
+                o.extend_from_slice(&[1, 1, 4, 2]);
+            }
+            o
+        } else if data.is_empty() {
+            s.held()
+        } else {
+            Vec::new()
+        };
         let header_len = 20 + options.len();
         let mut tcp = Vec::with_capacity(header_len + data.len());
         tcp.extend_from_slice(&s.local_port.to_be_bytes());
@@ -640,13 +780,16 @@ impl Stack {
         tcp.push(flags);
         tcp.extend_from_slice(&window.to_be_bytes());
         tcp.extend_from_slice(&[0, 0, 0, 0]); // checksum + urgent pointer
-        tcp.extend_from_slice(options);
+        tcp.extend_from_slice(&options);
         tcp.extend_from_slice(data);
         // checksum ของ TCP คิดรวม "หัวเทียม" (IP ต้นทาง/ปลายทาง, โปรโตคอล, ความยาว) ด้วย
         let (local, remote) = (s.local_ip, s.remote_ip);
         let sum = checksum(&[pseudo_header(local, remote, PROTO_TCP, tcp.len()).bytes(), &tcp]);
         tcp[16..18].copy_from_slice(&sum.to_be_bytes());
-        self.sockets[index].advertised = window as usize;
+        self.sockets[index].advertised = (window as usize) << shift;
+        if flags & FLAG_ACK != 0 {
+            self.sockets[index].unacked = 0;
+        }
         self.send_ip(local, remote, PROTO_TCP, &tcp)
     }
 
@@ -826,7 +969,7 @@ impl Stack {
                         s.listener = id;
                         s.rcv_nxt = seq.wrapping_add(1);
                         s.peer_window = window;
-                        s.peer_mss = parse_mss(&tcp[20..header_len]).unwrap_or(536).clamp(64, mss_for(src));
+                        s.agree(&tcp[20..header_len], mss_for(src));
                         let iss = s.snd_una;
                         self.sockets.push(s);
                         self.send_segment(self.sockets.len() - 1, FLAG_SYN | FLAG_ACK, iss, &[]);
@@ -876,7 +1019,7 @@ impl Stack {
                 s.snd_una = ack;
                 s.rcv_nxt = seq.wrapping_add(1); // SYN กินเลขลำดับ 1 ตัว
                 s.peer_window = window;
-                s.peer_mss = parse_mss(&tcp[20..header_len]).unwrap_or(536).clamp(64, mss_for(src));
+                s.agree(&tcp[20..header_len], mss_for(src));
                 s.state = TcpState::Established;
                 s.retries = 0;
                 self.send_ack(index); // ขั้นที่ 3 ของ "three-way handshake"
@@ -885,10 +1028,23 @@ impl Stack {
         }
 
         // ACK: ฝั่งโน้นได้รับข้อมูลเราถึงไหนแล้ว → ลบส่วนนั้นออกจากบัฟเฟอร์ส่ง
-        if flags & FLAG_ACK != 0 && seq_lt(s.snd_una, ack) && seq_le(ack, s.snd_nxt) {
+        let (mut resend, moved) = (false, flags & FLAG_ACK != 0 && seq_lt(s.snd_una, ack) && seq_le(ack, s.snd_nxt));
+        if moved {
             let acked = ack.wrapping_sub(s.snd_una) as usize;
             let data_acked = acked.min(s.tx.len());
-            s.tx.drain(..data_acked); // drain = ลบช่วงหัวออกจาก Vec
+            s.tx.skip(data_acked);
+            s.repeats = 0;
+            match s.recover {
+                Some(until) if seq_lt(ack, until) => resend = true, // ซ่อมได้หนึ่งก้อนแล้ว แต่ยังมีรูถัดไป
+                Some(_) => {
+                    s.recover = None;
+                    s.flight = s.calm;
+                }
+                // เริ่มต้นเพิ่มเท่าที่ได้ ACK (เป็นสองเท่าทุกรอบไปกลับ) พ้น calm แล้วเพิ่มรอบละหนึ่งก้อน
+                None if s.flight < s.calm => s.flight += data_acked.min(2 * s.peer_mss),
+                None => s.flight += (s.peer_mss * s.peer_mss / s.flight.max(1)).max(1),
+            }
+            s.flight = s.flight.min(MAX_SEND_BUFFER);
             if s.fin_sent && ack == s.snd_nxt {
                 s.fin_acked = true;
             }
@@ -900,31 +1056,58 @@ impl Stack {
             }
         }
         if flags & FLAG_ACK != 0 {
+            let window = window << s.scale.unwrap_or(0);
+            // ACK เดิม ไม่มีข้อมูล หน้าต่างเท่าเดิม ทั้งที่ยังมีของค้างกลางทาง = ก้อนหนึ่งหาย แต่ก้อนหลังจากนั้นไปถึง
+            if ack == s.snd_una && !moved && data.is_empty() && window == s.peer_window && s.snd_nxt != s.snd_una && flags & (FLAG_SYN | FLAG_FIN) == 0 {
+                s.repeats += 1;
+                if s.repeats == 3 && s.recover.is_none() {
+                    s.calm = (s.snd_nxt.wrapping_sub(s.snd_una) as usize / 2).max(2 * s.peer_mss);
+                    s.flight = s.calm;
+                    s.recover = Some(s.snd_nxt);
+                    resend = true;
+                }
+            }
             s.peer_window = window;
         }
 
-        // ข้อมูลเข้า: รับเฉพาะส่วนที่ต่อจากที่มีอยู่พอดี (ก้อนที่มาข้ามลำดับทิ้งไป ฝั่งโน้นจะส่งใหม่เอง)
+        // ข้อมูลเข้า: ส่วนที่ต่อจากที่มีอยู่พอดีใช้ได้เลย ก้อนที่มาข้ามลำดับเก็บไว้ก่อน
         // ACK เปล่า ๆ ไม่ต้องตอบ: ถ้าทั้งสองฝั่งตอบ ACK ด้วย ACK จะคุยกันไม่จบ (เคยเกิดตอนต่อหาเครื่องตัวเอง)
         let should_ack = !data.is_empty() || flags & FLAG_FIN != 0;
+        let before = s.rcv_nxt;
+        if flags & FLAG_FIN != 0 {
+            s.fin_at = Some(seq.wrapping_add(data.len() as u32));
+        }
         let offset = s.rcv_nxt.wrapping_sub(seq) as usize; // ข้อมูลส่วนหัวที่เคยได้แล้ว (ส่งซ้ำ)
-        if !s.fin_received && (s.rcv_nxt.wrapping_sub(seq) as i32) >= 0 && offset <= data.len() {
+        if !s.fin_received && !s.app_closed && seq_lt(s.rcv_nxt, seq) {
+            s.keep_early(seq, data);
+        } else if !s.fin_received && (s.rcv_nxt.wrapping_sub(seq) as i32) >= 0 && offset <= data.len() {
             let fresh = &data[offset..];
             let room = RX_WINDOW.saturating_sub(s.rx.len());
             let take = if s.app_closed { fresh.len() } else { fresh.len().min(room) };
             if !s.app_closed {
-                s.rx.extend_from_slice(&fresh[..take]);
+                s.rx.push(&fresh[..take]);
             }
             s.rcv_nxt = s.rcv_nxt.wrapping_add(take as u32);
-            if flags & FLAG_FIN != 0 && take == fresh.len() {
+            s.use_early();
+            if s.fin_at == Some(s.rcv_nxt) {
                 s.rcv_nxt = s.rcv_nxt.wrapping_add(1); // FIN กินเลขลำดับ 1 ตัว
                 s.fin_received = true;
             }
         }
+        // มาตามคิวปกติ: ตอบทุกสองก้อนพอ (ก้อนเดี่ยวตอบท้ายรอบใน service_sockets) ผิดคิว = ตอบทันที ฝั่งโน้นจะได้รู้เร็ว
+        s.unacked += 1;
+        let smooth = s.early.is_empty() && s.rcv_nxt != before && flags & FLAG_FIN == 0 && s.unacked < 2;
         if s.fin_received && s.fin_acked {
             s.state = TcpState::Closed;
             s.closed_at = t;
         }
-        if should_ack {
+        if !should_ack {
+            s.unacked = s.unacked.saturating_sub(1);
+        }
+        if resend {
+            self.resend_first(index);
+        }
+        if should_ack && !smooth {
             self.send_ack(index); // ตอบรับเสมอ (ถ้ามาข้ามลำดับ ACK เดิมซ้ำ = บอกว่ายังรอก้อนเก่าอยู่)
         }
     }
@@ -973,10 +1156,26 @@ impl Stack {
                         }
                     }
                 }
-                TcpState::Established => self.transmit(index, t),
+                TcpState::Established => {
+                    self.transmit(index, t);
+                    if self.sockets[index].unacked > 0 {
+                        self.send_ack(index);
+                    }
+                }
                 TcpState::Closed => {}
             }
             index += 1;
+        }
+    }
+
+    // ก้อนแรกที่ฝั่งโน้นยังไม่ได้รับ ส่งซ้ำก้อนเดียว (ที่เหลืออาจถึงแล้ว)
+    fn resend_first(&mut self, index: usize) {
+        let s = &self.sockets[index];
+        let sent = (s.snd_nxt.wrapping_sub(s.snd_una) as usize).min(s.tx.len());
+        let chunk = Vec::from(&s.tx.all()[..sent.min(s.peer_mss)]);
+        if !chunk.is_empty() {
+            let seq = s.snd_una;
+            self.send_segment(index, FLAG_ACK | FLAG_PSH, seq, &chunk);
         }
     }
 
@@ -993,6 +1192,9 @@ impl Stack {
             }
             // หมดเวลารอ ACK: ย้อนกลับไปส่งใหม่ตั้งแต่ไบต์แรกที่ยังไม่ได้ตอบรับ (go-back-N)
             s.retries += 1;
+            s.calm = (in_flight / 2).max(2 * s.peer_mss);
+            s.flight = 2 * s.peer_mss;
+            (s.recover, s.repeats) = (None, 0);
             s.snd_nxt = s.snd_una;
             s.fin_sent = false;
             if s.retries == 3 {
@@ -1004,7 +1206,7 @@ impl Stack {
         loop {
             let s = &self.sockets[index];
             let sent = (s.snd_nxt.wrapping_sub(s.snd_una) as usize).min(s.tx.len());
-            let window = (s.peer_window as usize).max(1);
+            let window = (s.peer_window as usize).min(s.flight).max(1);
             let room = window.saturating_sub(sent);
             let available = s.tx.len() - sent;
             if available == 0 || room == 0 {
@@ -1012,7 +1214,7 @@ impl Stack {
             }
             let n = available.min(s.peer_mss).min(room);
             let seq = s.snd_nxt;
-            let chunk: Vec<u8> = Vec::from(&s.tx[sent..sent + n]);
+            let chunk: Vec<u8> = Vec::from(&s.tx.all()[sent..sent + n]);
             if !self.send_segment(index, FLAG_ACK | FLAG_PSH, seq, &chunk) {
                 break; // ยังไม่รู้ MAC (รอ ARP) ไว้รอบหน้า
             }
@@ -1053,23 +1255,37 @@ fn retransmit_delay(retries: u32) -> u64 {
     (50u64 << retries.min(4)).min(800)
 }
 
-fn parse_mss(options: &[u8]) -> Option<usize> {
-    let mut i = 0;
-    while i < options.len() {
-        match options[i] {
-            0 => break,       // จบรายการ
-            1 => i += 1,      // ช่องว่าง
-            2 if i + 3 < options.len() => return Some(be16(options, i + 2) as usize),
-            _ => {
-                let len = *options.get(i + 1)? as usize;
-                if len < 2 {
-                    break;
+impl Tcp {
+    // ตัวเลือกในก้อน SYN ของฝั่งโน้น: ก้อนใหญ่สุด (2), คูณหน้าต่าง (3), รับ SACK ได้ (4)
+    fn agree(&mut self, options: &[u8], most: usize) {
+        self.peer_mss = 536;
+        let mut i = 0;
+        while i < options.len() {
+            match options[i] {
+                0 => break,  // จบรายการ
+                1 => i += 1, // ช่องว่าง
+                kind => {
+                    let len = options.get(i + 1).map_or(0, |&n| n as usize);
+                    let Some(body) = options.get(i + 2..i + len).filter(|_| len >= 2) else { break };
+                    match (kind, body) {
+                        (2, [a, b]) => self.peer_mss = u16::from_be_bytes([*a, *b]) as usize,
+                        (3, [n]) => self.scale = Some((*n).min(14)),
+                        (4, []) => self.selective = true,
+                        _ => {}
+                    }
+                    i += len;
                 }
-                i += len;
             }
         }
+        self.peer_mss = self.peer_mss.clamp(64, most);
+        self.flight = 10 * self.peer_mss;
     }
-    None
+
+    // โปรแกรมหยิบข้อมูลไปแล้ว: หน้าต่างกว้างขึ้นพอที่ฝั่งโน้นควรรู้ไหม
+    fn should_widen(&self) -> bool {
+        let room = RX_WINDOW - self.rx.len().min(RX_WINDOW);
+        self.state == TcpState::Established && room >= self.advertised + if self.advertised < 4 * MSS { 2 * MSS } else { RX_WINDOW / 4 }
+    }
 }
 
 // หัวเทียม: IPv4 ยาว 12 ไบต์, IPv6 ยาว 40 ไบต์
@@ -1106,7 +1322,8 @@ fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
 }
 
 // รับเฟรมที่ค้างอยู่ทั้งหมด แล้วดูแล TCP (ส่งต่อ/ส่งซ้ำ) เรียกบ่อย ๆ ได้
-pub fn poll() {
+// คืน true = มีของเข้ามา
+pub fn poll() -> bool {
     let busy = with_stack(|stack| {
         let mut busy = false;
         let mut buffer = [0u8; 1518];
@@ -1128,6 +1345,23 @@ pub fn poll() {
     });
     if busy == Some(true) {
         tasks::ring(tasks::NET); // โปรแกรมที่รอ socket อยู่มาดูได้แล้ว
+    }
+    busy == Some(true)
+}
+
+// กำลังมีของไหลเข้า: ดูการ์ดถี่ ๆ แทนที่จะหลับไป 10 ms ต่อรอบ (ช่องพักในการ์ดเต็มก่อน = ของหาย)
+// เงียบไป 2 ms ก็เลิก ตอนไม่มีอะไรจึงไม่กิน CPU
+fn poll_while_busy() {
+    let mut quiet = 0;
+    let end = now() + 5;
+    while quiet < 20 && now() < end {
+        if poll() {
+            quiet = 0;
+        } else {
+            quiet += 1;
+            crate::usb::delay_us(100);
+        }
+        tasks::relax(); // คนอื่นที่พร้อมทำงานได้ CPU ก่อน
     }
 }
 
@@ -1192,7 +1426,7 @@ pub fn run() -> String {
     let mut next_dhcp = 0; // มีแต่ IPv6: ลองขอ IPv4 ใหม่เมื่อไร
     loop {
         // เช็กสาย + ปุ่ม Connect/Disconnect ทุกรอบ (สถานะเปลี่ยนได้ตลอดเวลา)
-        let (link, wifi, changed) = with_stack(|s| {
+        let (link, wifi, changed, both) = with_stack(|s| {
             // สายแลนมาก่อนเสมอ ไม่ได้เสียบค่อยใช้ Wi-Fi
             let up = |n: &Option<Nic>| n.as_ref().is_some_and(|n| n.link_up());
             let changed = up(&s.spare) && (matches!(s.nic, Nic::Wifi) || !s.nic.link_up());
@@ -1202,16 +1436,16 @@ pub fn run() -> String {
             }
             s.mac = s.nic.mac(); // MAC ของการ์ด Wi-Fi รู้หลังเปิดการ์ด
             s.link = s.nic.link_up();
-            (s.link, matches!(s.nic, Nic::Wifi), changed)
+            (s.link, matches!(s.nic, Nic::Wifi), changed, matches!(s.spare, Some(Nic::Wifi)))
         })
-        .unwrap_or((false, false, false));
+        .unwrap_or((false, false, false, false));
         if changed && status() == Status::Ready {
             forget_address();
             set_status(Status::NoAddress);
         }
         let wanted = enabled();
         if !wanted || !link {
-            let new = if !wanted { Status::Disabled } else if wifi { Status::NoWifi } else { Status::NoCable };
+            let new = if !wanted { Status::Disabled } else if wifi || both { Status::NoWifi } else { Status::NoCable }; // โน้ตบุ๊กที่ไม่ได้เสียบสาย: เรื่องที่ผู้ใช้สนใจคือ Wi-Fi
             let old = status();
             if old != new {
                 if old == Status::Ready {
@@ -1262,7 +1496,9 @@ pub fn run() -> String {
                 event(alloc::format!("Connected - IP address {}", ip));
             }
         }
-        poll();
+        if poll() {
+            poll_while_busy();
+        }
         tasks::sleep(1);
     }
 }
@@ -1746,11 +1982,11 @@ impl TcpStream {
             }
             let n = k.rx.len().min(most);
             if peek {
-                return Some(Ok(Vec::from(&k.rx[..n])));
+                return Some(Ok(Vec::from(&k.rx.all()[..n])));
             }
-            let data: Vec<u8> = k.rx.drain(..n).collect();
+            let data = k.rx.take(n);
             // หน้าต่างรับเคยแคบ ตอนนี้ว่างพอสมควรแล้ว → บอกฝั่งโน้นว่าส่งต่อได้
-            if k.advertised < 4 * MSS && RX_WINDOW - k.rx.len() >= k.advertised + 2 * MSS && k.state == TcpState::Established {
+            if k.should_widen() {
                 s.send_ack(index);
             }
             Some(Ok(data))
@@ -1773,7 +2009,7 @@ impl TcpStream {
             if n == 0 && !data.is_empty() {
                 return None;
             }
-            k.tx.extend_from_slice(&data[..n]);
+            k.tx.push(&data[..n]);
             s.transmit(index, now());
             Some(Ok(n))
         })
@@ -1807,7 +2043,7 @@ impl TcpStream {
                     return None;
                 }
                 let n = room.min(data.len());
-                sock.tx.extend_from_slice(&data[..n]);
+                sock.tx.push(&data[..n]);
                 s.transmit(index, now());
                 Some(Ok(n))
             });
@@ -1828,10 +2064,10 @@ impl TcpStream {
             let sock = &mut s.sockets[index];
             if !sock.rx.is_empty() {
                 let n = sock.rx.len();
-                out.extend_from_slice(&sock.rx);
-                sock.rx.clear();
+                out.extend_from_slice(sock.rx.all());
+                sock.rx.skip(n);
                 // หน้าต่างรับเคยแคบ ตอนนี้ว่างแล้ว → บอกฝั่งโน้นว่าส่งต่อได้ (window update)
-                if sock.advertised < 4 * MSS && sock.state == TcpState::Established {
+                if sock.should_widen() {
                     s.send_ack(index);
                 }
                 return Some(Ok(n));

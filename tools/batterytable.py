@@ -5,6 +5,7 @@ usage: python tools/batterytable.py OUT drain|charge|full|low|ec
   charge  starts at 60 %, gains 1 % every 2 seconds, plugged in
   full    100 %, plugged in
   low     6 %, on battery
+  add SHUT OPEN (seconds since the start) for a lid that closes and opens again
   ec      reads its numbers from an embedded controller, like a real laptop (only for amltest)
 Written by hand as AML bytes: there is no ACPI compiler on this PC.
 """
@@ -91,6 +92,11 @@ else:
             + method(b"_BIF", ret(b"PBIF"))
             + method(b"_BST", level + store(L0, index(b"PBST", 2)) + store(num(1 if not plugged else 0 if kind == "full" else 2), index(b"PBST", 0))
                 + store(num(0 if kind == "full" else 1500), index(b"PBST", 1)) + ret(b"PBST"))))
+
+if len(sys.argv) > 4:
+    shut, open_ = int(sys.argv[3]), int(sys.argv[4])
+    body += device(b"LID0", name(b"_HID", eisa("PNP0C0D")) + method(b"_LID", div(TIMER, num(10_000_000), L0)
+        + iff(less(L0, num(shut)), ret(num(1))) + iff(less(L0, num(open_)), ret(num(0))) + ret(num(1))))
 
 aml = pack(b"\x10", b"\\_SB_" + body)
 head = b"SSDT" + struct.pack("<IBB", 36 + len(aml), 2, 0) + b"DUCKY " + b"BATTERY " + struct.pack("<I", 1) + b"DUCK" + struct.pack("<I", 1)

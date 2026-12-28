@@ -113,6 +113,7 @@ struct Slot {
     stack: *mut u8, // หน้าล่างสุดของ stack (ขอจาก heap) null = ไม่มี/คืนแล้ว
     stack_size: usize,
     killable: bool, // งานของผู้ใช้ สั่งหยุดได้ (งานระบบสั่งไม่ได้)
+    outside: bool,  // ถูกขัดตอนอยู่ใน ring 3: ไม่ได้ถือกุญแจของเคอร์เนล แช่ไว้ได้ตอนพักเครื่อง
     stop: bool,     // มีคนขอให้หยุด งานต้องเช็กเองแล้วจบ (หยุดกะทันหันอาจทิ้งล็อกค้าง)
     detached: bool, // ไม่มีใครรอผล จบแล้วล้างช่องทิ้งได้เลย
     caged: bool,    // โปรแกรม Linux ที่อยู่ในกรง (linux_cage.rs): ทุก system call ต้องผ่านด่านก่อน
@@ -155,6 +156,7 @@ impl Slot {
         stack: core::ptr::null_mut(),
         stack_size: 0,
         killable: false,
+        outside: false,
         stop: false,
         detached: false,
         cpu_ticks: 0,
@@ -519,7 +521,7 @@ impl Scheduler {
 // งานที่ทำเมื่อไม่มีใครพร้อม: หลับรอ interrupt ไปเรื่อย ๆ
 extern "C" fn idle_entry() -> ! {
     loop {
-        unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
+        crate::rest::idle(cpu_id()); // ช่องงานว่างเป็นของคอร์ละช่อง: ย้ายคอร์ไม่ได้
     }
 }
 
@@ -1717,6 +1719,7 @@ fn schedule(s: &mut Scheduler, cpu: usize, frame: &mut InterruptFrame, fx: *mut 
         ENDED.fetch_add(1, Ordering::AcqRel);
     }
 
+    s.slots[me].outside = frame.cs & 3 == 3;
     if event == Event::Timer {
         // คิดเวลา CPU ให้งานที่โดนขัด (วิธีสุ่มดูแบบนี้ Linux รุ่นแรก ๆ ก็ใช้) แต่ละคอร์คิดของตัวเอง
         s.slots[me].cpu_ticks += 1;
@@ -1770,13 +1773,14 @@ fn schedule(s: &mut Scheduler, cpu: usize, frame: &mut InterruptFrame, fx: *mut 
 // desktop ทำบนคอร์แรกเท่านั้น และได้ก่อนเสมอเมื่อพร้อม
 fn pick(s: &mut Scheduler, cpu: usize, event: Event) -> usize {
     let me = s.cores[cpu].current;
-    let still = s.slots[me].state == State::Ready; // ยังมีงานทำอยู่ ไม่ได้หลับหรือจบ
+    let resting = crate::rest::asleep();
+    let still = s.slots[me].state == State::Ready && !(resting && s.slots[me].outside); // ยังมีงานทำอยู่ ไม่ได้หลับหรือจบ
     let desktop_ready = cpu == 0 && s.slots[DESKTOP].state == State::Ready;
     if desktop_ready && me != DESKTOP {
         return DESKTOP;
     }
     // ไม่เลือกตัวเองซ้ำ: ถ้ามันยก CPU เพราะรอกุญแจ เจ้าของกุญแจต้องได้ทำต่อ
-    if let Some(i) = (1..s.top).find(|&i| i != me && s.slots[i].realtime && s.slots[i].state == State::Ready && !s.slots[i].on_core) {
+    if let Some(i) = (1..s.top).find(|&i| i != me && s.slots[i].realtime && s.slots[i].state == State::Ready && !s.slots[i].on_core && !(resting && s.slots[i].outside)) {
         return i;
     }
     if event == Event::Yield && still {
@@ -1785,7 +1789,7 @@ fn pick(s: &mut Scheduler, cpu: usize, event: Event) -> usize {
     let mut best = None;
     for i in 1..s.top {
         // on_core: คอร์อื่นทำอยู่ (ถ้าเป็นงานของเราเอง ทำต่อได้)
-        if s.slots[i].state == State::Ready && (!s.slots[i].on_core || i == me) {
+        if s.slots[i].state == State::Ready && (!s.slots[i].on_core || i == me) && !(resting && s.slots[i].outside) {
             let used = s.used(i);
             if best.is_none_or(|(least, _)| used < least) {
                 best = Some((used, i));
@@ -1809,7 +1813,8 @@ fn pick(s: &mut Scheduler, cpu: usize, event: Event) -> usize {
 // รู้ว่าใครถือก็ให้คนนั้น ไม่รู้ก็วนทีละช่องจนครบทุกงาน (round robin)
 fn take_turn(s: &mut Scheduler, cpu: usize) -> usize {
     let me = s.cores[cpu].current;
-    let ready = |t: &Slot| t.state == State::Ready && !t.on_core;
+    let resting = crate::rest::asleep();
+    let ready = |t: &Slot| t.state == State::Ready && !t.on_core && !(resting && t.outside);
     let owner = core::mem::replace(&mut s.slots[me].waits_for, 0);
     if owner != 0 {
         if let Some(i) = (1..s.top).find(|&i| i != me && window(s.slots[i].stack as u64) == owner && ready(&s.slots[i])) {

@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 const SIZES: [usize; 5] = [18, 28, 44, 56, 88]; // ตัวสุดท้ายเป็นต้นแบบของไอคอนที่กำลังขยายใน Dock
 const EACH: usize = (18 * 18 + 28 * 28 + 44 * 44 + 56 * 56 + 88 * 88) * 4;
-const COUNT: usize = Icon::LineLock as usize + 1; // LineLock = ตัวสุดท้ายใน enum
+const COUNT: usize = Icon::LineEye as usize + 1; // LineEye = ตัวสุดท้ายใน enum
 const FIRST: u32 = 0xE800; // ไอคอนภาพแทนด้วยตัวอักษรช่วงนี้ (ช่วง "ใช้ส่วนตัว" ของ Unicode) ส่งผ่าน (Rgb, char) เดิมได้เลย
 
 // ลำดับต้องตรงกับ tools/art/icons.html
@@ -33,7 +33,10 @@ pub enum Icon {
     // ไอคอนเส้นของหน้าตา Ducky: ใช้แค่รูปร่าง สีบอกตอนวาด (draw_tinted)
     LineWifi, LineNetwork, LineBluetooth, LineSound, LineDisplay, LineBattery, LinePalette, LineKeyboard, LineDisk, LineUser,
     LineInfo, LineHome, LineDoc, LineDown, LinePicture, LineTrash, LineChip, LineRam, LineLaptop,
-    LineMusic, LineVideo, LineFolder, LineUsb, LineClock, LineLock,
+    LineMusic, LineVideo, LineFolder, LineUsb, LineClock, LineLock, LineUp,
+    // แฟ้มสีส้มของหน้าตา Ducky: ไม่ต้องเรียกเอง ขอ Files/Folder แล้วได้ตัวนี้เมื่อใช้หน้าตานั้น (picture)
+    FilesDuck, FolderDuck,
+    LineEye,
 }
 
 impl Icon {
@@ -152,7 +155,15 @@ pub fn average(icon: Icon, x: usize, y: usize, side: usize) -> Option<(u8, u8, u
 }
 
 fn picture(letter: char, which: usize) -> Option<&'static [u8]> {
-    let index = (letter as u32).wrapping_sub(FIRST) as usize;
+    let mut index = (letter as u32).wrapping_sub(FIRST) as usize;
+    if crate::theme::duck() {
+        // แฟ้มสีเดียวกับธีม
+        index = match index {
+            i if i == Icon::Files as usize => Icon::FilesDuck as usize,
+            i if i == Icon::Folder as usize => Icon::FolderDuck as usize,
+            i => i,
+        };
+    }
     let data = ICONS.load(Ordering::Acquire);
     if index >= COUNT || data.is_null() {
         return None;
@@ -197,41 +208,43 @@ pub fn program(name: &str) -> Option<u16> {
     })
 }
 
+// ย่อ/ขยายรูปให้พอดีกลางกรอบ side x side แล้วคูณความทึบไว้ก่อน (แบบที่ draw_rgba ต้องการ)
+pub fn fit_square(image: &crate::image::Image, side: usize) -> Vec<u8> {
+    let mut out = alloc::vec![0u8; side * side * 4];
+    let (w, h) = (image.width, image.height);
+    let most = w.max(h);
+    for y in 0..side {
+        for x in 0..side {
+            // เฉลี่ยทุกจุดของภาพเดิมที่ตกในช่องนี้ ถ่วงด้วยความทึบ
+            let range = |v: usize, inset: usize| (v * most / side, ((v + 1) * most / side).max(v * most / side + 1), inset);
+            let ((x0, x1, dx), (y0, y1, dy)) = (range(x, (most - w) / 2), range(y, (most - h) / 2));
+            let (mut sum, mut n) = ([0u32; 4], 0);
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    n += 1;
+                    let (Some(px), Some(py)) = (sx.checked_sub(dx).filter(|v| *v < w), sy.checked_sub(dy).filter(|v| *v < h)) else { continue };
+                    let p = image.pixels[py * w + px];
+                    let a = 255 - (p >> 24); // image.rs เก็บความใส (0 = ทึบ)
+                    for (s, v) in sum.iter_mut().zip([p & 255, p >> 8 & 255, p >> 16 & 255]) {
+                        *s += v * a / 255;
+                    }
+                    sum[3] += a;
+                }
+            }
+            let at = (y * side + x) * 4;
+            for (o, s) in out[at..at + 4].iter_mut().zip(sum) {
+                *o = (s / n) as u8;
+            }
+        }
+    }
+    out
+}
+
 // โปรแกรมที่ติดตั้งอยู่ (linux_apps.rs): ใส่ไอคอนจริงและคำสั่งเปิดให้ชื่อนี้
 pub fn adopt(name: &str, picture: Option<crate::image::Image>, command: &str) -> Option<u16> {
     let index = program(name)?;
-    let pictures = picture.map(|image| {
-        // พอดีกรอบ 88 จุด กลางกรอบ แล้วคูณความทึบไว้ก่อน (แบบที่ draw_rgba ต้องการ)
-        const BIG: usize = 88;
-        let mut out = alloc::vec![0u8; BIG * BIG * 4];
-        let (w, h) = (image.width, image.height);
-        let most = w.max(h);
-        for y in 0..BIG {
-            for x in 0..BIG {
-                // เฉลี่ยทุกจุดของภาพเดิมที่ตกในช่องนี้ ถ่วงด้วยความทึบ
-                let range = |v: usize, inset: usize| (v * most / BIG, ((v + 1) * most / BIG).max(v * most / BIG + 1), inset);
-                let ((x0, x1, dx), (y0, y1, dy)) = (range(x, (most - w) / 2), range(y, (most - h) / 2));
-                let (mut sum, mut n) = ([0u32; 4], 0);
-                for sy in y0..y1 {
-                    for sx in x0..x1 {
-                        n += 1;
-                        let (Some(px), Some(py)) = (sx.checked_sub(dx).filter(|v| *v < w), sy.checked_sub(dy).filter(|v| *v < h)) else { continue };
-                        let p = image.pixels[py * w + px];
-                        let a = 255 - (p >> 24); // image.rs เก็บความใส (0 = ทึบ)
-                        for (s, v) in sum.iter_mut().zip([p & 255, p >> 8 & 255, p >> 16 & 255]) {
-                            *s += v * a / 255;
-                        }
-                        sum[3] += a;
-                    }
-                }
-                let at = (y * BIG + x) * 4;
-                for (o, s) in out[at..at + 4].iter_mut().zip(sum) {
-                    *o = (s / n) as u8;
-                }
-            }
-        }
-        sizes(BIG, out)
-    });
+    const BIG: usize = 88;
+    let pictures = picture.map(|image| sizes(BIG, fit_square(&image, BIG)));
     let mut known = PROGRAMS.lock();
     let p = known.get_mut(index as usize)?;
     if let Some(pictures) = pictures.filter(|new| new.first().map(|n| n.1) != p.pictures.first().map(|o| o.1)) {

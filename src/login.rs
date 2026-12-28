@@ -6,6 +6,10 @@
 // - ตรวจรหัสผ่านช้าโดยตั้งใจ (~0.1 วินาที หรือหลายวินาทีบน CPU จำลอง) จึงทำในงานเบื้องหลัง "login"
 //   แล้ว desktop ถามผลเป็นระยะ (update) หน้าจอไม่ค้างระหว่างรอ
 // - ผิดแล้วต้องรอ 1 วินาทีก่อนลองใหม่ กันคนไล่เดารหัส
+// - หน้าปก (แบบ Windows, ผู้ใช้ขอ 2026-12-28): เห็นแค่เวลากับวันที่ก่อน ปัดขึ้น คลิก หมุนล้อ หรือกดแป้นไหนก็ได้
+//   = ทั้งหน้าเลื่อนขึ้น แล้วแผ่นใส่รหัสตามขึ้นมาจากข้างล่าง (`slide` 0 = หน้าปก, FULL = แผ่นรหัส)
+// - แผ่นรหัส (ตามภาพที่ผู้ใช้ส่งมา 2026-12-28): พื้นหลังเบลอ (blur.rs) รูปวงกลม ชื่อ ช่องแบบกระจก กดปุ่มตาค้าง = เห็นรหัส
+//   ตัวอักษรที่กดบนหน้าปกลงช่องรหัสเลย คนที่พิมพ์รหัสทันทีจึงไม่เสียตัวแรก | ทิ้งไว้ 30 วินาที = กลับหน้าปกและลบที่พิมพ์ค้าง
 
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
 use crate::keyboard::{self, Key};
@@ -26,9 +30,13 @@ const FIELD: Tone = Tone(Rgb(20, 22, 30), Rgb(20, 22, 30)).duck(Rgb(24, 20, 16),
 const INK: Tone = Tone(Rgb(232, 232, 238), Rgb(232, 232, 238)).duck(Rgb(245, 236, 224), Rgb(60, 42, 26));
 const ACCENT: Tone = crate::theme::ACCENT;
 const ERROR: Tone = Tone(Rgb(255, 150, 140), Rgb(255, 150, 140)).duck(Rgb(255, 150, 140), Rgb(200, 40, 30));
-const AVATAR: Tone = Tone(Rgb(240, 120, 60), Rgb(240, 120, 60)).duck(Rgb(240, 112, 10), Rgb(240, 112, 10));
 const WHITE: Rgb = Rgb(255, 255, 255);
+const AVATAR_SIZE: i32 = 140;
+const SOFT_WHITE: Rgb = Rgb(236, 234, 232);
 const RETRY_TICKS: u64 = 100;
+const FULL: i32 = 1024; // slide เลื่อนสุดแล้ว
+const IDLE_TICKS: u64 = 3000; // ทิ้งแผ่นรหัสไว้นานเท่านี้ = กลับหน้าปก
+const TAP: i32 = 6; // เมาส์ขยับไม่เกินนี้ (จุด) = คลิก ไม่ใช่ปัด
 
 type Answer = Arc<SpinLock<Option<Result<User, String>>>>;
 
@@ -43,7 +51,16 @@ pub struct Login {
     message: String,
     waiting: Option<Answer>,
     retry_at: u64,
+    slide: i32,           // หน้าปกเลื่อนขึ้นไปแค่ไหนแล้ว (0 ถึง FULL)
+    open: bool,           // กำลังไปทางไหน: true = แผ่นรหัส, false = หน้าปก
+    reveal: bool,         // กำลังกดปุ่มตาค้างไว้
+    pull: Option<(i32, i32)>, // กำลังปัด: (y ที่เริ่มกด, ขยับไกลสุดกี่จุด)
+    used: u64,            // แตะแป้น/เมาส์ครั้งล่าสุด
     away: bool, // แค่ล็อกหน้าจอ: หน้าต่างของคนนี้ยังเปิดอยู่ข้างหลัง คนอื่นเข้าไม่ได้
+}
+
+fn cover_ink(bright: bool) -> Rgb {
+    if bright { Rgb(92, 56, 20) } else { WHITE }
 }
 
 impl Login {
@@ -61,6 +78,12 @@ impl Login {
             message: String::new(),
             waiting: None,
             retry_at: 0,
+            // หน้าสร้างบัญชีกับหน้ารหัสดิสก์ไม่มีหน้าปก
+            slide: if locked || setup { FULL } else { 0 },
+            open: locked || setup,
+            reveal: false,
+            pull: None,
+            used: crate::pic::ticks(),
             away: false,
         }
     }
@@ -82,11 +105,75 @@ impl Login {
         self.chosen = self.users.iter().position(|u| u.name == name).unwrap_or(0);
     }
 
+    fn has_cover(&self) -> bool {
+        !self.setup && !self.locked
+    }
+
+    // ---------- หน้าปก ----------
+
+    // กำลังเลื่อนอยู่ไหม
+    pub fn moving(&self) -> bool {
+        self.pull.is_some() || self.slide != if self.open { FULL } else { 0 }
+    }
+
+    // เวลาเดินไป ticks: เลื่อนเข้าหาปลายทาง เร็วตอนต้นแล้วค่อย ๆ ช้าลง คืน true = ภาพเปลี่ยน
+    pub fn step(&mut self, ticks: i32, smooth: bool) -> bool {
+        let goal = if self.open { FULL } else { 0 };
+        if self.pull.is_some() || self.slide == goal || ticks <= 0 {
+            return false;
+        }
+        for _ in 0..if smooth { ticks } else { 0 } {
+            let left = goal - self.slide;
+            self.slide += left / 8 + left.signum(); // signum = -1, 0 หรือ 1: ก้าวสุดท้ายจึงไปถึงเสมอ
+        }
+        if !smooth {
+            self.slide = goal;
+        }
+        true
+    }
+
+    pub fn lift(&mut self) {
+        self.used = crate::pic::ticks();
+        self.open = true;
+    }
+
+    // ปุ่มซ้ายของเมาส์: down = กดอยู่, was = เมื่อกี้กดอยู่ไหม คืน true = ต้องวาดใหม่
+    pub fn pointer(&mut self, x: i32, y: i32, down: bool, was: bool, (w, h): (i32, i32)) -> bool {
+        self.used = crate::pic::ticks();
+        if self.reveal && !down {
+            self.reveal = false;
+            return true;
+        }
+        match self.pull {
+            None if down && !was && !self.open => self.pull = Some((y, 0)),
+            None if down && !was => {
+                self.click(x, y, w, h);
+                return true;
+            }
+            Some((from, far)) if down => {
+                self.pull = Some((from, far.max((from - y).abs())));
+                let slide = ((from - y) * FULL / h.max(1)).clamp(0, FULL);
+                return core::mem::replace(&mut self.slide, slide) != slide;
+            }
+            Some((_, far)) => {
+                // ปล่อยมือ: ปัดขึ้นไปพอ หรือแค่คลิก = เปิด, ไม่พอ = เด้งกลับ
+                self.pull = None;
+                self.open = far <= TAP || self.slide > FULL / 10;
+            }
+            None => {}
+        }
+        false
+    }
+
+    // แผ่นสร้างบัญชี หรือพื้นที่ของรูป ชื่อ และช่องรหัส (ไม่มีแผ่นให้เห็น)
     fn panel(&self, w: i32, h: i32) -> Rect {
-        let (pw, ph) = if self.setup { (420, 400) } else { (380, 300) };
-        // Ducky: นาฬิกาตัวใหญ่อยู่ข้างบน แผ่นจึงเลื่อนลง (หน้าสร้างบัญชีสูงกว่า ไม่มีนาฬิกา)
-        let down = if duck() && !self.setup { 110.min((h - ph) / 2 - 20).max(0) } else { 0 };
-        Rect::new((w - pw) / 2, (h - ph) / 2 + down, pw, ph)
+        let (pw, ph) = if self.setup { (420, 400) } else { (320, 320) };
+        Rect::new((w - pw) / 2, (h - ph) / 2, pw, ph)
+    }
+
+    // ปุ่มตาในช่องรหัส
+    fn eye(&self, field: Rect) -> Rect {
+        Rect::new(field.right() - 40, field.y, 40, field.h)
     }
 
     // ช่องกรอกที่แสดง: (ลำดับใน fields, ป้าย, กรอบ)
@@ -95,7 +182,7 @@ impl Login {
         if self.setup {
             alloc::vec![(0, "User name", field(112)), (1, "Password", field(182)), (2, "Password again", field(252))]
         } else {
-            alloc::vec![(1, if self.locked { "Disk password" } else { "Password" }, field(174))]
+            alloc::vec![(1, if self.locked { "Disk password" } else { "Password" }, Rect::new(p.x, p.y + 218, p.w, 40))]
         }
     }
 
@@ -105,13 +192,23 @@ impl Login {
 
     // ลูกศรเปลี่ยนบัญชีข้างรูป (มีเมื่อมีหลายบัญชี)
     fn arrows(&self, p: Rect) -> [Rect; 2] {
-        let y = p.y + 52;
-        [Rect::new(p.x + p.w / 2 - 90, y, 32, 32), Rect::new(p.x + p.w / 2 + 58, y, 32, 32)]
+        let y = p.y + AVATAR_SIZE / 2 - 18;
+        [Rect::new(p.x, y, 36, 36), Rect::new(p.right() - 36, y, 36, 36)]
     }
 
     pub fn key(&mut self, key: Key) {
+        self.used = crate::pic::ticks();
+        self.reveal = false;
         if self.waiting.is_some() {
             return;
+        }
+        if !self.open {
+            self.pull = None;
+            self.open = true;
+            // ตัวอักษรไปต่อที่ช่องรหัส แป้นอื่น (Enter, Space, ลูกศร) แค่เปิดหน้าปก
+            if !matches!(key, Key::Char(c) if !c.is_control() && c != ' ') {
+                return;
+            }
         }
         match key {
             Key::Char('\n') if self.setup && self.focus < 2 => self.focus += 1,
@@ -120,6 +217,7 @@ impl Login {
             Key::Up if self.setup => self.focus = (self.focus + 2) % 3,
             Key::Left | Key::Up => self.switch(-1),
             Key::Right | Key::Down | Key::Char('\t') => self.switch(1),
+            Key::Escape if self.has_cover() && self.fields[1].is_empty() => self.close(),
             Key::Escape => self.fields[self.focus].clear(),
             Key::Char('\u{8}') => {
                 self.fields[self.focus].pop();
@@ -135,6 +233,13 @@ impl Login {
         }
     }
 
+    // กลับไปหน้าปก
+    fn close(&mut self) {
+        self.fields[1].clear();
+        self.message.clear();
+        self.open = false;
+    }
+
     fn switch(&mut self, step: i32) {
         if !self.locked && !self.setup && self.users.len() > 1 {
             let n = self.users.len() as i32;
@@ -144,14 +249,15 @@ impl Login {
         }
     }
 
-    pub fn click(&mut self, x: i32, y: i32, w: i32, h: i32) {
+    fn click(&mut self, x: i32, y: i32, w: i32, h: i32) {
         if self.waiting.is_some() {
             return;
         }
         let p = self.panel(w, h);
         if let Some((i, ..)) = self.boxes(p).into_iter().find(|(_, _, r)| r.contains(x, y)) {
             self.focus = i;
-        } else if self.button(p).contains(x, y) {
+            self.reveal = !self.setup && self.eye(self.boxes(p)[0].2).contains(x, y);
+        } else if self.setup && self.button(p).contains(x, y) {
             self.submit();
         } else if self.arrows(p)[0].contains(x, y) {
             self.switch(-1);
@@ -220,7 +326,12 @@ impl Login {
 
     // เรียกเป็นระยะ: (ต้องวาดใหม่ไหม, ผู้ใช้ที่ล็อกอินสำเร็จ)
     pub fn update(&mut self) -> (bool, Option<User>) {
-        let Some(answer) = &self.waiting else { return (false, None) };
+        let Some(answer) = &self.waiting else {
+            if self.open && self.has_cover() && crate::pic::ticks() > self.used + IDLE_TICKS {
+                self.close();
+            }
+            return (false, None);
+        };
         let Some(result) = answer.lock().take() else { return (false, None) };
         self.waiting = None;
         match result {
@@ -232,20 +343,23 @@ impl Login {
             Err(why) => {
                 self.message = why;
                 self.focus = if self.setup { 0 } else { 1 };
-                self.retry_at = crate::pic::ticks() + RETRY_TICKS;
+                self.used = crate::pic::ticks();
+                self.retry_at = self.used + RETRY_TICKS;
                 (true, None)
             }
         }
     }
 
-    // เวลาและวันที่เหนือแผ่น
-    fn draw_time(&self, c: &mut Canvas, w: i32, p: Rect, clock: Option<DateTime>) {
-        let Some(t) = clock.filter(|_| !self.setup) else { return };
-        let top = p.y - crate::art::DIGIT_H - 78;
-        if top < 10 {
-            return; // จอเตี้ยเกินไป
+    // เวลาและวันที่ (top = ขอบบนของตัวเลข) ตัวหนังสือสีเข้มบนพื้นหลังสว่าง สีขาวมีเงาบนพื้นหลังอื่น
+    fn draw_time(&self, c: &mut Canvas, w: i32, top: i32, clock: Option<DateTime>, bright: bool) {
+        let Some(t) = clock else { return };
+        if !bright {
+            self.draw_time_in(c, w, top + 2, t, Rgb(20, 24, 32));
         }
-        let ink = Rgb(92, 56, 20); // บนพื้นหลังส้มเสมอ ไม่ว่าธีมไหน
+        self.draw_time_in(c, w, top, t, cover_ink(bright));
+    }
+
+    fn draw_time_in(&self, c: &mut Canvas, w: i32, top: i32, t: DateTime, ink: Rgb) {
         crate::art::draw_clock(c, w / 2, top, &alloc::format!("{:02}:{:02}", t.hour, t.minute), ink);
         const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
         const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -253,11 +367,116 @@ impl Login {
         c.draw_text_scaled((w - crate::gfx::text_width_big(&date)) / 2, top + crate::art::DIGIT_H + 16, &date, ink, 2);
     }
 
-    pub fn draw(&self, c: &mut Canvas, w: i32, h: i32, clock: Option<DateTime>) {
-        let p = self.panel(w, h);
-        if duck() {
-            self.draw_time(c, w, p, clock);
+    // หน้าปก เลื่อนขึ้นไปแล้ว up จุด
+    fn draw_cover(&self, c: &mut Canvas, w: i32, h: i32, up: i32, clock: Option<DateTime>, bright: bool) {
+        use crate::art::{draw_tinted, Icon};
+        let ink = cover_ink(bright);
+        let top = h / 5 - up;
+        if self.away {
+            draw_tinted(c, w / 2 - 14, top - 52, 28, Icon::LineLock, ink);
         }
+        self.draw_time(c, w, top, clock, bright);
+        let hint = "Swipe up or press any key";
+        let y = h - 64 - up;
+        draw_tinted(c, w / 2 - 14, y - 34, 28, Icon::LineUp, ink);
+        if !bright {
+            c.draw_text((w - text_width(hint)) / 2, y + 1, hint, Rgb(20, 24, 32));
+        }
+        c.draw_text((w - text_width(hint)) / 2, y, hint, ink);
+    }
+
+    pub fn draw(&self, c: &mut Canvas, w: i32, h: i32, clock: Option<DateTime>, bright: bool) {
+        if self.setup {
+            return self.draw_setup(c, w, h);
+        }
+        // พื้นหลังค่อย ๆ เบลอตามที่ปัดขึ้นไป
+        let screen = Rect::new(0, 0, w, h);
+        let depth = (self.slide * 256 / FULL) as u32;
+        match crate::blur::picture().filter(|p| p.len() == (w * h) as usize) {
+            Some(soft) => c.blend_image(screen, w as usize, h as usize, &soft, depth),
+            None => c.blend_rect(screen, Rgb(0, 0, 0), depth * 120 / 256),
+        }
+        let up = h * self.slide / FULL;
+        if self.slide < FULL {
+            self.draw_cover(c, w, h, up, clock, bright);
+        }
+        if self.slide > 0 {
+            let p = self.panel(w, h);
+            self.draw_unlock(c, Rect::new(p.x, p.y + h - up, p.w, p.h)); // ตามหน้าปกขึ้นมา ห่างกันหนึ่งจอพอดี
+        }
+    }
+
+    // รูปวงกลม ชื่อ และช่องรหัส ลอยอยู่บนพื้นหลังเบลอ
+    fn draw_unlock(&self, c: &mut Canvas, p: Rect) {
+        use crate::art::{draw_tinted, Icon};
+        let middle = p.x + p.w / 2;
+        let circle = Rect::new(middle - AVATAR_SIZE / 2, p.y, AVATAR_SIZE, AVATAR_SIZE);
+        for (grow, alpha) in [(6, 10), (3, 16)] {
+            c.blend_round(Rect::new(circle.x - grow, circle.y - grow + 4, circle.w + 2 * grow, circle.h + 2 * grow), AVATAR_SIZE / 2 + grow, Rgb(0, 0, 0), alpha);
+        }
+        c.blend_round(circle, AVATAR_SIZE / 2, WHITE, 255);
+        if self.locked {
+            draw_tinted(c, middle - 44, p.y + AVATAR_SIZE / 2 - 44, 88, Icon::LineLock, Rgb(30, 26, 22));
+        } else {
+            Icon::DuckInk.draw(c, middle - 44, p.y + AVATAR_SIZE / 2 - 44, 88);
+        }
+        let name = if self.locked { "This disk is encrypted" } else { self.users.get(self.chosen).map_or("", |u| u.name.as_str()) };
+        c.draw_text_scaled(middle - crate::gfx::text_width_big(name) / 2, p.y + AVATAR_SIZE + 24, name, WHITE, 2);
+        if self.users.len() > 1 {
+            for (r, label) in self.arrows(p).into_iter().zip(["<", ">"]) {
+                c.blend_round(r, 18, WHITE, 46);
+                c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 10, label, WHITE);
+            }
+        }
+
+        // ช่องแบบกระจก: ขอบสว่าง เนื้อมืดโปร่ง
+        let (_, hint, r) = self.boxes(p)[0];
+        let inside = Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+        c.blend_round(r, 9, WHITE, 84);
+        c.blend_round(inside, 8, Rgb(0, 0, 0), 92);
+        let typed = &self.fields[1];
+        let eye = self.eye(r);
+        let (left, room) = (r.x + 14, r.w - 14 - eye.w - 6);
+        let mut end = left;
+        if self.waiting.is_some() || typed.is_empty() {
+            c.draw_text(left + 2, r.y + 12, if self.waiting.is_some() { self.message.as_str() } else { hint }, Rgb(206, 202, 198));
+        } else if self.reveal {
+            // ยาวเกินช่อง: แสดงท้าย ๆ
+            let mut shown = typed.as_str();
+            while text_width(shown) > room {
+                shown = &shown[shown.chars().next().map_or(shown.len(), |c| c.len_utf8())..];
+            }
+            c.draw_text(left, r.y + 12, shown, WHITE);
+            end = left + text_width(shown) + 1;
+        } else {
+            let dots = (typed.chars().count() as i32).min(room / 15);
+            for i in 0..dots {
+                c.blend_round(Rect::new(left + i * 15, r.y + 15, 11, 11), 5, WHITE, 255);
+            }
+            end = left + dots * 15;
+        }
+        if self.waiting.is_none() {
+            c.fill_rect(Rect::new(end, r.y + 11, 1, 18), WHITE);
+            if !typed.is_empty() {
+                draw_tinted(c, eye.x + 8, eye.y + 9, 22, Icon::LineEye, if self.reveal { WHITE } else { SOFT_WHITE });
+            }
+        }
+
+        let (note, color) = if self.waiting.is_none() && !self.message.is_empty() {
+            (self.message.as_str(), Rgb(255, 205, 190))
+        } else if keyboard::thai_mode() {
+            ("Keyboard: Thai  (` switches)", SOFT_WHITE)
+        } else if self.locked {
+            ("Forgot it? Type the recovery key", SOFT_WHITE)
+        } else {
+            return;
+        };
+        c.draw_text(middle - text_width(note) / 2, r.bottom() + 16, note, color);
+    }
+
+    // สร้างบัญชีแรก: แผ่นเดียวกลางจอ
+    fn draw_setup(&self, c: &mut Canvas, w: i32, h: i32) {
+        let p = self.panel(w, h);
         if duck() {
             for (grow, alpha) in [(10, 10), (6, 14), (2, 22)] {
                 c.blend_round(Rect::new(p.x - grow, p.y - grow + 8, p.w + 2 * grow, p.h + 2 * grow), 28 + grow, Rgb(110, 60, 0), alpha);
@@ -271,46 +490,14 @@ impl Login {
             c.draw_text(p.x + (p.w - text_width(text)) / 2, p.y + y, text, color);
         };
         // โลโก้เหนือกรอบ (จอเตี้ยจนไม่มีที่ = ไม่วาด)
-        if p.y >= 130 && (!duck() || self.setup) {
+        if p.y >= 130 {
             crate::art::Icon::Logo.draw(c, p.x + (p.w - 88) / 2, p.y - 112, 88);
         }
-        if self.setup {
-            middle(c, 28, "Welcome to DuckyOS", TEXT.now());
-            if self.saved {
-                middle(c, 52, "Create the first account. It can use sudo.", DIM.now());
-            } else {
-                middle(c, 52, "No drive to keep it on: lost when turned off", ERROR.now());
-            }
-        } else if self.locked {
-            // แม่กุญแจ
-            let x = p.x + p.w / 2;
-            c.blend_round(Rect::new(x - 17, p.y + 34, 34, 46), 17, TEXT.now(), 255);
-            c.blend_round(Rect::new(x - 10, p.y + 41, 20, 40), 10, PANEL.now(), 255);
-            c.blend_round(Rect::new(x - 26, p.y + 60, 52, 42), 8, ACCENT.now(), 255);
-            c.blend_round(Rect::new(x - 3, p.y + 74, 6, 14), 3, WHITE, 255);
-            middle(c, 116, "This disk is encrypted", TEXT.now());
+        middle(c, 28, "Welcome to DuckyOS", TEXT.now());
+        if self.saved {
+            middle(c, 52, "Create the first account. It can use sudo.", DIM.now());
         } else {
-            let name = self.users.get(self.chosen).map_or("", |u| u.name.as_str());
-            // รูปแทนตัว: วงกลม + ตัวอักษรแรกของชื่อ
-            c.blend_round(Rect::new(p.x + p.w / 2 - 38, p.y + 30, 76, 76), 38, AVATAR.now(), 255);
-            if let Some(first) = name.chars().next() {
-                let mut buffer = [0u8; 4];
-                let letter = first.to_ascii_uppercase();
-                let text = letter.encode_utf8(&mut buffer);
-                if crate::smooth::on() {
-                    let w = crate::gfx::text_width_big(text);
-                    c.draw_text_scaled(p.x + (p.w - w) / 2, p.y + 52, text, WHITE, 2);
-                } else {
-                    c.draw_text_scaled(p.x + p.w / 2 - 12, p.y + 44, text, WHITE, 3);
-                }
-            }
-            middle(c, 116, name, TEXT.now());
-            if self.users.len() > 1 {
-                for (r, label) in self.arrows(p).into_iter().zip(["<", ">"]) {
-                    c.blend_round(r, 12, TEXT.now(), 30);
-                    c.draw_text(r.x + 12, r.y + 8, label, TEXT.now());
-                }
-            }
+            middle(c, 52, "No drive to keep it on: lost when turned off", ERROR.now());
         }
         for (i, label, r) in self.boxes(p) {
             c.draw_text(r.x, r.y - 20, label, DIM.now());
@@ -333,16 +520,14 @@ impl Login {
         }
         let b = self.button(p);
         c.blend_round(b, if duck() { 17 } else { 8 }, if self.waiting.is_some() { EDGE.now() } else { ACCENT.now() }, 255);
-        let label = if self.locked || self.away { "Unlock" } else if self.setup { "Create account" } else { "Log in" };
+        let label = "Create account";
         c.draw_text(b.x + (b.w - text_width(label)) / 2, b.y + 9, label, WHITE);
         let (note, color) = if !self.message.is_empty() {
             (self.message.as_str(), if self.waiting.is_some() { DIM.now() } else { ERROR.now() })
-        } else if self.setup {
-            ("Empty password = anyone here can log in", DIM.now())
         } else if keyboard::thai_mode() {
             ("Keyboard: Thai  (` switches)", DIM.now())
         } else {
-            (if self.locked { "Forgot it? Type the recovery key" } else if self.away { "Locked. Your windows are still open" } else { "Enter = log in" }, DIM.now())
+            ("Empty password = anyone here can log in", DIM.now())
         };
         c.draw_text(p.x + (p.w - text_width(note)) / 2, p.bottom() - 34, note, color);
     }

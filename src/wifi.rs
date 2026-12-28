@@ -12,7 +12,7 @@
 use crate::iwl::{Card, Firmware};
 use crate::spin::SpinLock;
 use crate::wifi_fake::Router;
-use crate::wlan::{self, Mac, Network, News, Output, Security, Station};
+use crate::wlan::{self, Batch, Mac, Network, News, Output, Security, Station};
 use crate::{fs, tasks};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -132,7 +132,12 @@ pub fn info() -> Info {
     INFO.lock().clone()
 }
 
+// 802.11n/ac: ปิดได้ด้วย `wifi fast off` (จำใน wifi.cfg)
+static FAST: AtomicBool = AtomicBool::new(true);
+
 enum Request {
+    Fast(bool),
+    Rest(bool),
     Search,
     Connect { ssid: Vec<u8>, bssid: Option<Mac>, password: Option<String> },
     Disconnect,
@@ -155,6 +160,17 @@ pub fn search() {
 // password: None = ใช้ที่จำไว้ (หรือเครือข่ายเปิด) | bssid: ตัวที่ซ่อนชื่อ ผู้ใช้พิมพ์ชื่อเอง
 pub fn connect(ssid: &[u8], bssid: Option<Mac>, password: Option<String>) {
     ask(Request::Connect { ssid: ssid.to_vec(), bssid, password });
+}
+
+pub fn set_fast(on: bool) {
+    ask(Request::Fast(on));
+}
+
+// พักเครื่อง: ปิดวิทยุ ตื่นแล้วต่อกลับเอง
+pub fn rest(on: bool) {
+    if available() {
+        ask(Request::Rest(on));
+    }
 }
 
 pub fn disconnect() {
@@ -272,6 +288,7 @@ struct Link {
     station: Option<Station>,
     lost: Option<String>,    // หลุดจากเราเตอร์
     trouble: Option<String>, // การ์ดเองมีปัญหา
+    batches: Vec<Batch>,     // เราเตอร์ขอส่งเป็นชุด: งาน wifi ต้องไปบอกการ์ด
 }
 
 static LINK: SpinLock<Option<Link>> = SpinLock::new(None);
@@ -290,7 +307,9 @@ impl Link {
         let frames = radio!(&mut self.radio, r => core::mem::take(&mut r.frames));
         let Some(station) = &mut self.station else { return Vec::new() };
         let mut out = Output::default();
+        station.clock(now(), &mut out);
         frames.iter().for_each(|f| station.input(f, &mut out));
+        self.batches.append(&mut out.batches);
         for f in &out.send {
             radio!(&mut self.radio, r => r.transmit(f, true));
         }
@@ -413,6 +432,9 @@ struct Keeper {
     list: Vec<Network>,
     listed: u64,
     here: Option<Vec<u8>>, // ชื่อที่ต่ออยู่
+    resting: bool,
+    slow: Vec<Mac>,        // เราเตอร์ที่คุยแบบ n/ac แล้วมีปัญหา: ใช้แบบเดิม
+    since: u64,            // ต่อติดเมื่อไร
     bad: Vec<Vec<u8>>,     // รหัสที่จำไว้ใช้ไม่ได้แล้ว: อย่าลองเองซ้ำ ๆ
     auto: bool,            // ผู้ใช้กด Disconnect = ไม่ต่อเองจนกว่าจะสั่ง
     next_try: u64,
@@ -426,7 +448,7 @@ pub fn run() -> String {
         INFO.lock().message = Some((false, String::from("The Wi-Fi encryption failed its self-test")));
         return String::from("self-test failed");
     }
-    let mut k = Keeper { saved: Vec::new(), loaded: false, list: Vec::new(), listed: 0, here: None, bad: Vec::new(), auto: true, next_try: 0, pause: 500, checked: 0 };
+    let mut k = Keeper { saved: Vec::new(), loaded: false, list: Vec::new(), listed: 0, here: None, resting: false, slow: Vec::new(), since: 0, bad: Vec::new(), auto: true, next_try: 0, pause: 500, checked: 0 };
     loop {
         k.load();
         let request = REQUESTS.lock().pop_front();
@@ -462,6 +484,9 @@ impl Keeper {
         let _root = tasks::AsUser::root();
         let Ok(data) = fs::read_any(FILE) else { return };
         for line in String::from_utf8_lossy(&data).lines().take(64) {
+            if line == "fast off" {
+                FAST.store(false, Ordering::Relaxed);
+            }
             let mut words = line.split(' ');
             let (Some(name), Some(key)) = (words.next(), words.next()) else { continue };
             let place = words.next().and_then(unhex).and_then(|p| Mac::try_from(p).ok());
@@ -475,7 +500,7 @@ impl Keeper {
 
     fn save(&self) {
         let _root = tasks::AsUser::root();
-        let mut out = String::new();
+        let mut out = String::from(if FAST.load(Ordering::Relaxed) { "" } else { "fast off\n" });
         for s in &self.saved {
             let place = s.place.map_or(String::new(), |p| format!(" {}", hex(&p)));
             let _ = writeln!(out, "{} {}{}", hex(&s.ssid), s.master.map_or(String::from("open"), |m| hex(&m)), place);
@@ -549,6 +574,28 @@ impl Keeper {
                 INFO.lock().tries += 1;
                 self.pause = 500;
                 self.next_try = now() + self.pause;
+            }
+            Request::Rest(true) => {
+                self.resting = true;
+                self.part();
+                if let Some(link) = LINK.lock().as_mut() {
+                    radio!(&mut link.radio, r => if r.ready { r.stop() });
+                }
+                log(String::from("the radio is off while the computer sleeps"));
+            }
+            Request::Rest(false) => {
+                self.resting = false;
+                self.next_try = now();
+                self.pause = 500;
+            }
+            Request::Fast(on) => {
+                FAST.store(on, Ordering::Relaxed);
+                self.slow.clear();
+                self.save();
+                // ต่ออยู่: ต่อใหม่ด้วยแบบที่เลือก
+                if let Some(ssid) = self.here.clone() {
+                    self.wanted(&ssid, None, None);
+                }
             }
             Request::Disconnect => {
                 self.auto = false;
@@ -629,7 +676,7 @@ impl Keeper {
             Some(l) => l,
             None => {
                 let radio = if FAKE { Radio::Pretend(Box::new(Router::new()?)) } else { Radio::Intel(Box::new(Card::find(firmware()?)?)) };
-                Link { radio, station: None, lost: None, trouble: None }
+                Link { radio, station: None, lost: None, trouble: None, batches: Vec::new() }
             }
         };
         if !radio!(&link.radio, r => r.ready) {
@@ -717,7 +764,9 @@ impl Keeper {
             }
         };
         log(format!("joining {} on channel {} ({}, {} dBm)", name, n.channel, address(&n.bssid), n.dbm));
-        let result = introduce(&mut link, n, ssid, master);
+        let (again, allow) = (n.clone(), FAST.load(Ordering::Relaxed) && !self.slow.contains(&n.bssid));
+        let result = introduce(&mut link, n, ssid, master, allow);
+        let was_fast = link.station.as_ref().is_some_and(|s| s.network.fast.is_some());
         if let Err(fail) = &result {
             say_goodbye(&mut link);
             if let Some(why) = link.trouble.take() {
@@ -739,9 +788,15 @@ impl Keeper {
             ONLINE.store(true, Ordering::Release);
         }
         put_back(link);
+        if matches!(result, Err(Fail::Other(_))) && was_fast {
+            log(String::from("trying again without the fast mode"));
+            self.slow.push(again.bssid);
+            return self.attempt(again, ssid, master, asked);
+        }
         if result.is_err() {
             return false;
         }
+        self.since = now();
         if asked {
             self.remember(ssid, master, place);
             self.name_hidden();
@@ -775,8 +830,13 @@ impl Keeper {
     // ---------- ดูแลระหว่างต่ออยู่ และต่อกลับเอง ----------
 
     fn watch(&mut self) {
+        if self.resting {
+            return;
+        }
         let mut gone = None;
         let mut speed = None;
+        let mut batches = Vec::new();
+        let mut fast_one = None;
         if let Some(link) = LINK.lock().as_mut() {
             link.turn();
             if online() {
@@ -794,10 +854,17 @@ impl Keeper {
                     INFO.lock().mbps = radio!(&link.radio, r => r.mbps());
                 }
             }
+            batches = core::mem::take(&mut link.batches);
+            fast_one = link.station.as_ref().filter(|s| s.network.fast.is_some()).map(|s| s.network.bssid);
             gone = link.trouble.clone().or(link.lost.take());
         }
         if let Some(why) = gone {
             let was = self.here.clone();
+            // เพิ่งต่อแบบ n/ac ได้ไม่ถึงนาทีก็หลุด: รอบหน้าใช้แบบเดิมกับเราเตอร์ตัวนี้
+            if let Some(b) = fast_one.filter(|b| was.is_some() && now() < self.since + 6000 && !self.slow.contains(b)) {
+                log(String::from("lost it soon after joining: next time without the fast mode"));
+                self.slow.push(b);
+            }
             self.part();
             if let Some(ssid) = was {
                 self.tell(false, format!("{} was disconnected: {}", wlan::show(&ssid), why));
@@ -806,6 +873,22 @@ impl Keeper {
             }
             self.publish();
             return;
+        }
+        if !batches.is_empty() {
+            if let Ok(mut link) = self.take() {
+                for b in batches {
+                    let done = radio!(&mut link.radio, r => r.batch(b));
+                    if let Err(why) = &done {
+                        log(why.clone());
+                    }
+                    if let (Batch::Start { tid, window, .. }, Some(s)) = (b, &mut link.station) {
+                        let answer = s.answer_batch(b, done.is_ok());
+                        radio!(&mut link.radio, r => r.transmit(&answer, true));
+                        log(format!("the router sends in batches of up to {} (priority {})", window, tid));
+                    }
+                }
+                put_back(link);
+            }
         }
         if let Some(speed) = speed {
             if let Ok(mut link) = self.take() {
@@ -860,7 +943,13 @@ fn say_goodbye(link: &mut Link) {
 }
 
 // สามขั้นของการเข้าร่วม
-fn introduce(link: &mut Link, n: Network, ssid: &[u8], master: Option<[u8; 32]>) -> Result<(), Fail> {
+fn introduce(link: &mut Link, n: Network, ssid: &[u8], master: Option<[u8; 32]>, fast: bool) -> Result<(), Fail> {
+    let tame = |radio: &Radio, n: &mut Network| {
+        n.fast = n.fast.filter(|_| fast);
+        radio!(radio, r => r.limit(n));
+    };
+    let mut n = n;
+    tame(&link.radio, &mut n);
     let other = |t: &str| Fail::Other(String::from(t));
     link.lost = None;
     let mut nonce = [0u8; 32];
@@ -893,7 +982,8 @@ fn introduce(link: &mut Link, n: Network, ssid: &[u8], master: Option<[u8; 32]>)
     while radio!(&link.radio, r => r.beacon.is_none()) && now() < end {
         link.wait(10, |_| false);
     }
-    if let (Some(fresh), Some(s)) = (radio!(&mut link.radio, r => r.beacon.take()), &mut link.station) {
+    if let (Some(mut fresh), Some(s)) = (radio!(&mut link.radio, r => r.beacon.take()), &mut link.station) {
+        tame(&link.radio, &mut fresh);
         s.network = fresh;
     } else {
         log(String::from("no fresh beacon, using the one from the search"));

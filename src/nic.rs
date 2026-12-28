@@ -34,6 +34,7 @@ impl Nic {
             Nic::Rtl8139(_) => "Realtek RTL8139",
             Nic::Rtl8168(n) if n.device_id == 0x8136 => "Realtek RTL810x",
             Nic::Rtl8168(_) => "Realtek RTL8111/8168",
+            Nic::E1000(n) if n.chipset => "Intel I219",
             Nic::E1000(_) => "Intel e1000",
             Nic::Wifi => "Wi-Fi",
         }

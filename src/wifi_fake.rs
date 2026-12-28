@@ -6,7 +6,7 @@
 // (ตัวเข้ารหัสใช้ร่วมกับ wlan.rs ความถูกต้องของสูตรจึงต้องดูจาก tools/wifitest/ap.py)
 
 use crate::nic::Nic;
-use crate::wlan::{session_keys, Cipher, Hmac, Mac, Network};
+use crate::wlan::{session_keys, Batch, Cipher, Hmac, Mac, Network};
 use aes::cipher::{Block, BlockCipherEncrypt, KeyInit};
 use aes::Aes128;
 use alloc::string::String;
@@ -53,6 +53,9 @@ pub struct Router {
     slot: u8,
     asked_at: u64,
     silent: u64,
+    fast: bool,        // เครื่องที่เข้าร่วมใช้ n/ac
+    batch: Option<u16>, // ส่งเป็นชุดอยู่ เลขลำดับถัดไป
+    pool: Vec<Vec<u8>>, // ชุดที่กำลังรวบ: ส่งแบบสลับลำดับ เหมือนอากาศจริงที่มีของหาย
 }
 
 fn now() -> u64 {
@@ -75,6 +78,16 @@ fn beacon(i: usize) -> Vec<u8> {
     f.extend_from_slice(shown.as_bytes());
     f.extend_from_slice(&[1, 8, 0x8C, 18, 0x98, 36, 0xB0, 72, 96, 108, 3, 1, channel, 5, 4, 0, 1, 0, 0]);
     f.extend_from_slice(rsn);
+    if i < 2 {
+        // 802.11n (และ ac 80 MHz ที่ช่อง 36)
+        f.extend_from_slice(&[221, 7, 0, 0x50, 0xF2, 2, 0, 1, 0, 45, 26, 0x6E, 0, 3 | 5 << 2, 0xFF, 0xFF]);
+        f.extend_from_slice(&[0; 21]);
+        f.extend_from_slice(&[61, 22, channel, if channel > 14 { 5 } else { 0 }]);
+        f.extend_from_slice(&[0; 20]);
+        if channel > 14 {
+            f.extend_from_slice(&[191, 12, 0x20, 0, 0x80, 1, 0xFA, 0xFF, 0, 0, 0xFA, 0xFF, 0, 0, 192, 5, 1, 42, 0, 0, 0]);
+        }
+    }
     f
 }
 
@@ -104,7 +117,7 @@ impl Router {
         let mac = nic.mac();
         Ok(Router {
             nic, ready: false, mac, scan_done: true, heard: Vec::new(), beacon: None, frames: Vec::new(), missed: 0, signal: 0, done_at: 0, place: None, count: 0,
-            anonce: [0; 32], keys: None, pair: None, group: None, group_key: [0; 16], slot: 1, asked_at: 0, silent: 0,
+            anonce: [0; 32], keys: None, pair: None, group: None, group_key: [0; 16], slot: 1, asked_at: 0, silent: 0, fast: false, batch: None, pool: Vec::new(),
         })
     }
 
@@ -136,6 +149,14 @@ impl Router {
         self.pair = None;
         self.group = None;
         self.asked_at = 0;
+        (self.fast, self.batch) = (false, None);
+        self.pool.clear();
+        Ok(())
+    }
+
+    pub fn limit(&self, _: &mut Network) {}
+
+    pub fn batch(&mut self, _: Batch) -> Res<()> {
         Ok(())
     }
 
@@ -158,7 +179,7 @@ impl Router {
     }
 
     pub fn mbps(&self) -> u32 {
-        54
+        if self.fast { 144 } else { 54 }
     }
 
     pub fn pump(&mut self) -> Res<()> {
@@ -192,8 +213,17 @@ impl Router {
         while let Some(n) = self.nic.receive(&mut b) {
             if n >= 14 && (self.pair.is_some() || PLACES[place].2.is_empty()) {
                 let f = self.data(&b[..6], &b[6..12], &b[12..n], true);
-                self.frames.push(f);
+                if f[0] == 0x88 && self.batch.is_some() { self.pool.push(f) } else { self.frames.push(f) }
             }
+        }
+        // สลับลำดับทีละแปดเฟรม และส่งซ้ำบ้าง
+        let mut pool = core::mem::take(&mut self.pool);
+        for part in pool.chunks_mut(8) {
+            for i in 1..part.len() {
+                part.swap(i, crate::random::u32() as usize % (i + 1));
+            }
+            self.frames.extend(part.iter().cloned());
+            self.frames.extend(part.first().cloned());
         }
         Ok(())
     }
@@ -216,11 +246,19 @@ impl Router {
 
     // kind_body = ชนิด 2 ไบต์ + เนื้อ
     fn data(&mut self, to: &[u8], from: &[u8], kind_body: &[u8], sealed: bool) -> Vec<u8> {
-        let mut f = vec![8, 2, 0, 0];
+        let ranked = self.fast && to[0] & 1 == 0 && kind_body[..2] != [0x88, 0x8E];
+        let mut f = vec![if ranked { 0x88 } else { 8 }, 2, 0, 0];
         f.extend_from_slice(to);
         f.extend_from_slice(&bssid(self.place.unwrap_or(0)));
         f.extend_from_slice(from);
-        f.extend_from_slice(&[0, 0]);
+        let number = if ranked { self.batch.as_mut() } else { None };
+        f.extend_from_slice(&number.map_or(0, |n| {
+            *n = *n + 1 & 0xFFF;
+            *n << 4
+        }).to_le_bytes());
+        if ranked {
+            f.extend_from_slice(&[0, 0]);
+        }
         let llc = [0xAA, 0xAA, 3, 0, 0, 0];
         let all = to[0] & 1 != 0;
         match if all { &mut self.group } else { &mut self.pair } {
@@ -283,20 +321,23 @@ impl Router {
             0x00 => {
                 let good = f.get(30..30 + name.len()) == Some(name.as_bytes());
                 self.manage(0x10, &[0x31, 4, if good { 0 } else { 1 }, 0, 1, 0xC0]);
+                self.fast = f.windows(3).any(|w| w == [45, 26, 0x2C] || w == [45, 26, 0x6E]);
                 if good && !password.is_empty() {
                     crate::random::fill(&mut self.anonce);
                     self.new_group();
                     self.question(0x008A);
                 }
             }
-            0x08 => {
+            0xD0 if f.len() >= 29 && f[24..29] == [3, 1, 9, 0, 0] => self.batch = Some(99),
+            0x08 | 0x88 => {
+                let head = if f[0] == 0x88 { 26 } else { 24 };
                 let body = if f[1] & 0x40 != 0 {
                     match self.pair.as_mut().and_then(|c| c.open(f)) {
                         Some(b) => b,
                         None => return true,
                     }
                 } else {
-                    f[24..].to_vec()
+                    f[head..].to_vec()
                 };
                 if body.len() < 8 {
                     return true;
@@ -332,6 +373,9 @@ impl Router {
             if let Some(k) = self.keys.filter(|k| signed(&k[..16])) {
                 self.pair = Some(Cipher::new(k[32..].try_into().unwrap(), 0));
                 self.asked_at = 0;
+                if self.fast {
+                    self.manage(0xD0, &[3, 0, 9, 0x02, 0x10, 0, 0, 0x40, 6]); // ขอส่งเป็นชุดละ 64 เริ่มที่เลข 100
+                }
             }
         }
     }

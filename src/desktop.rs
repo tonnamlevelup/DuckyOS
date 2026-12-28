@@ -39,6 +39,7 @@ use crate::strbuf::StrBuf;
 use crate::terminal::{self, Request, Terminal};
 use crate::wallpaper;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -554,6 +555,7 @@ enum MenuCmd {
     Delete(usize),
     Properties(usize),
     NewTextFile,
+    Sleep,
     NewFolder,
     Copy(usize),
     Cut(usize),
@@ -705,6 +707,11 @@ pub struct Desktop {
     net_menu_open: bool,
     sound: audio::Info,    // สถานะเสียงที่วาดอยู่ (อ่านจาก audio.rs ใน tick)
     sound_menu_open: bool,
+    notes: Vec<Card>, // แจ้งเตือนจากโปรแกรมที่กำลังแสดง (notify.rs)
+    notes_seen: u32,
+    lock_slow: u32,
+    dozing: Option<u64>, // พักเครื่องอยู่ ตั้งแต่ tick ไหน (rest.rs)
+    papers: u32, // ภาพพื้นหลังเปลี่ยนไปกี่ครั้งแล้ว (blur.rs ต้องทำใหม่ตาม)
     toast: Option<(String, u64)>, // แจ้งเตือนมุมขวาล่าง: (ข้อความ, หายไปตอน tick ที่เท่าไร)
     hot: Option<Rect>,            // ปุ่มที่เมาส์ชี้อยู่ (วาดไฮไลต์)
     switcher: Option<(Vec<usize>, usize)>, // Alt+Tab: (รายการหน้าต่าง, ตัวที่เลือก)
@@ -797,6 +804,11 @@ impl Desktop {
             net_menu_open: false,
             sound: audio::Info { card: String::new(), wireless: None, outputs: Vec::new(), choice: 0, volume: 60, muted: false, streams: Vec::new() },
             sound_menu_open: false,
+            notes: Vec::new(),
+            notes_seen: 0,
+            lock_slow: 0,
+            dozing: None,
+            papers: 0,
             toast: None,
             hot: None,
             switcher: None,
@@ -896,6 +908,8 @@ impl Desktop {
         self.prepare_wallpaper();
         crate::letters::load();
         crate::anim::load();
+        crate::notify::load();
+        crate::rest::load();
         crate::autolock::load();
         audio::load_settings();
         crate::display::load();
@@ -929,6 +943,44 @@ impl Desktop {
         self.anim = None;
         self.login = Some(Login::lock(&self.user));
         self.mark_all();
+    }
+
+    // ---------- พักเครื่อง (rest.rs) ----------
+
+    fn doze(&mut self) {
+        if self.dozing.is_some() {
+            return;
+        }
+        if self.login.is_none() && users::has_password(&self.user) {
+            self.lock();
+        }
+        self.close_menu();
+        self.start_open = false;
+        for win in self.windows.iter_mut().flatten() {
+            match &mut win.app {
+                App::Player(p) => p.stop_for_now(),
+                App::Video(v) => v.stop_for_now(),
+                _ => {}
+            }
+        }
+        self.dozing = Some(crate::pic::ticks());
+        crate::rest::begin();
+        self.mark_all();
+    }
+
+    fn wake_up(&mut self) {
+        if self.dozing.take().is_some() {
+            crate::rest::end();
+            self.touched = crate::pic::ticks();
+            self.mark_all();
+        }
+    }
+
+    // แป้นหรือปุ่มเมาส์ตอนพักอยู่: ปลุก (ไม่นับช่วงแรกซึ่งเป็นการคลิกที่สั่งพักเอง และตอนพับจออยู่)
+    fn nudge(&mut self) {
+        if self.dozing.is_some_and(|since| crate::pic::ticks() > since + 50) && !crate::rest::lid_closed() {
+            self.wake_up();
+        }
     }
 
     // ---------- ถ่ายภาพหน้าจอ ----------
@@ -1636,6 +1688,9 @@ impl Desktop {
 
     // หน้าต่างบนสุดที่ (x, y) อยู่ในกรอบ (ไม่นับที่ย่อไว้)
     fn window_at(&self, x: i32, y: i32) -> Option<usize> {
+        if self.note_at(x, y).is_some() {
+            return None; // การ์ดแจ้งเตือนอยู่เหนือทุกหน้าต่าง
+        }
         self.order.iter().rev().copied().find(|&s| matches!(&self.windows[s], Some(w) if !w.minimized && w.reach().contains(x, y)))
     }
 
@@ -2166,6 +2221,9 @@ impl Desktop {
 
     // แป้นดิบให้โปรแกรม Linux ที่ใช้อยู่ (key = สิ่งที่ desktop แปลได้จากแป้นเดียวกัน)
     pub fn raw_key(&mut self, raw: Option<(u32, bool)>, key: Option<Key>) {
+        if self.dozing.is_some() {
+            return;
+        }
         let Some((code, down)) = raw else { return };
         self.tell_focus(); // Alt+Tab เพิ่งเปลี่ยนหน้าต่าง: แป้นนี้ต้องไปถูกบาน
         let Some(id) = self.told_focus else { return };
@@ -2698,13 +2756,22 @@ impl Desktop {
     // ---------- เมาส์ ----------
 
     pub fn mouse(&mut self, event: &MouseEvent) {
+        if self.dozing.is_some() {
+            // ขยับเฉย ๆ ไม่ปลุก: แผ่นสัมผัสโดนฝากดได้
+            if event.buttons.left || event.buttons.right {
+                self.nudge();
+            }
+            return;
+        }
         self.touched = crate::pic::ticks();
         self.move_pointer(event.dx, -event.dy); // dy บวก = ขึ้น
 
         if let Some(login) = &mut self.login {
-            // หน้าล็อกอิน: มีแค่คลิกซ้าย
-            if event.buttons.left && !self.left_down {
-                login.click(self.pointer_x, self.pointer_y, self.width, self.height);
+            // หน้าล็อกอิน: คลิกซ้าย ปัดขึ้น และล้อ
+            if event.wheel != 0 {
+                login.lift();
+            }
+            if login.pointer(self.pointer_x, self.pointer_y, event.buttons.left, self.left_down, (self.width, self.height)) {
                 self.mark_all();
             }
             self.left_down = event.buttons.left;
@@ -2784,6 +2851,9 @@ impl Desktop {
         if self.menu.is_some() {
             // เมนูคลิกขวาเปิดอยู่: ไฮไลต์ได้แค่รายการในเมนู
             return self.menu_targets().into_iter().map(|(r, _)| r).find(|r| r.contains(x, y));
+        }
+        if let Some(i) = self.note_at(x, y) {
+            return self.note_buttons(i).into_iter().map(|b| b.0).find(|r| r.contains(x, y));
         }
         if self.start_open && self.start_rect().contains(x, y) {
             return self.start_targets().into_iter().map(|(r, _)| r).find(|r| r.contains(x, y));
@@ -3164,6 +3234,10 @@ impl Desktop {
             return;
         }
 
+        if self.click_note(x, y) {
+            return;
+        }
+
         // กำลังเปลี่ยนชื่อไอคอน: คลิกในกล่องไม่ทำอะไร คลิกที่อื่น = ใช้ชื่อใหม่
         if let Some((i, _)) = &self.renaming {
             if self.rename_rect(*i).contains(x, y) {
@@ -3470,6 +3544,7 @@ impl Desktop {
                 item("App Store", "", MenuCmd::NewWindow(AppKind::Store), true),
                 item("Task Manager", "Ctrl+Shift+Esc", MenuCmd::NewWindow(AppKind::TaskManager), true),
                 separator(),
+                item("Sleep", "", MenuCmd::Sleep, true),
                 item("Restart", "", MenuCmd::Power(StartTarget::Restart), true),
                 item("Shut down", "", MenuCmd::Power(StartTarget::ShutDown), true),
                 separator(),
@@ -3977,6 +4052,9 @@ impl Desktop {
     // ---------- แป้นพิมพ์ ----------
 
     pub fn key(&mut self, key: Key) {
+        if self.dozing.is_some() {
+            return self.nudge();
+        }
         self.touched = crate::pic::ticks();
         if let Some(login) = &mut self.login {
             login.key(key);
@@ -4264,10 +4342,19 @@ impl Desktop {
     // ---------- แอปที่ขยับเองตามเวลา ----------
 
     pub fn animate(&mut self, now: u64) {
+        match crate::rest::lid_moved() {
+            Some(true) => self.wake_up(),
+            Some(false) if crate::rest::lid_sleeps() => self.doze(),
+            _ => {}
+        }
         self.step_anim();
         self.step_wobbles();
         let ticks = now.saturating_sub(self.dock_time).min(4) as i32;
         self.dock_time = now;
+        let smooth = self.meter.allowed();
+        if self.login.as_mut().is_some_and(|l| l.step(ticks, smooth)) {
+            self.mark(Rect::new(0, 0, self.width, self.height));
+        }
         if ticks > 0 {
             self.sync_program_windows(); // ภาพใหม่จากโปรแกรม: ดูทุก tick (อยู่ใน tick ที่เดินช้าเคยทำให้ทุกโปรแกรมได้แค่ 10 ภาพ/วินาที)
         }
@@ -4280,6 +4367,7 @@ impl Desktop {
                 self.update_hot(); // ไอคอนขยับไปใต้เมาส์แล้ว ทั้งที่เมาส์อยู่กับที่
             }
             self.step_flight(ticks);
+            self.step_notes(ticks);
         }
         let mut changed = NO_RECT;
         // Task Manager ต้องรู้ว่ามีหน้าต่างอะไรบ้าง: รวบรวมก่อน (ข้างในลูปยืม windows แบบแก้ไขอยู่ ถามซ้อนไม่ได้)
@@ -4351,6 +4439,16 @@ impl Desktop {
     // ---------- นาฬิกาและงานเป็นระยะ (10 ครั้งต่อวินาที) ----------
 
     pub fn tick(&mut self) {
+        if let Some(since) = self.dozing {
+            if crate::pic::ticks() > since + 20 {
+                crate::rest::panel(false); // จอดำแล้ว: ดับไฟส่องหลัง
+            }
+            // แบตใกล้หมดขณะพัก: ปิดเครื่องให้เรียบร้อย ดีกว่าไฟดับกลางคัน
+            if crate::battery::info().is_some_and(|b| b.percent <= 3 && !b.plugged()) {
+                self.wake_up();
+                crate::power::off();
+            }
+        }
         crate::sound::tick(crate::pic::ticks()); // ถึงเวลาปิดเสียง beep แล้วหรือยัง
         if let Some(login) = &mut self.login {
             let (changed, user) = login.update();
@@ -4360,13 +4458,17 @@ impl Desktop {
             if let Some(user) = user {
                 if self.login.as_ref().is_some_and(|l| l.is_lock()) {
                     self.login = None; // กลับมาที่หน้าต่างเดิม
+                    // แจ้งเตือนที่ขึ้นค้างก่อนล็อก: เริ่มนับเวลาใหม่ ผู้ใช้ยังไม่ได้อ่าน
+                    for card in &mut self.notes {
+                        card.until = card.end();
+                    }
                     self.mark_all();
                 } else {
                     self.start_session(user);
                 }
                 self.touched = crate::pic::ticks();
             }
-        } else if crate::autolock::due(self.touched) {
+        } else if self.dozing.is_none() && crate::autolock::due(self.touched) {
             self.touched = crate::pic::ticks();
             self.lock();
         }
@@ -4383,8 +4485,17 @@ impl Desktop {
             self.set_wallpaper(wallpaper::CUSTOM);
         }
         if art::take_changed() || ready {
+            self.papers += 1;
             self.prepare_wallpaper(); // จอเปลี่ยนขนาดระหว่างที่ทำภาพอยู่ (ขนาดตรงแล้ว = ไม่ทำอะไร)
             self.mark_all();
+        }
+        if let (Some(_), Some(format)) = (&self.login, self.pixel_format) {
+            crate::blur::want((self.wallpaper, (self.width as usize, self.height as usize), self.papers), format);
+            if crate::blur::news() {
+                self.mark_all();
+            }
+        } else if self.login.is_none() {
+            crate::blur::forget();
         }
         self.reap_apps();
         if self.login.is_some() && crate::pic::ticks() >= self.sync_due {
@@ -4471,6 +4582,10 @@ impl Desktop {
             self.toast = None;
         }
 
+        if self.login.is_none() {
+            self.sync_notes(ticks);
+        }
+
         // นาฬิกาบน taskbar แสดงแค่ชั่วโมง:นาที วาดใหม่เมื่อนาทีเปลี่ยนเท่านั้น
         // อ่านชิป RTC วินาทีละครั้งพอ (อ่านแต่ละครั้งต้องเคาะ I/O port หลายสิบครั้ง ช้า)
         static CLOCK_CHECKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -4488,6 +4603,18 @@ impl Desktop {
             }
         }
         self.clock = Some(now);
+    }
+
+    // จับเวลาภาพของหน้าล็อกที่กำลังเลื่อน: เครื่องวาดไม่ทันสองภาพ = เลิกเลื่อน เปลี่ยนหน้าทันทีแทน
+    fn time_lock(&mut self, used: u64) {
+        if !self.login.as_ref().is_some_and(|l| l.moving()) {
+            self.lock_slow = 0;
+        } else if self.meter.frame(used) {
+            self.lock_slow += 1;
+            if self.lock_slow >= 2 {
+                self.meter.pause();
+            }
+        }
     }
 
     // ---------- วาด ----------
@@ -4536,6 +4663,7 @@ impl Desktop {
                 self.pixel_format = Some(screen.format());
                 self.meter.start();
             }
+            self.time_lock(crate::anim::cycles() - began);
             if self.anim.is_some() || self.dock_moving() || !self.wobbles.is_empty() {
                 let late = self.meter.frame(crate::anim::cycles() - began);
                 let slow = match &mut self.anim {
@@ -4621,7 +4749,7 @@ impl Desktop {
         self.recompose = false;
         let dirty = core::mem::replace(&mut self.dirty, NO_RECT);
         self.base_stale = self.base_stale.union(dirty);
-        let locked = self.login.is_some();
+        let locked = self.login.is_some() || self.dozing.is_some();
 
         // หน้าต่างที่ใช้อยู่เปลี่ยน: แถบชื่อของทั้งสองบาน (และเคอร์เซอร์ข้างใน) เปลี่ยนสี
         let active = if locked { None } else { self.active_window() };
@@ -4760,6 +4888,7 @@ impl Desktop {
             self.pixel_format = Some(screen.format());
             self.meter.start();
         }
+        self.time_lock(used);
         if self.anim.is_some() || self.dock_moving() || !self.wobbles.is_empty() {
             let late = self.meter.frame(used);
             let slow = match &mut self.anim {
@@ -4786,6 +4915,7 @@ impl Desktop {
             (self.menu.is_some(), self.menu_rect()),
         ];
         out.extend(panels.iter().filter(|p| p.0).map(|p| shadowed(p.1)));
+        out.extend((0..self.notes.len()).map(|i| shadowed(self.note_rect(i))));
         match self.drag {
             Some(Drag::Icon { ghost, .. }) => out.push(icon_paint_area(ghost)),
             Some(Drag::Row { ghost, .. }) => out.push(ghost),
@@ -4812,6 +4942,7 @@ impl Desktop {
             (self.menu.is_some(), self.menu_rect()),
         ];
         out.extend(panels.iter().filter(|p| p.0).map(|p| (p.1, 12)));
+        out.extend((0..self.notes.len()).map(|i| (self.note_rect(i), 12)));
         out
     }
 
@@ -4845,6 +4976,9 @@ impl Desktop {
 
     // รูปลูกศรตามสิ่งที่ชี้: ขอบหน้าต่าง = ลูกศรสองหัวบอกทิศที่ปรับได้
     fn cursor_shape(&self) -> Cursor {
+        if self.dozing.is_some() {
+            return Cursor::Hidden;
+        }
         let edges = match self.drag {
             Some(Drag::Resize { edges, .. }) => edges,
             Some(Drag::Volume) | Some(Drag::App { .. }) | Some(Drag::Move { .. }) | Some(Drag::Icon { .. }) | Some(Drag::Row { .. }) | Some(Drag::Band { .. }) | Some(Drag::Select { .. }) => 0,
@@ -4908,16 +5042,19 @@ impl Desktop {
 
     // ชั้นล่างสุด: พื้นหลังกับไอคอน (หรือหน้าล็อกอิน)
     fn draw_base(&self, c: &mut Canvas) {
+        if self.dozing.is_some() {
+            return c.fill_rect(self.canvas(), Rgb(0, 0, 0));
+        }
         self.draw_wallpaper(c);
         match &self.login {
-            Some(login) => login.draw(c, self.width, self.height, self.clock),
+            Some(login) => login.draw(c, self.width, self.height, self.clock, wallpaper::is_bright(self.wallpaper)),
             None => self.draw_icons(c),
         }
     }
 
     // ทั้งฉากในภาพเดียว (เครื่องที่การ์ดประกอบให้ไม่ได้)
     fn draw(&self, c: &mut Canvas) {
-        if self.login.is_some() {
+        if self.login.is_some() || self.dozing.is_some() {
             return self.draw_base(c);
         }
         // หน้าต่างบนสุดที่บังส่วนนี้มิด: เริ่มวาดจากบานนั้นเลย ของข้างใต้มองไม่เห็นอยู่แล้ว
@@ -4988,6 +5125,9 @@ impl Desktop {
             c.fill_rect(Rect::new(r.x + 1, r.y + 1, 4, r.h - 2), net_color(self.net_status));
             c.draw_text(r.x + 18, r.y + 12, "Notification", TASKBAR_DIM.now());
             c.draw_text(r.x + 18, r.y + 34, text, TASKBAR_TEXT.now());
+        }
+        for i in 0..self.notes.len() {
+            self.draw_note(c, i);
         }
         if self.switcher.is_some() {
             self.draw_switcher(c);
@@ -5614,6 +5754,136 @@ impl Desktop {
     fn toast_rect(&self) -> Rect {
         let w = self.toast.as_ref().map(|(t, _)| text_width(t)).unwrap_or(0).max(text_width("Notification")) + 40;
         Rect::new(self.width - w - 14, bar_h() + 10, w, 60) // แจ้งเตือนมุมขวาบนแบบ Mac
+    }
+
+    // ---------- แจ้งเตือนจากโปรแกรม (notify.rs) ----------
+
+    // ใบที่ i จากบน: ชิดขวา ต่อจากแจ้งเตือนของระบบ (ถ้ามี) ใบใหม่เลื่อนเข้ามาจากขอบจอ
+    fn note_rect(&self, i: usize) -> Rect {
+        let top = if self.toast.is_some() { self.toast_rect().bottom() } else { bar_h() } + 10;
+        let y = top + self.notes[..i].iter().map(|n| n.height + 10).sum::<i32>();
+        Rect::new(self.width - NOTE_W - 14 + self.notes[i].slide, y, NOTE_W, self.notes[i].height)
+    }
+
+    fn notes_area(&self) -> Rect {
+        (0..self.notes.len()).map(|i| shadowed(self.note_rect(i))).fold(NO_RECT, |a, r| a.union(r)).intersect(Rect::new(0, 0, self.width, self.height))
+    }
+
+    fn note_at(&self, x: i32, y: i32) -> Option<usize> {
+        (0..self.notes.len()).find(|&i| self.note_rect(i).contains(x, y))
+    }
+
+    // ปุ่มบนใบ: ปิด (None) และปุ่มที่โปรแกรมใส่มา
+    fn note_buttons(&self, i: usize) -> Vec<(Rect, Option<usize>)> {
+        let (r, note) = (self.note_rect(i), &self.notes[i].note);
+        let mut out = vec![(Rect::new(r.right() - 32, r.y + 8, 24, 24), None)];
+        let extra: Vec<usize> = note_extras(note).collect();
+        let w = (NOTE_W - 74 - 14 - 8 * (extra.len() as i32 - 1)) / extra.len().max(1) as i32;
+        out.extend(extra.iter().enumerate().map(|(n, &a)| (Rect::new(r.x + 74 + n as i32 * (w + 8), r.bottom() - 40, w, 28), Some(a))));
+        out
+    }
+
+    // หยิบใบใหม่มาแสดง และเก็บใบที่หมดเวลาหรือโปรแกรมถอนไปแล้ว
+    fn sync_notes(&mut self, now: u64) {
+        for card in self.notes.iter().filter(|c| now >= c.until) {
+            crate::notify::answer(&card.note, crate::notify::Outcome::Closed(1));
+        }
+        let version = crate::notify::version();
+        if version == self.notes_seen {
+            return;
+        }
+        self.notes_seen = version;
+        let before = self.notes_area();
+        let waiting = crate::notify::list();
+        let mut old = core::mem::take(&mut self.notes);
+        for note in waiting.into_iter().filter(|n| n.uid == crate::tasks::cred().uid).take(NOTES_SHOWN) {
+            // ใบเดิม (เนื้ออาจเปลี่ยน) อยู่ที่เดิม ใบใหม่เลื่อนเข้ามา
+            let known = old.iter().position(|c| c.note.id == note.id).map(|i| old.swap_remove(i));
+            self.notes.push(match known {
+                Some(card) if Arc::ptr_eq(&card.note, &note) => card,
+                Some(_) => Card::new(note, 0),
+                None => Card::new(note, if self.meter.allowed() { NOTE_W + 20 } else { 0 }),
+            });
+        }
+        self.mark_sheet(before.union(self.notes_area()));
+        self.update_hot();
+    }
+
+    fn step_notes(&mut self, ticks: i32) {
+        if self.notes.iter().all(|n| n.slide == 0) || self.login.is_some() {
+            return;
+        }
+        let before = self.notes_area();
+        for card in &mut self.notes {
+            for _ in 0..ticks {
+                card.slide = (card.slide - card.slide / 6 - 1).max(0);
+            }
+        }
+        self.mark_sheet(before.union(self.notes_area()));
+    }
+
+    // true = คลิกนี้เป็นของการ์ดแจ้งเตือน
+    fn click_note(&mut self, x: i32, y: i32) -> bool {
+        use crate::notify::Outcome;
+        let Some(i) = self.note_at(x, y) else { return false };
+        let button = self.note_buttons(i).into_iter().find(|b| b.0.contains(x, y)).map(|b| b.1);
+        let note = self.notes[i].note.clone();
+        let action = match button {
+            Some(None) => {
+                crate::notify::answer(&note, Outcome::Closed(2));
+                return true;
+            }
+            Some(Some(a)) => note.actions.get(a).map(|a| a.0.clone()),
+            None => note.actions.iter().find(|a| a.0 == "default").map(|a| a.0.clone()),
+        };
+        // พาไปที่โปรแกรมที่ส่งมา: หน้าต่างที่เปิดอยู่ หรือเปิดให้ใหม่ถ้ามันอยู่แต่เบื้องหลัง
+        if button.is_none() {
+            let open = self.order.iter().rev().copied().find(|&s| matches!(&self.windows[s], Some(Window { app: App::User(u), .. }) if u.pid == note.pid));
+            match (open, note.program) {
+                (Some(slot), _) => self.bring_to_front(slot),
+                (None, Some(program)) if action.is_none() => self.open(AppKind::Linux(program)),
+                _ => {}
+            }
+        }
+        crate::notify::answer(&note, action.map_or(Outcome::Closed(2), Outcome::Action));
+        true
+    }
+
+    fn draw_note(&self, c: &mut Canvas, i: usize) {
+        let (r, card) = (self.note_rect(i), &self.notes[i]);
+        if shadowed(r).intersect(c.clip()).is_empty() {
+            return;
+        }
+        draw_panel(c, r);
+        let note = &card.note;
+        match &note.picture {
+            Some(p) => c.draw_rgba(r.x + 14, r.y + 14, crate::notify::PICTURE as i32, p),
+            None => {
+                art::draw(c, r.x + 14, r.y + 14, 48, note.icon().1);
+            }
+        }
+        c.draw_text(r.x + 74, r.y + 12, &fit_text(&note.app, NOTE_W - 74 - 40), TASKBAR_DIM.now());
+        c.draw_text_bold(r.x + 74, r.y + 32, &card.title, TASKBAR_TEXT.now());
+        for (n, line) in card.lines.iter().enumerate() {
+            c.draw_text(r.x + 74, r.y + 53 + n as i32 * 19, line, TASKBAR_TEXT.now());
+        }
+        for (b, action) in self.note_buttons(i) {
+            let hot = self.hot == Some(b);
+            match action.and_then(|a| note.actions.get(a)) {
+                Some((_, label)) => {
+                    let (back, ink) = if hot { (crate::theme::ACCENT.now(), WHITE) } else { (crate::theme::BUTTON.now(), TASKBAR_TEXT.now()) };
+                    c.blend_round(b, 10, back, 255);
+                    let label = fit_text(label, b.w - 12);
+                    c.draw_text(b.x + (b.w - text_width(&label)) / 2, b.y + 6, &label, ink);
+                }
+                None => {
+                    if hot {
+                        c.blend_round(b, 8, TASKBAR_TEXT.now(), 40);
+                    }
+                    c.draw_text(b.x + (b.w - text_width("x")) / 2, b.y + 3, "x", TASKBAR_DIM.now());
+                }
+            }
+        }
     }
 
     // ---------- Alt+Tab ----------
@@ -6283,6 +6553,7 @@ impl Desktop {
                 }
             }
             MenuCmd::NewTextFile => self.new_item(x, y, false),
+            MenuCmd::Sleep => self.doze(),
             MenuCmd::NewFolder => self.new_item(x, y, true),
             MenuCmd::Copy(i) | MenuCmd::Cut(i) => {
                 let names = self.icon_group(i);
@@ -6536,6 +6807,63 @@ pub(crate) fn draw_magnifier(c: &mut Canvas, x: i32, y: i32, hole: Rgb) {
     for i in 0..5 {
         c.fill_rect(Rect::new(x + 9 + i, y + 9 + i, 2, 2), color);
     }
+}
+
+// การ์ดแจ้งเตือนหนึ่งใบบนจอ: จัดบรรทัดไว้แล้วตั้งแต่ตอนรับ (วาดหลายคอร์พร้อมกัน ทุกคอร์ต้องเห็นเหมือนกัน)
+struct Card {
+    note: Arc<crate::notify::Note>,
+    title: String,
+    lines: Vec<String>,
+    height: i32,
+    slide: i32, // ยังห่างจากที่ของมันกี่จุด
+    until: u64,
+}
+
+const NOTE_W: i32 = 380;
+const NOTES_SHOWN: usize = 3;
+
+impl Card {
+    fn new(note: Arc<crate::notify::Note>, slide: i32) -> Card {
+        let wide = NOTE_W - 74 - 16;
+        let mut lines = Vec::new();
+        for part in note.body.split('\n').filter(|p| !p.trim().is_empty()) {
+            if lines.len() < 3 {
+                lines.extend(wrap_words(part.trim(), wide, 3 - lines.len()));
+            }
+        }
+        let text = 58 + lines.len() as i32 * 19;
+        let buttons = if note_extras(&note).next().is_some() { 44 } else { 6 };
+        let title = fit_text(&note.title, wide);
+        let mut card = Card { title, lines, height: (text + buttons).max(76), slide, until: 0, note };
+        card.until = card.end();
+        card
+    }
+
+    fn end(&self) -> u64 {
+        if self.note.stay == 0 { u64::MAX } else { crate::pic::ticks() + self.note.stay }
+    }
+}
+
+// ปุ่มนอกจาก "default" (ซึ่งคือการคลิกที่ใบ) ไม่เกินสองปุ่ม
+fn note_extras(note: &crate::notify::Note) -> impl Iterator<Item = usize> + '_ {
+    note.actions.iter().enumerate().filter(|(_, a)| a.0 != "default" && !a.1.is_empty()).map(|(i, _)| i).take(2)
+}
+
+// ตัดบรรทัดที่ช่องว่าง คำที่ยาวกว่าบรรทัด (หรือภาษาไทยที่ไม่เว้นวรรค) ตัดตรงที่เต็ม
+fn wrap_words(text: &str, max_px: i32, max_lines: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() && lines.len() < max_lines {
+        if lines.len() == max_lines - 1 || text_width(rest) <= max_px {
+            lines.push(fit_text(rest, max_px));
+            break;
+        }
+        let whole = &wrap_label(rest, max_px, 2)[0];
+        let cut = whole.rfind(' ').filter(|&at| at * 2 > whole.len()).unwrap_or(whole.len()).max(1);
+        lines.push(String::from(rest[..cut].trim_end()));
+        rest = rest[cut..].trim_start();
+    }
+    lines
 }
 
 // ตัดชื่อเป็นหลายบรรทัด กว้างไม่เกิน max_px บรรทัดสุดท้ายยาวเกินเติม ...

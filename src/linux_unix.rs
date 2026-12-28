@@ -99,7 +99,7 @@ pub struct Local {
     pub arrived: AtomicU32,  // นับทุกครั้งที่มีอะไรเข้ามา และทุกครั้งที่เขียนแล้วเต็ม: epoll แบบ edge ใช้ดูว่ามีข่าวใหม่ไหม
     pub full: AtomicU32,
     pub timeouts: SpinLock<[u64; 2]>,
-    door: bool, // คนรับสายคือเคอร์เนลเอง (หน้าต่างของโปรแกรม Linux ดู linux_wayland.rs)
+    door: Option<fn()>, // คนรับสายคือเคอร์เนลเอง (linux_wayland.rs, linux_dbus.rs): มีคนโทรมาให้เรียกตัวนี้
     inner: SpinLock<Inner>,
 }
 
@@ -185,7 +185,7 @@ impl Local {
             arrived: AtomicU32::new(0),
             full: AtomicU32::new(0),
             timeouts: SpinLock::new([0; 2]),
-            door: false,
+            door: None,
             inner: SpinLock::new(Inner { link: Link::New, name: None, peer: None, inbox: VecDeque::new(), bytes: 0, ended: false, mute: false, closed: false, reset: false, crowded: false, me: Who::me(), them: None }),
         })
     }
@@ -306,8 +306,8 @@ impl Local {
         if r < 0 {
             return Err(r);
         }
-        if target.door {
-            wayland::wake();
+        if let Some(wake) = target.door {
+            wake();
         }
         tasks::ring(target.came());
         Ok(())
@@ -315,11 +315,11 @@ impl Local {
 
     // ---------- ฝั่งเคอร์เนล (งานของเคอร์เนลเป็นปลายหนึ่งของสาย): ไม่มีวันรอ ----------
 
-    // socket ที่เคอร์เนลฟังอยู่ ผูกกับไฟล์เลขนี้ คนโทรมา = wayland::wake
-    pub fn doorway(file: u64) -> Arc<Local> {
+    // socket ที่เคอร์เนลฟังอยู่ ผูกกับไฟล์เลขนี้ คนโทรมา = wake
+    pub fn doorway(file: u64, wake: fn()) -> Arc<Local> {
         let mut door = Local::new(Kind::Stream);
         if let Some(d) = Arc::get_mut(&mut door) {
-            d.door = true;
+            d.door = Some(wake);
             d.inner.lock().link = Link::Listening { waiting: VecDeque::new(), most: 64 };
         }
         let mut names = NAMES.lock();

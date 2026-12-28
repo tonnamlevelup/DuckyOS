@@ -18,6 +18,7 @@ fn hex(b: &[u8]) -> String {
 
 fn talk() {
     let mut station: Option<Station> = None;
+    let mut asked = None;
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
         let words: Vec<&str> = line.split(' ').collect();
@@ -26,6 +27,7 @@ fn talk() {
             // new OWN BEACON SSID PASSWORD NONCE
             "new" => {
                 let n = Network::from_beacon(&unhex(words[2]), 6, -50, 0).unwrap();
+                println!("fast {:?}", n.fast);
                 println!("network {:?} ch {} rates {}", n.security, n.channel, hex(&n.rates));
                 let ssid = unhex(words[3]);
                 let master = if words[4] == "-" { None } else { Some(master_key(words[4], &ssid).unwrap()) };
@@ -33,6 +35,9 @@ fn talk() {
             }
             "talk" => out.send.push(station.as_ref().unwrap().ask_to_talk()),
             "join" => out.send.push(station.as_ref().unwrap().ask_to_join()),
+            "clock" => station.as_mut().unwrap().clock(words[1].parse().unwrap(), &mut out),
+            "accept" => out.send.push(station.as_mut().unwrap().answer_batch(asked.unwrap(), true)),
+            "refuse" => out.send.push(station.as_mut().unwrap().answer_batch(asked.unwrap(), false)),
             "bye" => out.send.push(station.as_ref().unwrap().goodbye()),
             "in" => station.as_mut().unwrap().input(&unhex(words[1]), &mut out),
             "out" => match station.as_mut().unwrap().wrap(&unhex(words[1])) {
@@ -40,6 +45,10 @@ fn talk() {
                 None => println!("closed"),
             },
             _ => panic!(),
+        }
+        for b in &out.batches {
+            asked = Some(*b);
+            println!("batch {:?}", b);
         }
         out.send.iter().for_each(|f| println!("send {}", hex(f)));
         out.deliver.iter().for_each(|f| println!("got {}", hex(f)));
@@ -73,11 +82,24 @@ fn main() {
     beacon.extend([0, 0]);
     beacon.extend([0; 8]);
     beacon.extend([100, 0, 0x11, 4, 0, 1, b'x', 48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 2, 0, 0]);
+    // เครือข่ายแบบ n/ac: ให้เฟรมมั่ววิ่งผ่านการเรียงชุดด้วย
+    let mut faster = beacon.clone();
+    faster[33] = 0; // ช่วงห่าง 100
+    faster.extend([221, 7, 0, 0x50, 0xF2, 2, 0, 1, 0, 45, 26, 0x6E, 0, 3 | 5 << 2, 0xFF, 0xFF]);
+    faster.extend([0; 21]);
+    faster.extend([61, 22, 36, 5]);
+    faster.extend([0; 20]);
+    faster.extend([191, 12, 0x20, 0, 0x80, 1, 0xFA, 0xFF, 0, 0, 0xFA, 0xFF, 0, 0, 192, 5, 1, 42, 0, 0, 0]);
+    let fast = Network::from_beacon(&faster, 36, -40, 0).unwrap().fast.unwrap();
+    assert_eq!((fast.width, fast.place, fast.ac, fast.best, fast.short), (80, 1, true, [Some(9), Some(9)], true));
+    let mut less = fast;
+    less.at_most(40);
+    assert_eq!((less.width, less.place), (40, 0));
     let mut heard = Vec::new();
     let start = std::time::Instant::now();
     let mut rounds = 0u64;
     while start.elapsed().as_secs() < 5 {
-        let mut b = beacon.clone();
+        let mut b = if random() % 2 == 0 { beacon.clone() } else { faster.clone() };
         for _ in 0..random() % 6 {
             let at = random() as usize % b.len();
             b[at] = random() as u8;
@@ -87,14 +109,17 @@ fn main() {
             let _ = n.name();
             remember(&mut heard, n);
         }
-        let n = Network::from_beacon(&beacon, 1, -40, 0).unwrap();
+        let n = Network::from_beacon(if random() % 2 == 0 { &beacon } else { &faster }, 1, -40, 0).unwrap();
         assert_eq!(n.security, Security::Wpa2);
         let mut s = Station::new(own, n, b"x", Some(k), [7; 32]);
         s.joined = random() % 4 != 0;
-        for _ in 0..50 {
+        for tid in 0..8 {
+            s.answer_batch(Batch::Start { tid, first: random() as u16 & 0xFFF, window: 64, token: 1, policy: 2, timeout: 0 }, random() % 2 == 0);
+        }
+        for turn in 0..50 {
             let mut f: Vec<u8> = (0..random() % 220).map(|_| random() as u8).collect();
             if f.len() >= 24 {
-                f[0] = [0x08, 0x88, 0x08, 0xB0, 0x10, 0xC0][random() as usize % 6];
+                f[0] = [0x08, 0x88, 0x88, 0xB0, 0x10, 0xD0, 0x84, 0xC0][random() as usize % 8];
                 f[1] = [2, 2, 0x42, 0][random() as usize % 4];
                 f[4..10].copy_from_slice(if random() % 4 == 0 { &[255; 6] } else { &own });
                 f[10..16].copy_from_slice(&bssid);
@@ -110,7 +135,12 @@ fn main() {
                 }
             }
             let mut out = Output::default();
+            if f.len() > 40 && f[0] == 0xD0 {
+                f[1] = 0;
+                (f[24], f[25]) = (3, [0, 2, 1][random() as usize % 3]);
+            }
             s.input(&f, &mut out);
+            s.clock(turn, &mut out);
             assert!(out.deliver.is_empty() && !out.news.contains(&News::Ready));
             rounds += 1;
         }

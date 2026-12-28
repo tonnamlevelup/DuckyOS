@@ -6,10 +6,14 @@
 //   ลายเซ็น (MIC) ในข้อความแต่ละใบจะถูกก็ต่อเมื่อได้กุญแจตัวเดียวกัน = รู้รหัสผ่านเหมือนกัน
 // - หลังจากนั้นทุกเฟรมเข้ารหัสด้วย AES (CCMP) และมีเลขลำดับที่ห้ามซ้ำ: คนที่อัดเฟรมเก่าไว้แล้วส่งซ้ำจะถูกทิ้ง
 //
+// - ความเร็วแบบใหม่ (802.11n/ac): ช่องสัญญาณกว้างขึ้น สองสายพร้อมกัน และเราเตอร์ส่งหลายสิบเฟรมติดกันแล้วรอคำตอบทีเดียว (A-MPDU)
+//   เฟรมที่หายในชุดถูกส่งใหม่ทีหลัง จึงมาถึงไม่เรียงกัน: `Queue` เรียงให้ตามเลขลำดับก่อนถอดรหัส
+//
 // ความปลอดภัย ห้ามผ่อน:
 // - ทุกค่าที่มาจากอากาศต้องตรวจความยาวก่อนอ่าน
 // - กุญแจเดิมห้ามติดตั้งซ้ำ (เลขลำดับจะกลับไปเริ่มใหม่ = ช่องโหว่ KRACK)
-// - เครือข่ายที่มีรหัส: เฟรมข้อมูลที่ไม่เข้ารหัสถูกทิ้ง ยกเว้นข้อความจับมือ, เฟรมที่ถูกแบ่งหรือรวมมา (FragAttacks) ถูกทิ้ง
+// - เครือข่ายที่มีรหัส: เฟรมข้อมูลที่ไม่เข้ารหัสถูกทิ้ง ยกเว้นข้อความจับมือ, เฟรมที่ถูกแบ่งมาถูกทิ้ง
+// - เฟรมที่รวมหลายก้อน (A-MSDU) รับเฉพาะที่เข้ารหัส และทิ้งทั้งเฟรมถ้าก้อนแรกหน้าตาเป็นเฟรมธรรมดาที่ถูกพลิกบิต (FragAttacks, CVE-2020-24588)
 // - รหัสผ่านและกุญแจห้ามออกทาง log หรือ serial
 
 use aes::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
@@ -328,6 +332,83 @@ pub struct Network {
     pub dtim: (u8, u8),   // (อีกกี่ beacon, ทุกกี่ beacon) ที่เราเตอร์จะส่งของที่ส่งถึงทุกคน
     pub clock: u64,       // นาฬิกาของเราเตอร์ใน beacon
     pub heard: u32,       // นาฬิกาของการ์ดตอนได้ยิน
+    pub fast: Option<Fast>, // ใช้ 802.11n/ac ได้
+}
+
+// สิ่งที่เราเตอร์รุ่น 802.11n/ac ประกาศ (ตัดให้เหลือเท่าที่เราใช้ได้แล้ว)
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Fast {
+    pub width: u8,        // กว้างกี่ MHz: 20 40 80
+    pub place: u8,        // ช่องหลักของเราอยู่ตรงไหนของช่วงกว้าง (ภาษาของการ์ด: 0 = ชิดกลางด้านล่าง, 1 = ถัดลงไป, 4 = ชิดกลางด้านบน, 5 = ถัดขึ้นไป)
+    pub ac: bool,         // 802.11ac (ไม่ใช่ = 802.11n)
+    pub best: [Option<u8>; 2], // MCS สูงสุดเมื่อส่งหนึ่งสาย / สองสาย
+    pub short: bool,      // เว้นช่วงระหว่างสัญลักษณ์สั้นได้ (เร็วขึ้น 10%) ที่ความกว้างนี้
+    pub batch: u8,        // รับเป็นชุดได้ใหญ่แค่ไหน และต้องเว้นช่วงในชุดเท่าไร (ตามที่ประกาศ)
+    pub batch_ac: u8,
+    pub mixed: u8,        // มีเครื่องรุ่นเก่าอยู่ในวงไหม
+}
+
+impl Fast {
+    // จากรายการใน beacon: ความสามารถ n, สภาพวง n, ความสามารถ ac, สภาพวง ac
+    fn new(channel: u8, can: &[u8], ring: &[u8], can_ac: Option<&[u8]>, ring_ac: Option<&[u8]>) -> Option<Fast> {
+        if can.len() < 26 || ring.len() < 22 || ring[0] != channel {
+            return None;
+        }
+        let bits = u16::from_le_bytes([can[0], can[1]]);
+        let full = |b: u8| if b == 0 { None } else { Some(7 - b.leading_zeros() as u8) }; // MCS สูงสุดที่ติ๊กไว้
+        let mut f = Fast {
+            width: 20,
+            best: [full(can[3]), full(can[4])],
+            short: bits & 1 << 5 != 0,
+            batch: can[2],
+            mixed: ring[2] & 3,
+            ..Fast::default()
+        };
+        f.best[0]?;
+        // กว้างกว่า 20 MHz เฉพาะย่าน 5 GHz: ย่าน 2.4 มีที่แค่สามช่อง เพื่อนบ้านจะเดือดร้อน
+        let second = ring[1] & 3;
+        if channel > 14 && bits & 1 << 1 != 0 && ring[1] & 1 << 2 != 0 && (second == 1 || second == 3) {
+            f.width = 40;
+            f.place = if second == 1 { 0 } else { 4 };
+            f.short = bits & 1 << 6 != 0;
+        }
+        if let (true, Some(can), Some(ring)) = (channel > 14, can_ac.filter(|c| c.len() >= 12), ring_ac.filter(|r| r.len() >= 5)) {
+            f.ac = true;
+            let bits = u32::from_le_bytes([can[0], can[1], can[2], can[3]]);
+            let map = u16::from_le_bytes([can[4], can[5]]); // สายละสองบิต: 0 = ถึง 7, 1 = ถึง 8, 2 = ถึง 9, 3 = ไม่ได้
+            f.best = [0, 2].map(|at| match map >> at & 3 {
+                3 => None,
+                n => Some(7 + n as u8),
+            });
+            f.best[0]?;
+            f.batch_ac = (bits >> 23 & 7) as u8;
+            // ช่วง 80 MHz มีสี่ช่อง กลางช่วงห่างจากช่องหลัก 2 หรือ 6
+            let place = match channel as i32 - ring[1] as i32 {
+                -6 => Some(1),
+                -2 => Some(0),
+                2 => Some(4),
+                6 => Some(5),
+                _ => None,
+            };
+            if let (40, 1, Some(place)) = (f.width, ring[0], place) {
+                f.width = 80;
+                f.place = place;
+                f.short = bits & 1 << 5 != 0;
+            }
+        }
+        Some(f)
+    }
+
+    // ใช้ได้ไม่กว้างเกินนี้ (การ์ดหรือกฎของช่องนี้ไม่ยอม)
+    pub fn at_most(&mut self, width: u8) {
+        if width < self.width {
+            if self.width == 80 && width == 40 {
+                // คู่ของช่องหลักอยู่ข้างบนหรือข้างล่าง
+                self.place = if matches!(self.place, 1 | 4) { 0 } else { 4 };
+            }
+            self.width = width;
+        }
+    }
 }
 
 fn elements(mut rest: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
@@ -360,7 +441,9 @@ impl Network {
             dtim: (0, 0),
             clock: u64::from_le_bytes(frame[24..32].try_into().ok()?),
             heard,
+            fast: None,
         };
+        let (mut can, mut ring, mut can_ac, mut ring_ac, mut ranks) = (None, None, None, None, false);
         for (kind, body) in elements(&frame[36..]) {
             match kind {
                 // เราเตอร์ที่ซ่อนชื่อส่งชื่อว่าง หรือศูนย์ล้วนเท่าความยาวจริง
@@ -373,9 +456,20 @@ impl Network {
                     n.security = security(body);
                     n.rsn = body.to_vec();
                 }
-                61 if !body.is_empty() => n.channel = body[0],
+                45 => can = Some(body),
+                61 if !body.is_empty() => {
+                    n.channel = body[0];
+                    ring = Some(body);
+                }
+                191 => can_ac = Some(body),
+                192 => ring_ac = Some(body),
+                221 if body.starts_with(&[0x00, 0x50, 0xF2, 2]) => ranks = true, // WMM: แยกลำดับความสำคัญ (ต้องมีจึงใช้ n/ac ได้)
                 _ => {}
             }
+        }
+        // มาตรฐานห้ามใช้ความเร็วใหม่กับการเข้ารหัสแบบเก่า
+        if let (Some(can), Some(ring), true, Security::Open | Security::Wpa2) = (can, ring, ranks, n.security) {
+            n.fast = Fast::new(n.channel, can, ring, can_ac, ring_ac);
         }
         Some(n)
     }
@@ -425,6 +519,85 @@ pub fn remember(list: &mut Vec<Network>, mut n: Network) {
     }
 }
 
+// ---------- เรียงเฟรมที่มาเป็นชุด ----------
+
+const WINDOW: u16 = 64;
+const PATIENCE: u64 = 10; // รอเฟรมที่ขาดนานสุดกี่ tick (100 ms)
+
+// หนึ่งลำดับความสำคัญ (TID): เฟรมที่มาก่อนเวลารอที่นี่จนกว่าตัวที่ขาดจะมา หรือรอไม่ไหวแล้ว
+struct Queue {
+    next: u16, // เลขลำดับที่รออยู่ (12 บิต วนกลับ)
+    held: Vec<(u16, Vec<u8>)>,
+    since: u64, // เริ่มรอเมื่อไร
+}
+
+// b อยู่หลัง a กี่เลข
+fn ahead(a: u16, b: u16) -> u16 {
+    b.wrapping_sub(a) & 0xFFF
+}
+
+impl Queue {
+    // ปล่อยทุกเฟรมที่เลขก่อน until แล้วต่อด้วยตัวที่เรียงกันพอดี
+    fn release(&mut self, until: u16, out: &mut Vec<Vec<u8>>) {
+        let limit = ahead(self.next, until);
+        let next = self.next;
+        self.held.sort_by_key(|h| ahead(next, h.0));
+        let early = self.held.iter().take_while(|h| ahead(next, h.0) < limit).count();
+        out.extend(self.held.drain(..early).map(|h| h.1));
+        self.next = until;
+        let mut ready = 0;
+        while self.held.get(ready).is_some_and(|h| h.0 == self.next) {
+            self.next = self.next + 1 & 0xFFF;
+            ready += 1;
+        }
+        out.extend(self.held.drain(..ready).map(|h| h.1));
+    }
+
+    fn arrive(&mut self, number: u16, frame: &[u8], now: u64, out: &mut Vec<Vec<u8>>) {
+        let far = ahead(self.next, number);
+        if far >= 0x800 {
+            return; // เลขเก่า: ได้ไปแล้ว หรือเลิกรอไปแล้ว
+        }
+        if far == 0 && self.held.is_empty() {
+            self.next = number + 1 & 0xFFF;
+            out.push(frame.to_vec());
+            return;
+        }
+        if self.held.iter().any(|h| h.0 == number) {
+            return;
+        }
+        if self.held.is_empty() {
+            self.since = now;
+        }
+        self.held.push((number, frame.to_vec()));
+        let before = self.next;
+        // เกินหน้าต่าง: เราเตอร์เลิกส่งตัวเก่าแล้ว
+        let until = if far >= WINDOW { number.wrapping_sub(WINDOW - 1) & 0xFFF } else { self.next };
+        self.release(until, out);
+        if self.next != before {
+            self.since = now;
+        }
+    }
+
+    // รอนานเกินไป: ข้ามตัวที่ขาด (ชั้น TCP จะขอใหม่เอง)
+    fn tire(&mut self, now: u64, out: &mut Vec<Vec<u8>>) {
+        if !self.held.is_empty() && now > self.since + PATIENCE {
+            let next = self.next;
+            if let Some(first) = self.held.iter().map(|h| h.0).min_by_key(|n| ahead(next, *n)) {
+                self.release(first, out);
+                self.since = now;
+            }
+        }
+    }
+}
+
+// เราเตอร์ขอส่งเป็นชุด: ต้องบอกการ์ดก่อนแล้วค่อยตอบ (wifi.rs ทำ)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Batch {
+    Start { tid: u8, first: u16, window: u16, token: u8, policy: u16, timeout: u16 },
+    Stop { tid: u8 },
+}
+
 // ---------- เราในฐานะสมาชิกของเครือข่าย ----------
 
 // สิ่งที่เราขอ: AES ทั้งคู่และกลุ่ม พิสูจน์ตัวด้วยรหัสผ่าน (ต้องส่งเหมือนกันทุกไบต์ทั้งตอนขอเข้าร่วมและตอนจับมือ)
@@ -458,6 +631,7 @@ pub enum News {
 pub struct Output {
     pub send: Vec<Vec<u8>>,    // เฟรมที่ต้องส่งออกอากาศทันที (ตามลำดับ)
     pub deliver: Vec<Vec<u8>>, // เฟรม Ethernet ที่ได้รับ
+    pub batches: Vec<Batch>,
     pub news: Vec<News>,
 }
 
@@ -473,6 +647,8 @@ pub struct Station {
     group: [Option<Cipher>; 4],
     pub joined: bool,
     pub ready: bool,
+    queues: [Option<Queue>; 16],
+    now: u64,
     pub asked: u32, // เราเตอร์ถามรหัสมากี่ครั้ง: ถามซ้ำทั้งที่ตอบแล้ว = รหัสผ่านน่าจะผิด
 }
 
@@ -491,6 +667,8 @@ impl Station {
             group: [None, None, None, None],
             joined: false,
             ready: false,
+            queues: [const { None }; 16],
+            now: 0,
             asked: 0,
         }
     }
@@ -550,7 +728,46 @@ impl Station {
         if self.master.is_some() {
             f.extend_from_slice(&OUR_RSN);
         }
+        if let Some(fast) = self.network.fast {
+            // n: เว้นช่วงสั้นได้ ไม่ปิดเสาเพื่อประหยัดไฟ รับชุดได้ 64 KB สองสาย MCS 0-15
+            let wide: u16 = if self.network.channel > 14 { 1 << 1 | 1 << 6 } else { 0 };
+            f.extend_from_slice(&[45, 26]);
+            f.extend_from_slice(&(wide | 0x0C | 1 << 5).to_le_bytes());
+            f.extend_from_slice(&[3 | 5 << 2, 0xFF, 0xFF]);
+            f.extend_from_slice(&[0; 21]);
+            if fast.ac {
+                // ac: เฟรมใหญ่สุด 3895 เว้นช่วงสั้นที่ 80 MHz ชุดละ 64 KB เสาคงที่ สองสาย MCS 0-9
+                f.extend_from_slice(&[191, 12]);
+                f.extend_from_slice(&(1u32 << 5 | 3 << 23 | 1 << 28 | 1 << 29).to_le_bytes());
+                f.extend_from_slice(&[0xFA, 0xFF, 0, 0, 0xFA, 0xFF, 0, 0]);
+            }
+            f.extend_from_slice(&[221, 7, 0x00, 0x50, 0xF2, 2, 0, 1, 0]);
+        }
         f
+    }
+
+    // คำตอบของการขอส่งเป็นชุด
+    pub fn answer_batch(&mut self, b: Batch, accept: bool) -> Vec<u8> {
+        let mut f = self.manage(0xD0);
+        if let Batch::Start { tid, first, window, token, policy, timeout } = b {
+            if accept {
+                self.queues[tid as usize & 15] = Some(Queue { next: first, held: Vec::new(), since: self.now });
+            }
+            f.extend_from_slice(&[3, 1, token]);
+            f.extend_from_slice(&(if accept { 0u16 } else { 37 }).to_le_bytes());
+            // ในชุดห้ามมีเฟรมที่รวมหลายก้อน (บิต 0 = 0)
+            f.extend_from_slice(&(policy & 2 | (tid as u16) << 2 | window << 6).to_le_bytes());
+            f.extend_from_slice(&timeout.to_le_bytes());
+        }
+        f
+    }
+
+    // เวลาเดิน: เฟรมที่รอนานเกินไปปล่อยเลย
+    pub fn clock(&mut self, now: u64, out: &mut Output) {
+        self.now = now;
+        let mut ready = Vec::new();
+        self.queues.iter_mut().flatten().for_each(|q| q.tire(now, &mut ready));
+        ready.iter().for_each(|f| self.received(f, true, out));
     }
 
     pub fn goodbye(&self) -> Vec<u8> {
@@ -562,15 +779,20 @@ impl Station {
     // เฟรม Ethernet → เฟรม 802.11 (เข้ารหัสเมื่อ sealed)
     fn data(&mut self, to: &[u8], from: &[u8], kind: &[u8], body: &[u8], sealed: bool) -> Vec<u8> {
         let mut f = Vec::with_capacity(24 + CCMP + 8 + body.len() + MIC);
-        f.extend_from_slice(&[0x08, 0x01, 0, 0]);
+        // n/ac บังคับให้บอกลำดับความสำคัญ (QoS) ทุกเฟรม ยกเว้นข้อความจับมือที่ส่งแบบเดิมได้
+        let ranked = self.network.fast.is_some() && kind != EAPOL;
+        f.extend_from_slice(&[if ranked { 0x88 } else { 0x08 }, 0x01, 0, 0]);
         f.extend_from_slice(&self.network.bssid);
         f.extend_from_slice(from);
         f.extend_from_slice(to);
         f.extend_from_slice(&[0, 0]);
+        if ranked {
+            f.extend_from_slice(&[0, 0]);
+        }
         match self.pair.as_mut().filter(|_| sealed) {
             Some(cipher) => {
                 f[1] |= 0x40;
-                let head: [u8; 24] = f[..24].try_into().unwrap_or([0; 24]);
+                let head = f.clone();
                 cipher.seal(&head, 0, &[&LLC, kind, body], &mut f);
             }
             None => [&LLC, kind, body].iter().for_each(|p| f.extend_from_slice(p)),
@@ -589,6 +811,15 @@ impl Station {
     // ---------- รับ ----------
 
     pub fn input(&mut self, f: &[u8], out: &mut Output) {
+        if f.len() >= 20 && f[0] == 0x84 && f[4..10] == self.own && f[10..16] == self.network.bssid {
+            // เราเตอร์เลิกส่งเฟรมเก่าของชุดนี้แล้ว (block ack request): เริ่มนับจากเลขนี้
+            let (tid, first) = (f[17] >> 4, u16::from_le_bytes([f[18], f[19]]) >> 4);
+            let mut ready = Vec::new();
+            if let Some(q) = self.queues[tid as usize].as_mut().filter(|q| ahead(q.next, first) < 0x800) {
+                q.release(first, &mut ready);
+            }
+            return ready.iter().for_each(|f| self.received(f, true, out));
+        }
         if f.len() < 24 || f[0] & 3 != 0 || f[10..16] != self.network.bssid {
             return;
         }
@@ -598,7 +829,17 @@ impl Station {
         }
         match f[0] >> 2 & 3 {
             0 if f[1] & 0x40 == 0 => self.managed(f, to_us, out),
-            2 if f[0] & 0x40 == 0 && f[1] & 3 == 2 => self.received(f, to_us, out),
+            2 if f[0] & 0x40 == 0 && f[1] & 3 == 2 => {
+                let tid = if f[0] & 0x80 != 0 && f.len() >= 26 && to_us { f[24] as usize & 15 } else { 99 };
+                match self.queues.get_mut(tid).and_then(|q| q.as_mut()) {
+                    Some(q) => {
+                        let mut ready = Vec::new();
+                        q.arrive(u16::from_le_bytes([f[22], f[23]]) >> 4, f, self.now, &mut ready);
+                        ready.iter().for_each(|f| self.received(f, true, out));
+                    }
+                    None => self.received(f, to_us, out),
+                }
+            }
             _ => {}
         }
     }
@@ -621,6 +862,30 @@ impl Station {
                 }
                 (why, _) => out.news.push(News::Refused(why.unwrap_or(1))),
             },
+            0xD0 if to_us && self.joined && f.get(24) == Some(&3) => match (f.get(25), word(26)) {
+                // ขอส่งเป็นชุด: เลขคำถาม, เงื่อนไข (นโยบาย, TID, ขนาด), หมดอายุ, เลขลำดับแรก
+                (Some(0), _) if f.len() >= 33 => {
+                    let at = |i: usize| u16::from_le_bytes([f[i], f[i + 1]]);
+                    let (terms, timeout, first) = (at(27), at(29), at(31) >> 4);
+                    let window = match terms >> 6 {
+                        0 => WINDOW,
+                        n => n.min(WINDOW),
+                    };
+                    out.batches.push(Batch::Start { tid: (terms >> 2 & 15) as u8, first, window, token: f[26], policy: terms, timeout });
+                }
+                // เลิกส่งเป็นชุด (เฉพาะชุดที่เราเตอร์เป็นคนส่ง)
+                (Some(2), Some(terms)) if terms & 1 << 11 != 0 => {
+                    let tid = (terms >> 12) as u8;
+                    let mut ready = Vec::new();
+                    if let Some(mut q) = self.queues[tid as usize].take() {
+                        let end = q.next.wrapping_add(0x7FF) & 0xFFF;
+                        q.release(end, &mut ready);
+                        out.batches.push(Batch::Stop { tid });
+                    }
+                    ready.iter().for_each(|f| self.received(f, true, out));
+                }
+                _ => {}
+            },
             0xC0 | 0xA0 => {
                 self.joined = false;
                 self.ready = false;
@@ -632,10 +897,11 @@ impl Station {
 
     fn received(&mut self, f: &[u8], to_us: bool, out: &mut Output) {
         let head = head_length(f);
-        if !self.joined || f.len() < head || (head > 24 && f[24] & 0x80 != 0) || f[16..22] == self.own {
-            return; // หลายก้อนรวมในเฟรมเดียว (เราไม่เคยขอ) หรือเสียงสะท้อนของตัวเอง
-        }
         let sealed = f[1] & 0x40 != 0;
+        let several = head > 24 && f.len() > 24 && f[24] & 0x80 != 0; // หลายก้อนรวมในเฟรมเดียว (A-MSDU)
+        if !self.joined || f.len() < head || f[16..22] == self.own || several && !(sealed && to_us && self.network.fast.is_some()) {
+            return; // หรือเสียงสะท้อนของตัวเอง
+        }
         let body = if sealed {
             // ถึงเราคนเดียวต้องใช้กุญแจคู่ ถึงทุกคนต้องใช้กุญแจกลุ่ม ห้ามสลับ
             let Some(&slot) = f.get(head + 3) else { return };
@@ -648,6 +914,9 @@ impl Station {
         } else {
             f[head..].to_vec()
         };
+        if several {
+            return self.unpack(&body, out);
+        }
         if body.len() < 8 || body[..6] != LLC {
             return;
         }
@@ -665,6 +934,27 @@ impl Station {
         e.extend_from_slice(&f[16..22]);
         e.extend_from_slice(&body[6..]);
         out.deliver.push(e);
+    }
+
+    // เฟรมที่รวมหลายก้อน: (ถึง 6, จาก 6, ยาว 2, เนื้อ) เติมให้หาร 4 ลงตัว ต่อกัน
+    fn unpack(&mut self, body: &[u8], out: &mut Output) {
+        // บิตที่บอกว่า "รวมหลายก้อน" ไม่อยู่ในลายเซ็น: คนกลางทางพลิกได้ เฟรมธรรมดาที่ถูกพลิกจะขึ้นต้นด้วยหัว LLC ตรงที่ควรเป็นที่อยู่
+        if !self.ready || body.starts_with(&LLC) {
+            return;
+        }
+        let mut rest = body;
+        while rest.len() >= 14 {
+            let length = u16::from_be_bytes([rest[12], rest[13]]) as usize;
+            let Some(inside) = rest.get(14..14 + length) else { return };
+            let fits = rest[..6] == self.own || rest[0] & 1 != 0;
+            if fits && rest[6..12] != self.own && inside.len() >= 8 && inside[..6] == LLC && inside[6..8] != EAPOL {
+                let mut e = Vec::with_capacity(length + 6);
+                e.extend_from_slice(&rest[..12]);
+                e.extend_from_slice(&inside[6..]);
+                out.deliver.push(e);
+            }
+            rest = rest.get((14 + length).next_multiple_of(4)..).unwrap_or(&[]);
+        }
     }
 
     // ---------- จับมือ ----------

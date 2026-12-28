@@ -10,7 +10,7 @@ extern crate alloc;
 use ui::gfx::{text_width, text_width_big, Canvas, Rect, Rgb};
 use ui::keyboard::Key;
 use ui::rtc::{self, DateTime};
-use ui::theme::{BUTTON, CARD_HOVER, DIM, LINE, PAGE, TEXT, WHITE};
+use ui::theme::{Tone, BUTTON, CARD_HOVER, DIM, LINE, PAGE, TEXT, WHITE};
 use alloc::format;
 
 pub const PIXEL_WIDTH: i32 = 300;
@@ -22,11 +22,13 @@ const RADIUS: i32 = 112;
 const START_BUTTON: Rect = Rect::new(40, 388, 104, 32);
 const RESET_BUTTON: Rect = Rect::new(156, 388, 104, 32);
 
-const FACE: Rgb = Rgb(240, 240, 244);
-const MARK: Rgb = Rgb(40, 40, 48);
-const HAND: Rgb = Rgb(30, 30, 36);
-const GREEN: Rgb = Rgb(46, 160, 88);
-const SECOND_HAND: Rgb = Rgb(235, 72, 60);
+// หน้าปัดสว่างเสมอ หน้าตา Ducky = ครีม น้ำตาล ส้ม
+const FACE: Tone = Tone(Rgb(240, 240, 244), Rgb(240, 240, 244)).duck(Rgb(255, 240, 216), Rgb(255, 252, 245));
+const MARK: Tone = Tone(Rgb(40, 40, 48), Rgb(40, 40, 48)).duck(Rgb(92, 62, 34), Rgb(92, 62, 34));
+const HAND: Tone = Tone(Rgb(30, 30, 36), Rgb(30, 30, 36)).duck(Rgb(66, 42, 22), Rgb(66, 42, 22));
+const START: Tone = Tone(Rgb(46, 160, 88), Rgb(46, 160, 88)).duck(Rgb(240, 112, 10), Rgb(240, 112, 10));
+const SECOND_HAND: Tone = Tone(Rgb(235, 72, 60), Rgb(235, 72, 60)).duck(Rgb(240, 112, 10), Rgb(240, 112, 10));
+const STOP: Rgb = Rgb(214, 66, 54);
 
 const PI: f64 = 3.141592653589793;
 
@@ -166,15 +168,15 @@ impl Clock {
 
         // หน้าปัด: ขีดนาที (ขีดชั่วโมงหนาและยาวกว่า) + ตัวเลข
         disc(c, CENTER_X, CENTER_Y, RADIUS + 5, LINE.now());
-        disc(c, CENTER_X, CENTER_Y, RADIUS, FACE);
+        disc(c, CENTER_X, CENTER_Y, RADIUS, FACE.now());
         for i in 0..60 {
             let (long, width) = if i % 5 == 0 { (9, 2.6) } else { (4, 1.2) };
             let at = i as f64 / 60.0;
-            line(c, point(at, RADIUS - 5 - long), point(at, RADIUS - 5), width, MARK);
+            line(c, point(at, RADIUS - 5 - long), point(at, RADIUS - 5), width, MARK.now());
         }
         for (number, label) in [(12, "12"), (3, "3"), (6, "6"), (9, "9")] {
             let (px, py) = point(number as f64 / 12.0, RADIUS - 28);
-            c.draw_text_bold(px as i32 - text_width(label) / 2, py as i32 - 8, label, MARK);
+            c.draw_text_bold(px as i32 - text_width(label) / 2, py as i32 - 8, label, MARK.now());
         }
 
         // เข็ม: ชั่วโมงเลื่อนตามนาที นาทีเลื่อนตามวินาที (ไม่กระโดดทีละช่อง)
@@ -182,11 +184,11 @@ impl Clock {
         let seconds = t.second as f64;
         let minutes = t.minute as f64 + seconds / 60.0;
         let hours = (t.hour % 12) as f64 + minutes / 60.0;
-        let hands = [(hours / 12.0, 56, 6.0, HAND), (minutes / 60.0, 86, 4.0, HAND), (seconds / 60.0, 96, 1.8, SECOND_HAND)];
+        let hands = [(hours / 12.0, 56, 6.0, HAND.now()), (minutes / 60.0, 86, 4.0, HAND.now()), (seconds / 60.0, 96, 1.8, SECOND_HAND.now())];
         for (fraction, length, width, color) in hands {
             line(c, (CENTER_X as f32, CENTER_Y as f32), point(fraction, length), width, color);
         }
-        disc(c, CENTER_X, CENTER_Y, 5, SECOND_HAND);
+        disc(c, CENTER_X, CENTER_Y, 5, SECOND_HAND.now());
 
         // เวลาแบบตัวเลข + วันที่
         let middle = |w: i32| (PIXEL_WIDTH - w) / 2;
@@ -203,7 +205,7 @@ impl Clock {
         let watch = format!("{:02}:{:02}.{:02}", total_seconds / 60 % 100, total_seconds % 60, hundredths);
         c.draw_text_scaled(middle(text_width_big(&watch)), 348, &watch, TEXT.now(), 2);
 
-        let (label, color) = if self.running { ("Stop", SECOND_HAND) } else { ("Start", GREEN) };
+        let (label, color) = if self.running { ("Stop", STOP) } else { ("Start", START.now()) };
         for (r, label, color, ink) in [(START_BUTTON, label, color, WHITE), (RESET_BUTTON, "Reset", BUTTON.now(), TEXT.now())] {
             let hot = self.hot == Some(r);
             c.blend_round(r, 8, if hot && color == BUTTON.now() { CARD_HOVER.now() } else { color }, 255);

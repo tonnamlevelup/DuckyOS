@@ -97,10 +97,16 @@ pub fn open_door() {
         }
         let _ = fs.chown(&dir, cred.uid, cred.gid).and_then(|_| fs.chmod(&dir, 0o700));
     }
-    let path = format!("{}/{}", dir, DISPLAY);
-    let _ = FS.lock().remove(&path); // ของเก่าจากการเปิดเครื่องครั้งก่อน
-    let Ok(id) = FS.lock().make_special(&path, SOCKET_FILE, 0o600) else { return };
-    let door = Local::doorway(id);
+    let make = |name: &str, wake: fn()| {
+        let path = format!("{}/{}", dir, name);
+        let _ = FS.lock().remove(&path); // ของเก่าจากการเปิดเครื่องครั้งก่อน
+        let id = FS.lock().make_special(&path, SOCKET_FILE, 0o600).ok()?;
+        Some(Local::doorway(id, wake))
+    };
+    if let Some(door) = make(dbus::FILE, dbus::wake) {
+        dbus::add_door(cred.uid, door);
+    }
+    let Some(door) = make(DISPLAY, wake) else { return };
     let mut doors = DOORS.lock();
     doors.retain(|d| d.0 != cred.uid);
     doors.push((cred.uid, door));
@@ -140,6 +146,7 @@ fn first_settings() {
 // GSETTINGS_BACKEND: โปรแกรม GNOME เก็บค่าที่ตั้งไว้ลงไฟล์ตรง ๆ ไม่ต้องมี D-Bus
 pub fn environment(uid: u32) -> Vec<String> {
     let mut vars = alloc::vec![format!("XDG_RUNTIME_DIR=/{}", runtime_dir(uid)), format!("WAYLAND_DISPLAY={}", DISPLAY)];
+    vars.push(format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/{}/{}", runtime_dir(uid), dbus::FILE));
     for v in ["XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=DuckyOS", "GDK_BACKEND=wayland", "QT_QPA_PLATFORM=wayland", "GSK_RENDERER=cairo", "MOZ_ENABLE_WAYLAND=1", "GSETTINGS_BACKEND=keyfile"] {
         vars.push(String::from(v));
     }
@@ -151,6 +158,10 @@ pub fn environment(uid: u32) -> Vec<String> {
         vars.push(String::from("ADW_DEBUG_COLOR_SCHEME=prefer-dark"));
     }
     vars
+}
+
+pub fn is_logged_in(uid: u32) -> bool {
+    USER.load(Ordering::SeqCst) == uid
 }
 
 pub fn log_in(uid: u32) {
@@ -228,7 +239,7 @@ fn serve() -> String {
 
 // เปิดหน้าต่างบน desktop นี้ได้ไหม: โปรแกรมที่มาจากหน้าต่าง Terminal ที่ยังเปิดอยู่ หรือของคนที่ล็อกอินอยู่
 // (โปรแกรมที่คนก่อนหน้าทิ้งไว้ต้องไม่โผล่มาบนจอของคนใหม่)
-fn may_enter(who: Who) -> bool {
+pub fn may_enter(who: Who) -> bool {
     let terminal = STATES.lock().iter().find(|s| s.pid == who.pid).map(|s| s.terminal);
     let open = terminal.is_some_and(|t| TERMINALS.lock().iter().any(|x| x.id == t));
     open || USER.load(Ordering::SeqCst) == who.uid

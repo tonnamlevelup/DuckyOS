@@ -17,6 +17,7 @@ use crate::users::{self, Cred, User};
 use alloc::sync::Arc;
 use crate::fs::FS;
 use crate::shell::{Link, Piece};
+use crate::theme::{light, Tone};
 use crate::gfx::{glyph_char, is_combining, next_cluster, prev_char, prev_cluster, str_cells, to_glyph, Canvas, Glyph, Rect, Rgb};
 
 const BLANK: Glyph = b' ' as Glyph; // ช่องว่าง
@@ -40,7 +41,10 @@ pub const PADDING: i32 = 8; // ระยะขอบรอบตัวหนั�
 pub const PIXEL_WIDTH: i32 = COLS as i32 * GLYPH_WIDTH as i32 + 2 * PADDING;
 pub const PIXEL_HEIGHT: i32 = ROWS as i32 * GLYPH_HEIGHT as i32 + 2 * PADDING;
 
-pub const BACKGROUND: Rgb = Rgb(22, 22, 26);
+// ตามธีม (ผู้ใช้สั่ง 2026-12-28): ธีมมืด = พื้นดำ ธีมสว่าง = พื้นขาว
+const BACKGROUND: Tone = Tone(Rgb(22, 22, 26), Rgb(255, 255, 255));
+const TEXT: Tone = Tone(Rgb(220, 220, 220), Rgb(40, 36, 34));
+const PICKED: Tone = Tone(Rgb(60, 90, 150), Rgb(186, 212, 255)).duck(Rgb(110, 70, 30), Rgb(255, 214, 165)); // ข้อความที่ลากเลือก
 
 // สีของช่องหนึ่ง: สีตัวอักษร + สีพื้น
 // สีเก็บเป็นเลข 16 บิต: 0-255 = ตารางสีมาตรฐานของเทอร์มินัล (0-7 ปกติ, 8-15 สว่าง, 16-231 ลูกบาศก์ 6x6x6, 232-255 เทา)
@@ -71,18 +75,54 @@ impl Color {
     fn shown(self) -> (Rgb, Option<Rgb>) {
         let paper = (self.paper != DEFAULT).then(|| shade(self.paper));
         let ink = match self.ink {
-            DEFAULT => Rgb(220, 220, 220),
-            0 if paper.is_some() || self.flip => BACKGROUND, // ตัวดำบนพื้นสี
+            DEFAULT if paper.is_none() || !light() => TEXT.now(),
+            // ธีมสว่าง: ตารางสีของตัวเองบนพื้นขาว บนพื้นสีใช้ตารางเดิม แล้วดูว่าอ่านออกไหม
+            n if light() => match paper {
+                None => on_white(n),
+                Some(p) => readable(if n == DEFAULT { TEXT.now() } else { shade(n) }, p),
+            },
+            0 if paper.is_some() || self.flip => BACKGROUND.now(), // ตัวดำบนพื้นสี
             0 => Rgb(110, 110, 120), // ตัวดำบนพื้นดำ: ให้พออ่านออก
             n => shade(n),
         };
-        if self.flip { (paper.unwrap_or(BACKGROUND), Some(ink)) } else { (ink, paper) }
+        if self.flip { (paper.unwrap_or(BACKGROUND.now()), Some(ink)) } else { (ink, paper) }
     }
 
     // มีพื้นให้เห็นแม้ไม่มีตัวอักษร
     fn has_paper(self) -> bool {
         self.flip || self.paper != DEFAULT
     }
+}
+
+fn brightness(c: Rgb) -> i32 {
+    (c.0 as i32 * 77 + c.1 as i32 * 151 + c.2 as i32 * 28) >> 8
+}
+
+fn shift(c: Rgb, by: i32) -> Rgb {
+    let v = |c: u8| (c as i32 + by).clamp(0, 255) as u8;
+    Rgb(v(c.0), v(c.1), v(c.2))
+}
+
+// สีตัวอักษรบนพื้นขาว: 16 สีแรกเลือกเองให้เข้ม ที่เหลือ (โปรแกรมส่วนใหญ่คิดมาสำหรับพื้นดำ) สีอ่อนกลับเป็นสีเข้มเฉดเดียวกัน
+fn on_white(n: u16) -> Rgb {
+    const BASIC: [Rgb; 16] = [
+        Rgb(30, 28, 28), Rgb(196, 44, 36), Rgb(22, 128, 60), Rgb(158, 106, 0),
+        Rgb(30, 94, 200), Rgb(160, 50, 160), Rgb(0, 122, 138), Rgb(88, 84, 82),
+        Rgb(120, 116, 114), Rgb(216, 60, 50), Rgb(26, 142, 70), Rgb(176, 120, 0),
+        Rgb(44, 110, 224), Rgb(180, 66, 180), Rgb(0, 138, 156), Rgb(16, 14, 14),
+    ];
+    if n < 16 {
+        return BASIC[n as usize];
+    }
+    let c = shade(n);
+    let b = brightness(c);
+    if b > 128 { shift(c, 255 - 2 * b) } else { c }
+}
+
+// ตัวอักษรกับพื้นใกล้กันเกินไป: ดันตัวอักษรไปทางตรงข้ามกับพื้น
+fn readable(ink: Rgb, paper: Rgb) -> Rgb {
+    let (i, p) = (brightness(ink), brightness(paper));
+    if (i - p).abs() >= 80 { ink } else { shift(ink, if p > 128 { p - 120 - i } else { p + 120 - i }) }
 }
 
 fn shade(n: u16) -> Rgb {
@@ -1014,6 +1054,7 @@ impl Terminal {
             let whole = core::mem::take(&mut self.escape);
             match kind {
                 '[' => self.control_sequence(&whole[2..whole.len() - 1], c),
+                ']' => self.tell_colors(&whole),
                 'M' if self.row == self.area().0 => self.insert_lines(1),
                 'M' => self.row = self.row.saturating_sub(1),
                 'D' => self.index(),
@@ -1028,6 +1069,19 @@ impl Terminal {
             }
         }
         true
+    }
+
+    // "ESC]11;?" = โปรแกรมถามว่าพื้นสีอะไร (10 = ตัวอักษร) จะได้เลือกสีที่อ่านออก
+    fn tell_colors(&mut self, whole: &str) {
+        let color = match whole.get(2..6) {
+            Some("10;?") => TEXT.now(),
+            Some("11;?") => BACKGROUND.now(),
+            _ => return,
+        };
+        if let Some((pid, _)) = &self.foreground {
+            let text = alloc::format!("\u{1b}]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\u{1b}\\", &whole[2..4], color.0, color.0, color.1, color.1, color.2, color.2);
+            crate::process::send_input(*pid, &text);
+        }
     }
 
     fn control_sequence(&mut self, body: &str, command: char) {
@@ -2291,13 +2345,14 @@ impl Terminal {
                     }
                 }
                 ("disconnect", "") => crate::wifi::disconnect(),
+                ("fast", on @ ("on" | "off")) => crate::wifi::set_fast(on == "on"),
                 ("forget", name) if !name.is_empty() => crate::wifi::forget(name.as_bytes()),
                 ("test", n) if crate::wifi::FAKE => crate::wifi_fake::EVENT.store(n.parse().unwrap_or(0), core::sync::atomic::Ordering::Relaxed),
                 ("" | "scan", "") => self.start_job("wifi scan", crate::wifi::scan),
                 ("log", "") => {
                     let _ = writeln!(self, "{}", crate::wifi::log_text());
                 }
-                _ => self.error("wifi scan | wifi connect NAME | wifi disconnect | wifi forget NAME | wifi log"),
+                _ => self.error("wifi scan | wifi connect NAME | wifi disconnect | wifi forget NAME | wifi fast on|off | wifi log"),
             },
             "bluetooth" => {
                 let s = crate::bluetooth::info();
@@ -3385,7 +3440,7 @@ impl Terminal {
 
     pub fn draw(&self, canvas: &mut Canvas, x: i32, y: i32, focused: bool) {
         let (w, h) = self.pixel_size();
-        canvas.fill_rect(Rect::new(x, y, w, h), BACKGROUND);
+        canvas.fill_rect(Rect::new(x, y, w, h), BACKGROUND.now());
         let gw = GLYPH_WIDTH as i32;
         let gh = GLYPH_HEIGHT as i32;
         let top = self.pushed - self.view; // แถวแรกที่เห็น
@@ -3395,7 +3450,7 @@ impl Terminal {
                     if self.selected(top + row, col) {
                         let px = x + PADDING + col as i32 * gw;
                         let py = y + PADDING + row as i32 * gh;
-                        canvas.fill_rect(Rect::new(px, py, gw, gh), Rgb(60, 90, 150));
+                        canvas.fill_rect(Rect::new(px, py, gw, gh), PICKED.now());
                     }
                 }
             }
@@ -3427,7 +3482,7 @@ impl Terminal {
         }
         if let Some((_, thumb)) = self.bar() {
             let strong = self.view > 0 || self.dragging_bar;
-            canvas.blend_round(Rect::new(x + thumb.x, y + thumb.y, thumb.w, thumb.h), 3, Rgb(255, 255, 255), if strong { 120 } else { 50 });
+            canvas.blend_round(Rect::new(x + thumb.x, y + thumb.y, thumb.w, thumb.h), 3, TEXT.now(), if strong { 120 } else { 50 });
         }
     }
 }

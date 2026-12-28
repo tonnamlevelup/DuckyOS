@@ -85,6 +85,7 @@ pub struct Reader<H: Host> {
     pub machine: Machine<H>,
     batteries: Vec<usize>,
     adapters: Vec<usize>,
+    lids: Vec<usize>,
     about: Vec<Option<Cell>>, // ข้อมูลประจำก้อน (อ่านช้า เปลี่ยนนาน ๆ ที)
 }
 
@@ -100,6 +101,7 @@ impl<H: Host> Reader<H> {
             return None;
         }
         let adapters = m.devices("ACPI0003");
+        let lids = m.devices("PNP0C0D");
         let controllers = m.devices("PNP0C09");
 
         // เตรียมเครื่องตามลำดับของสเปก: _INI ของสิ่งที่เกี่ยวกับแบตเท่านั้น จากบนลงล่าง
@@ -141,7 +143,7 @@ impl<H: Host> Reader<H> {
             break;
         }
         let about = alloc::vec![None; batteries.len()];
-        Some(Reader { machine: m, batteries, adapters, about })
+        Some(Reader { machine: m, batteries, adapters, lids, about })
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -152,6 +154,12 @@ impl<H: Host> Reader<H> {
     pub fn plugged(&mut self) -> Option<bool> {
         let m = &mut self.machine;
         self.adapters.iter().filter_map(|&a| m.number(a, b"_PSR")).map(|n| n != 0).reduce(|a, b| a || b)
+    }
+
+    // ฝาพับเปิดอยู่ไหม None = ไม่มีฝา หรือเครื่องไม่บอก
+    pub fn lid_open(&mut self) -> Option<bool> {
+        let lid = *self.lids.first()?;
+        self.machine.number(lid, b"_LID").map(|n| n != 0)
     }
 
     // แบตทุกก้อนที่ใส่อยู่ fresh = อ่านข้อมูลประจำก้อนใหม่ด้วย

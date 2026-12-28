@@ -1,41 +1,41 @@
 MYSTORE1
-serial 1798368686
+serial 1798436764
 app calculator
 kind app
 name Calculator
 about Sums with brackets
 by DuckyOS
-version 1.2.0
+version 1.3.0
 color 58 110 230
 accent 255 176 60
 art ..................############....#oooooooooo#....#oooooooo+o#....#oooooooooo#....############....#oo#oo#oo#++....#oo#oo#oo#++....############....#oo#oo#oo#++....#oo#oo#oo#++....############....#oo#oo#oo#++....#oo#oo#oo#++....############..................
-file calculator-1.2.0.elf
-size 76480
-sha256 6558c754416c1f6ab8b2d1a646c779d84a8463f483abf13dbeeb16ffcd4e3574
+file calculator-1.3.0.elf
+size 84840
+sha256 74dab1034ab7269fdf58fa64143b24389f056266259fb60bc896034d3d6a2943
 app calendar
 kind app
 name Calendar
 about Month view, any year
 by DuckyOS
-version 1.3.0
+version 1.4.0
 color 222 72 72
 accent 255 150 140
 art ...................oo......oo....##oo######oo##..#+oo++++++oo+#..#++++++++++++#..##############..##############..##oooooooo####..##oooooooo####..########oo####..#######oo#####..######oo######..#####oo#######..#####oo#######..##############.................
-file calendar-1.3.0.elf
-size 49952
-sha256 d8d89571d0e7d880fdef9824a960d0624858a96282dd7a0996ea0aa7fa516408
+file calendar-1.4.0.elf
+size 54056
+sha256 a609fe66fb3adb937851fc200af35790254f46618535a513dab218fa9c7dbe92
 app clock
 kind app
 name Clock
 about Clock and stopwatch
 by DuckyOS
-version 1.2.0
+version 1.3.0
 color 24 160 140
 accent 230 90 80
 art .....................######........##########.....####+oo+####....#####oo#####...######oo######..######oo######..#+####oo####+#..#+####ooooo#+#..######ooooo###..##############...############....#####++#####.....##########........######.....................
-file clock-1.2.0.elf
-size 49600
-sha256 50a6bf7d9627c6317c4e16c32c51578bbc4a4a655a9d3ec077e30f09896077c4
+file clock-1.3.0.elf
+size 53704
+sha256 f16812a2e18efaeca43b1cfa9e17d1735ba36ca8f26c03515243571c5a832c89
 app curl
 kind tools
 name curl

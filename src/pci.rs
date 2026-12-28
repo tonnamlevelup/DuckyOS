@@ -67,6 +67,36 @@ impl Device {
         self.write32(0x04, command | 0b111);
     }
 
+    // ความสามารถเสริมชนิดนี้อยู่ตรงไหนในพื้นที่ตั้งค่า (1 = จัดการไฟ, 0x10 = PCI Express)
+    pub fn capability(&self, kind: u8) -> Option<u8> {
+        if self.read32(0x04) >> 20 & 1 == 0 {
+            return None;
+        }
+        let mut at = self.read32(0x34) as u8 & 0xFC;
+        for _ in 0..48 {
+            if at < 0x40 {
+                return None;
+            }
+            let head = self.read32(at);
+            if head as u8 == kind {
+                return Some(at);
+            }
+            at = (head >> 8) as u8 & 0xFC;
+        }
+        None
+    }
+
+    // เฟิร์มแวร์อาจทิ้งอุปกรณ์ที่ไม่ได้ใช้ไว้ในโหมดหลับ (D3): ปลุกให้ทำงานเต็มที่ (D0)
+    pub fn wake(&self) {
+        if let Some(at) = self.capability(1) {
+            let state = self.read32(at + 4);
+            if state & 3 != 0 {
+                self.write32(at + 4, state & !(3 | 1 << 15));
+                crate::usb::delay_us(20_000);
+            }
+        }
+    }
+
     pub fn device_id(&self) -> u16 {
         (self.read32(0) >> 16) as u16
     }

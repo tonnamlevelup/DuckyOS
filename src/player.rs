@@ -192,6 +192,13 @@ impl Player {
 
     // ---------- คำสั่ง ----------
 
+    // พักเครื่อง: หยุดเพลงไว้ก่อน
+    pub fn stop_for_now(&mut self) {
+        if !self.paused && !self.ended {
+            self.toggle();
+        }
+    }
+
     fn toggle(&mut self) {
         if self.ended {
             self.load();
