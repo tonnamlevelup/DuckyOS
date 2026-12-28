@@ -68,6 +68,8 @@ class Peer:
         self.address = bytes(int(x, 16) for x in reversed(address.split(":")))
         self.name, self.rssi, self.le, self.keyboard = name.encode(), rssi, le, keyboard
         self.legacy, self.irk, self.sdp = how.get("legacy"), how.get("irk"), how.get("sdp", True)
+        self.silent = how.get("silent")  # cannot type a code: anybody in the middle could be it
+        self.looks = how.get("looks", "keyboard" if keyboard else "mouse")  # what it says it is
         self.bond = None  # (ediv + rand, key)
         self.link = None
         self.times = 0
@@ -107,10 +109,11 @@ class Peer:
         ask = link.get(6)
         assert ask[0] == 1, ask.hex()
         self.say("pairing request", ask.hex())
-        reply = bytes([2, 2 if self.keyboard else 3, 0, (5 if self.keyboard else 1) | (0 if self.legacy else 8), 16, 0, (1 if self.legacy else 0) | (2 if self.irk else 0)])
+        codes = self.keyboard and not self.silent
+        reply = bytes([2, 2 if codes else 3, 0, (5 if codes else 1) | (0 if self.legacy else 8), 16, 0, (1 if self.legacy else 0) | (2 if self.irk else 0)])
         link.send(6, reply)
         us, them = self.air()[0] + b"\x01", self.link_owner
-        typed = self.keyboard and ask[3] & 4
+        typed = codes and ask[3] & 4
         if self.legacy:
             promise = link.get(6)[1:]
             code = self.type_code().to_bytes(16, "little") if typed else bytes(16)
@@ -275,7 +278,7 @@ class Peer:
 
     @property
     def short(self):
-        return "sc" if self.irk else "old" if self.legacy else "classic"
+        return "fake" if self.silent else "sc" if self.irk else "old" if self.legacy else "classic"
 
     # ---------- Classic ----------
 
@@ -561,4 +564,9 @@ def peers(flags):
         Peer("00:1B:66:00:00:21", "Classic Keyboard", -50, False, True),
         Headphones("00:1B:66:00:00:11", "Test Headphones", -55, False, False),
         Peer("00:1B:66:00:00:22", "Classic Mouse", -52, False, False, sdp=False),
+        # these must never get a single letter into the computer
+        Peer("C0:11:22:33:44:05", "Silent Keyboard", -60, True, True, silent=True),
+        Peer("C0:11:22:33:44:06", "Fake Mouse", -60, True, True, silent=True, looks="mouse"),
+        Peer("C0:11:22:33:44:07", "Plain Thing", -60, True, True, silent=True, looks=""),
+        Peer("00:1B:66:00:00:23", "Classic Silent", -60, False, True, silent=True),
     ]

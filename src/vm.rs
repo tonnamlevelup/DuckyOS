@@ -96,6 +96,7 @@ fn sink_page() -> u64 {
 pub struct Region {
     pub end: u64,
     pub allowed: u8, // READ | WRITE | EXEC
+    pub most: u8,    // สิทธิ์มากสุดที่ mprotect ขอเพิ่มได้: ไฟล์ที่เปิดมาอ่านอย่างเดียว ห้ามได้ WRITE ทีหลัง (Linux: VM_MAYWRITE)
     pub kind: Kind,
     pub shared: bool, // MAP_SHARED: เขียนแล้วคนอื่นเห็น
     pub stack: bool,  // โตลงล่างเองได้
@@ -313,7 +314,7 @@ fn twin_of(slot: u64) -> Option<u64> {
 
 impl Region {
     pub fn memory(end: u64, allowed: u8) -> Region {
-        Region { end, allowed, kind: Kind::Memory, shared: false, stack: false }
+        Region { end, allowed, most: READ | WRITE | EXEC, kind: Kind::Memory, shared: false, stack: false }
     }
 
     // ส่วนที่เริ่มถัดจากต้นไป by ไบต์
@@ -325,6 +326,12 @@ impl Region {
         }
         r
     }
+}
+
+// ทำไม mprotect ไม่ได้
+pub enum Refused {
+    Nothing, // มีส่วนที่ไม่ได้ขอไว้
+    Rights,  // ขอเกินที่ไฟล์นั้นให้ได้
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -386,9 +393,19 @@ impl Space {
     }
 
     // เขียนลงหน่วยความจำของโปรแกรมนี้ (ใช้ตอนเตรียมโปรแกรม: ยังไม่ใช่โปรแกรมที่กำลังรัน) data แล้วตามด้วยศูนย์
-    pub fn write(&self, mut address: u64, mut data: &[u8], mut zeros: usize) -> Result<(), Fault> {
+    // ไม่ดูสิทธิ์ของหน้า: ห้ามใช้กับที่อยู่ที่โปรแกรมเป็นคนบอก (ใช้ write_as_program)
+    pub fn write(&self, address: u64, data: &[u8], zeros: usize) -> Result<(), Fault> {
+        self.fill(address, data, zeros, true)
+    }
+
+    // เขียนที่ที่โปรแกรมบอก: เขียนได้เฉพาะที่ที่โปรแกรมนั้นเขียนเองได้
+    pub fn write_as_program(&self, address: u64, data: &[u8]) -> Result<(), Fault> {
+        self.fill(address, data, 0, false)
+    }
+
+    fn fill(&self, mut address: u64, mut data: &[u8], mut zeros: usize, force: bool) -> Result<(), Fault> {
         while !data.is_empty() || zeros > 0 {
-            self.resolve(address, true, false, true)?;
+            self.resolve(address, true, false, force)?;
             let room = (PAGE - address % PAGE) as usize;
             // ก๊อปขณะถือกุญแจ: หน้านี้ถูกย้ายลง swap ระหว่างนี้ไม่ได้
             let n = self.with(|m| {
@@ -397,6 +414,7 @@ impl Space {
                     return 0;
                 }
                 let at = ((value & ADDRESS) + address % PAGE) as *mut u8;
+                atomic(m.entry_or_new(address)).fetch_or(DIRTY | ACCESSED, Ordering::SeqCst); // หน้าของไฟล์ที่ใช้ร่วมกัน: ต้องถูกบันทึกลงดิสก์ด้วย
                 if data.is_empty() {
                     let n = zeros.min(room);
                     unsafe { core::ptr::write_bytes(at, 0, n) };
@@ -710,13 +728,13 @@ impl AddressSpace {
         values.into_iter().for_each(|v| self.release(v));
     }
 
-    // เปลี่ยนสิทธิ์ (mprotect) คืน false = มีส่วนที่ไม่ได้ขอไว้
-    pub fn protect(&mut self, start: u64, end: u64, allowed: u8) -> bool {
+    // เปลี่ยนสิทธิ์ (mprotect)
+    pub fn protect(&mut self, start: u64, end: u64, allowed: u8) -> Result<(), Refused> {
         let mut at = start;
         while at < end {
-            let Some((_, r)) = self.region_at(at) else { return false };
-            if allowed & WRITE != 0 && r.shared && matches!(&r.kind, Kind::File { handle, .. } if !handle.can_share()) {
-                return false;
+            let Some((_, r)) = self.region_at(at) else { return Err(Refused::Nothing) };
+            if allowed & !r.most != 0 {
+                return Err(Refused::Rights);
             }
             at = r.end;
         }
@@ -749,7 +767,7 @@ impl AddressSpace {
         if !list.is_empty() {
             tasks::flush_everywhere(self.cr3());
         }
-        true
+        Ok(())
     }
 
     // ย้ายช่วง [from, from+length) ไปที่ to (ว่างอยู่) โดยไม่ก๊อปเนื้อ: ย้ายแค่ช่องในตาราง (mremap)
@@ -1178,6 +1196,11 @@ fn count_writable(r: &Region, change: isize) {
     if is_writable_file(r) {
         WRITABLE_FILES.fetch_add(change as usize, Ordering::Relaxed);
     }
+}
+
+// มีโปรแกรมไหนเขียนไฟล์นี้ผ่าน mmap ได้อยู่ไหม (รวมคนที่ตอนนี้อ่านอย่างเดียวแต่ขอสิทธิ์เพิ่มได้)
+pub fn may_be_written(handle: &Handle) -> bool {
+    spaces().into_iter().any(|s| s.with(|m| m.regions.values().any(|r| r.shared && r.most & WRITE != 0 && matches!(&r.kind, Kind::File { handle: h, .. } if h.number() == handle.number()))))
 }
 
 // save() เรียกก่อนบันทึก: มีอะไรถูกเขียนผ่าน mmap บ้าง

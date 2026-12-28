@@ -6,6 +6,7 @@ extern crate alloc;
 #[path = "../../../src/ext4.rs"]
 #[allow(dead_code)]
 mod ext4;
+mod damage;
 
 use ext4::*;
 use std::cell::RefCell;
@@ -117,7 +118,7 @@ fn snapshot(v: &mut Volume<Mem>) -> Result<Tree, Error> {
                     todo.push((full.clone(), ino));
                     Node::Dir
                 }
-                LINK => Node::Link(String::from_utf8(v.read_file(ino)?).unwrap()),
+                LINK => Node::Link(String::from_utf8(v.read_link(ino)?).unwrap()),
                 FILE => Node::File(Rc::new(v.read_file(ino)?), ino),
                 kind => Node::Special(kind),
             };
@@ -609,6 +610,10 @@ fn main() {
             let mut v = Volume::mount(Mem::new(data), n).unwrap();
             check(&mut v);
             println!("the disk is good: {} files and folders, {} MB free", snapshot(&mut v).unwrap().len(), v.free_bytes() >> 20);
+        }
+        Some("damage") => {
+            let n = |i: usize, or: u64| args.get(i).map_or(or, |a| a.parse().unwrap());
+            std::process::exit((damage::run(n(1, 4000) as usize, n(2, 1)) > 0) as i32);
         }
         Some("show") => {
             let data = std::fs::read(&args[1]).unwrap();

@@ -57,15 +57,16 @@ fn load(elf: &[u8]) -> Result<(u64, Arc<Space>, u64), &'static str> {
     let mut end = USER_BASE;
     let in_user = |a: u64, n: u64| a >= USER_BASE && a.checked_add(n).map_or(false, |end| end <= OWN_END - STACK_GUARD);
     for i in 0..phnum {
-        let ph = phoff + i * phentsize;
-        if ph + 56 > elf.len() || u32_at(elf, ph) != 1 {
+        // เลขทุกตัวมาจากไฟล์: บวกแล้วล้นต้องไม่กลายเป็นเลขเล็กที่ผ่านการตรวจ
+        let Some(ph) = i.checked_mul(phentsize).and_then(|n| n.checked_add(phoff)).filter(|p| p.checked_add(56).is_some_and(|e| e <= elf.len())) else { continue };
+        if u32_at(elf, ph) != 1 {
             continue; // PT_LOAD เท่านั้น
         }
         let (offset, vaddr, file_size, mem_size) = (u64_at(elf, ph + 8) as usize, u64_at(elf, ph + 16), u64_at(elf, ph + 32) as usize, u64_at(elf, ph + 40) as usize);
         if mem_size == 0 {
             continue;
         }
-        if !in_user(vaddr, mem_size as u64) || file_size > mem_size || offset + file_size > elf.len() {
+        if !in_user(vaddr, mem_size as u64) || file_size > mem_size || offset.checked_add(file_size).is_none_or(|e| e > elf.len()) {
             return Err("program wants memory outside the user area");
         }
         let flags = u32_at(elf, ph + 4);
@@ -74,7 +75,7 @@ fn load(elf: &[u8]) -> Result<(u64, Arc<Space>, u64), &'static str> {
             // สองส่วนอาจอยู่ในหน้าเดียวกัน (ลิงก์แบบแน่น): หน้านั้นได้สิทธิ์ของทั้งคู่
             for page in (vaddr & !0xFFF..vaddr + mem_size as u64).step_by(4096) {
                 match m.region_at(page).map(|(_, r)| r.allowed) {
-                    Some(before) => { m.protect(page, page + 4096, before | allowed); }
+                    Some(before) => { let _ = m.protect(page, page + 4096, before | allowed); }
                     None => m.insert(page, Region::memory(page + 4096, allowed)),
                 }
             }

@@ -438,8 +438,11 @@ pub const SEAL_WRITE: u32 = 8;
 pub const SEAL_FUTURE: u32 = 16;
 
 pub fn seals(file: &SpinLock<File>, add: Option<u64>) -> i64 {
-    let f = file.lock();
-    let (writable, Some(cell)) = (f.writable, &f.seals) else { return -EINVAL };
+    let (writable, cell, handle) = {
+        let f = file.lock();
+        (f.writable, f.seals.clone(), f.handle.clone())
+    };
+    let Some(cell) = cell else { return -EINVAL };
     let now = cell.load(Ordering::SeqCst);
     let Some(add) = add else { return now as i64 };
     if add & !0x1F != 0 {
@@ -449,16 +452,13 @@ pub fn seals(file: &SpinLock<File>, add: Option<u64>) -> i64 {
         return -EPERM;
     }
     // ห้ามเขียนแล้ว แต่ยังมีคน mmap แบบเขียนได้ค้างอยู่ = สัญญาไม่ได้
-    if add as u32 & SEAL_WRITE != 0 && is_mapped_for_writing(&f.handle) {
+    // ตั้งผนึกก่อนแล้วค่อยดูทุกโปรแกรม: คนที่กำลังวางอยู่พอดีจะเห็นผนึกแล้วถอยเอง (linux::map) ไม่มีช่วงที่หลุดไปได้
+    let before = cell.fetch_or(add as u32, Ordering::SeqCst);
+    if add as u32 & !before & SEAL_WRITE != 0 && crate::vm::may_be_written(&handle) {
+        cell.fetch_and(before | !(add as u32), Ordering::SeqCst);
         return -16; // EBUSY
     }
-    cell.fetch_or(add as u32, Ordering::SeqCst);
     0
-}
-
-fn is_mapped_for_writing(handle: &Arc<fs::Handle>) -> bool {
-    let me = tasks::current_space();
-    me.is_some_and(|space| space.with(|m| m.regions.values().any(|r| r.shared && r.allowed & WRITE != 0 && matches!(&r.kind, Kind::File { handle: h, .. } if h.number() == handle.number()))))
 }
 
 // ---------- ไฟล์พิเศษ ----------

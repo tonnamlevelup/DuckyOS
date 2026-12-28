@@ -63,6 +63,7 @@ pub struct Volume {
     gone: bool, // ไดรฟ์ถูกถอดไปแล้ว (เก็บช่องไว้: ที่อื่นอ้างถึง volume ด้วยลำดับ ลบออกแล้วลำดับจะเลื่อนไปโดนอันอื่น)
     disk: Arc<Disk>,
     start: u32, // sector แรกของพาร์ทิชันบนดิสก์
+    sectors: u32, // ยาวกี่ sector: อ่าน/เขียนเลยไปไม่ได้ (range)
     cluster_sectors: u32,
     fat_start: u32, // นับจากต้นพาร์ทิชัน
     fat_sectors: u32,
@@ -243,10 +244,12 @@ impl Volume {
         }
         let total = total.min(sectors);
         let root_sectors = (root_entries * 32 + 511) / 512;
-        let data_start = reserved + fats * fat_sectors + root_sectors;
-        if data_start >= total {
+        // เลขพวกนี้มาจากแผ่น: คิดด้วย 64 บิต ไม่งั้นคูณแล้วล้นกลายเป็นเลขเล็กที่ผ่านการตรวจ
+        let data_start = reserved as u64 + fats as u64 * fat_sectors as u64 + root_sectors as u64;
+        if data_start >= total as u64 {
             return None;
         }
+        let data_start = data_start as u32;
         let clusters = (total - data_start) / cluster_sectors;
         let kind = if clusters < 4085 {
             Kind::Fat12
@@ -257,11 +260,11 @@ impl Volume {
         };
         // ตาราง FAT ต้องใหญ่พอสำหรับทุก cluster
         let need = match kind {
-            Kind::Fat12 => (clusters + 2) * 3 / 2,
-            Kind::Fat16 => (clusters + 2) * 2,
-            Kind::Fat32 | Kind::ExFat => (clusters + 2) * 4,
+            Kind::Fat12 => (clusters as u64 + 2) * 3 / 2,
+            Kind::Fat16 => (clusters as u64 + 2) * 2,
+            Kind::Fat32 | Kind::ExFat => (clusters as u64 + 2) * 4,
         };
-        if fat_sectors * 512 < need {
+        if fat_sectors as u64 * 512 < need {
             return None;
         }
         let (label_at, root_cluster, fsinfo) = match kind {
@@ -279,6 +282,7 @@ impl Volume {
             gone: false,
             disk,
             start,
+            sectors: total,
             cluster_sectors,
             fat_start: reserved,
             fat_sectors,
@@ -314,15 +318,23 @@ impl Volume {
         self.cluster_sectors as usize * 512
     }
 
+    // ที่อยู่จริงบนดิสก์ ด่านสุดท้าย: แผ่นที่เสียหรือตั้งใจทำมาหลอก ต้องพาเราออกไปนอกพาร์ทิชันไม่ได้
+    fn range(&self, lba: u32, bytes: usize) -> Result<u64, FsError> {
+        if lba as u64 + bytes.div_ceil(SECTOR_SIZE) as u64 > self.sectors as u64 {
+            return Err(FsError::Damaged);
+        }
+        Ok(self.start as u64 + lba as u64)
+    }
+
     fn read(&self, lba: u32, buffer: &mut [u8]) -> Result<(), FsError> {
-        io(self.disk.read_sectors(self.start as u64 + lba as u64, buffer))
+        io(self.disk.read_sectors(self.range(lba, buffer.len())?, buffer))
     }
 
     fn write(&self, lba: u32, buffer: &[u8]) -> Result<(), FsError> {
         if !self.writable || self.no_write.is_some() {
             return Err(FsError::ReadOnly); // กันสุดท้าย: ห้ามเขียนจริง ๆ
         }
-        io(self.disk.write_sectors(self.start as u64 + lba as u64, buffer))
+        io(self.disk.write_sectors(self.range(lba, buffer.len())?, buffer))
     }
 
     fn cluster_lba(&self, cluster: u32) -> u32 {
@@ -409,11 +421,15 @@ impl Volume {
 
     // โซ่ cluster ทั้งหมดของไฟล์ (กันวนไม่จบ: ยาวไม่เกินจำนวน cluster ทั้งหมด)
     fn chain(&mut self, first: u32) -> Result<Vec<u32>, FsError> {
+        self.chain_up_to(first, self.clusters as usize)
+    }
+
+    fn chain_up_to(&mut self, first: u32, most: usize) -> Result<Vec<u32>, FsError> {
         let mut out = Vec::new();
         let mut c = first;
         while c >= 2 && c < self.clusters + 2 {
             out.push(c);
-            if out.len() > self.clusters as usize {
+            if out.len() > most {
                 return Err(FsError::Damaged);
             }
             c = self.fat_get(c)?;
@@ -529,9 +545,12 @@ impl Volume {
         Ok(match dir {
             Dir::Fixed => (0..self.root_sectors).map(|i| self.root_start + i).collect(),
             Dir::Chain(_) | Dir::Run(..) => {
+                // โฟลเดอร์ใหญ่สุดตามสเปก: FAT 2 MB, exFAT 256 MB (โซ่ที่วนกลับมาหาตัวเองจะกิน RAM หมด)
+                let most = (if self.kind == Kind::ExFat { 256 << 20 } else { 2usize << 20 }).div_ceil(self.cluster_bytes());
                 let clusters = match *dir {
+                    Dir::Run(_, count) if count as usize > most => return Err(FsError::Damaged),
                     Dir::Run(first, count) => (first..first + count).collect(),
-                    Dir::Chain(first) => self.chain(first)?,
+                    Dir::Chain(first) => self.chain_up_to(first, most)?,
                     Dir::Fixed => Vec::new(),
                 };
                 let mut out = Vec::new();
@@ -649,7 +668,8 @@ impl Volume {
         let mut out: Vec<Entry> = self
             .read_dir_raw(&found.dir)?
             .into_iter()
-            .filter(|e| e.attr & ATTR_LABEL == 0 && e.name != "." && e.name != "..")
+            // ชื่อที่มี / มีได้เฉพาะบนแผ่นที่ตั้งใจทำมาหลอก ("../x"): ก๊อปโฟลเดอร์ออกมาแล้วไฟล์จะไปโผล่ที่อื่น
+            .filter(|e| e.attr & ATTR_LABEL == 0 && e.name != "." && e.name != ".." && !e.name.is_empty() && !e.name.contains(['/', '\0']))
             .map(|e| {
                 // ไฟล์ระบบที่ซ่อนไว้ (เช่น System Volume Information) แสดงแบบมีจุดนำหน้า = ซ่อนตาม ls -a
                 let hidden = e.attr & (ATTR_HIDDEN | ATTR_SYSTEM) != 0 && !e.name.starts_with('.');
@@ -908,7 +928,7 @@ impl Volume {
         self.remove_entry(&entry)?;
         self.add_entry(&dir, name, entry.attr, entry.cluster, entry.size as u32)?;
         // ย้ายโฟลเดอร์ไปที่แม่ใหม่: แก้รายการ ".." ข้างในให้ชี้แม่ใหม่
-        if entry.attr & ATTR_DIR != 0 && entry.cluster >= 2 {
+        if entry.attr & ATTR_DIR != 0 && entry.cluster >= 2 && entry.cluster < self.clusters + 2 {
             let parent_cluster = match dir {
                 Dir::Chain(c) if !(self.kind == Kind::Fat32 && c == self.root_cluster) => c,
                 _ => 0,

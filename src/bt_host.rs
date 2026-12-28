@@ -95,14 +95,19 @@ struct Link {
     reader: Reader,
     reports: Vec<(u16, u8)>,
     bond: Option<[u8; 6]>, // ที่อยู่ถาวรใน bonds
+    types: bool, // เครื่องนี้พิมพ์ได้: เฉพาะที่จับคู่ในฐานะคีย์บอร์ด
 }
 
 // กำลังจับคู่กับเครื่องนี้ (Classic: อะแดปเตอร์เป็นคนทำ เราแค่ตอบคำถาม)
 struct Pairing {
     address: [u8; 6],
-    keyboard: bool,
+    kind: DeviceKind,
     key: Option<Key>,
+    proven: bool, // ผู้ใช้พิมพ์เลขที่เราแสดงแล้วตรงกัน: ไม่มีใครแทรกกลางได้
+    unproven_only: bool, // อีกฝ่ายทำได้แค่แบบไม่ใช้เลข
 }
+
+const NO_CODE: &str = "This keyboard cannot type the pairing code, so nobody can tell if it is really yours. Not paired";
 
 pub struct Host {
     partial: Vec<u8>, // event ที่ยังมาไม่ครบ (หนึ่ง event ถูกหั่นเป็นหลาย packet ได้)
@@ -370,15 +375,17 @@ impl Host {
                 if let (Some(p), Some(address)) = (&mut self.pairing, who(0)) {
                     if p.address == address {
                         p.key = d[6..22].try_into().ok();
+                        // ชนิดของกุญแจ: 5 กับ 8 = ยืนยันด้วยเลขแล้ว, 4 กับ 7 = ไม่มีใครยืนยัน, 0 = แบบ PIN (คีย์บอร์ดได้ PIN สุ่มจากเรา)
+                        p.proven = matches!(d[22], 5 | 8) || d[22] == 0 && p.kind == DeviceKind::Keyboard;
                     }
                 }
             }
             // เครื่องรุ่นเก่ามาก (ก่อน 2.1): ใช้ PIN
             0x16 => {
                 let Some(address) = who(0) else { return true };
-                match self.pairing.as_ref().filter(|p| p.address == address).map(|p| p.keyboard) {
-                    Some(keyboard) => {
-                        let pin = if keyboard { self.show_code() } else { String::from("0000") };
+                match self.pairing.as_ref().filter(|p| p.address == address).map(|p| p.kind) {
+                    Some(kind) => {
+                        let pin = if kind == DeviceKind::Keyboard { self.show_code() } else { String::from("0000") };
                         let mut params = with(address, &[pin.len() as u8]);
                         params.extend_from_slice(pin.as_bytes());
                         params.resize(23, 0);
@@ -390,14 +397,18 @@ impl Host {
             // เรามีจอแต่ไม่นับว่ามีแป้น (0): คีย์บอร์ดจะให้ผู้ใช้พิมพ์เลขที่เราแสดง
             0x31 => {
                 let Some(address) = who(0) else { return true };
-                match self.pairing.as_ref().filter(|p| p.address == address).map(|p| p.keyboard) {
-                    Some(keyboard) => self.send(0x042B, &with(address, &[0, 0, if keyboard { 5 } else { 4 }])),
+                match self.pairing.as_ref().filter(|p| p.address == address).map(|p| p.kind) {
+                    Some(kind) => self.send(0x042B, &with(address, &[0, 0, if may_type(kind) { 5 } else { 4 }])),
                     None => self.send(0x0434, &with(address, &[0x18])),
                 };
             }
             0x33 => {
                 let Some(address) = who(0) else { return true };
-                let ok = self.pairing.as_ref().is_some_and(|p| p.address == address);
+                // มาทางนี้ = ไม่มีใครพิมพ์เลข: คีย์บอร์ดไม่ยอม (คนที่แทรกกลางอ่านและพิมพ์แทนผู้ใช้ได้)
+                let ok = self.pairing.as_ref().is_some_and(|p| p.address == address && p.kind != DeviceKind::Keyboard);
+                if let Some(p) = self.pairing.as_mut().filter(|p| p.address == address) {
+                    p.unproven_only = true;
+                }
                 self.send(if ok { 0x042C } else { 0x042D }, &address);
             }
             0x3B if d.len() >= 10 => {
@@ -430,7 +441,7 @@ impl Host {
         self.links.retain(|l| l.handle != handle);
         self.links.push(Link {
             av: Av::default(), handle, address, le, incoming: true, encrypted: false, refused: 0, live: false, partial: Vec::new(), inbox: VecDeque::new(),
-            channels: Vec::new(), waiting: Vec::new(), reader: Reader::default(), reports: Vec::new(), bond: None,
+            channels: Vec::new(), waiting: Vec::new(), reader: Reader::default(), reports: Vec::new(), bond: None, types: false,
         });
     }
 
@@ -526,7 +537,12 @@ impl Host {
     fn report(&mut self, handle: u16, id: u8, data: &[u8]) {
         let Some(link) = self.link(handle).filter(|l| l.live && l.encrypted) else { return };
         let id = if link.reader.ids { id } else { 0 };
-        let change = link.reader.feed(id, data);
+        let mut change = link.reader.feed(id, data);
+        if !link.types {
+            // เมาส์จับคู่โดยไม่มีรหัส: ปุ่มเสียงใช้ได้ แต่ตัวอักษรไม่รับ (เครื่องที่แกล้งเป็นเมาส์จะพิมพ์คำสั่งแทนผู้ใช้)
+            change.pressed.retain(|u| u >> 16 != 7);
+            change.released.retain(|u| u >> 16 != 7);
+        }
         for usage in change.released {
             press(usage, true);
         }
@@ -733,14 +749,15 @@ impl Host {
         })?
     }
 
-    fn pair_le(&mut self, handle: u16, bond: &mut Bond) -> Res<()> {
+    // คืนว่าผู้ใช้ได้พิมพ์เลขยืนยันไหม
+    fn pair_le(&mut self, handle: u16, bond: &mut Bond) -> Res<bool> {
         let broken = || String::from("The device sent a broken answer");
         let cheat = || String::from("The check failed: somebody may be listening. Not paired");
         let keyboard = bond.kind == DeviceKind::Keyboard;
         let ours = with_kind(self.address, false);
         let theirs = with_kind(bond.address, bond.random);
         // [จอ/แป้น, OOB, ที่ขอ (1 จำไว้, 4 ต้องยืนยันด้วยเลข, 8 แบบใหม่), กุญแจยาว, เราให้กุญแจอะไร, ขอกุญแจอะไร (1 LTK, 2 ตัวตน)]
-        let request = [1, 0, 0, if keyboard { 0x0D } else { 0x09 }, 16, 0, 3];
+        let request = [1, 0, 0, if may_type(bond.kind) { 0x0D } else { 0x09 }, 16, 0, 3];
         self.write(handle, SMP, &request)?;
         let answer = self.smp(handle, 2, 1000)?;
         let answer: [u8; 6] = answer.as_slice().try_into().map_err(|_| broken())?;
@@ -753,7 +770,8 @@ impl Host {
         // เราแสดงเลข เขาพิมพ์: ต้องมีแป้น (2 = มีแต่แป้น, 4 = แป้นและจอ)
         let typed = (request[3] | response[3]) & 4 != 0 && matches!(response[1], 2 | 4);
         if keyboard && !typed {
-            serial_println!("bluetooth: this keyboard cannot type a code, pairing without one");
+            let _ = self.smp_send(handle, 5, &[3]); // Authentication Requirements
+            return Err(String::from(NO_CODE));
         }
         let random = || {
             let mut r = [0u8; 16];
@@ -846,7 +864,7 @@ impl Host {
                 bond.address.copy_from_slice(&id[1..]);
             }
         }
-        Ok(())
+        Ok(typed)
     }
 
     // ---------- ถามอุปกรณ์ LE ว่ารายงานอยู่ตรงไหน (GATT) ----------
@@ -1072,10 +1090,15 @@ impl Host {
     pub fn pair(&mut self, address: [u8; 6], random: bool, le: bool, name: String, kind: DeviceKind) -> Res<()> {
         let mut bond = Bond { address, random, le, name, kind, key: [0; 16], ediv: [0; 2], rand: [0; 8], irk: None, descriptor: Vec::new(), reports: Vec::new(), paused: false, retry: 0, called: true };
         let handle = if le { self.open_le(address, random)? } else {
-            self.pairing = Some(Pairing { address, keyboard: kind == DeviceKind::Keyboard, key: None });
+            self.pairing = Some(Pairing { address, kind, key: None, proven: false, unproven_only: false });
             self.open_classic(address)?
         };
-        let result = if le { self.pair_le(handle, &mut bond).and_then(|_| self.discover(handle, &mut bond)) } else { self.pair_classic(handle, &mut bond) };
+        let result = if le { self.pair_le(handle, &mut bond).and_then(|proven| self.discover(handle, &mut bond).map(|_| proven)) } else { self.pair_classic(handle, &mut bond) };
+        // เครื่องที่ไม่บอกว่าตัวเองเป็นอะไร แล้วกลายเป็นว่ามีแป้น: กฎเดียวกับคีย์บอร์ด
+        let result = result.and_then(|proven| {
+            let types = bond.kind == DeviceKind::Keyboard || bond.kind == DeviceKind::Other && Reader::new(&bond.descriptor).has_keys();
+            if types && !proven { Err(String::from(NO_CODE)) } else { Ok(()) }
+        });
         self.pairing = None;
         STATE.lock().passkey = None;
         if let Err(e) = result {
@@ -1093,15 +1116,20 @@ impl Host {
         Ok(())
     }
 
-    fn pair_classic(&mut self, handle: u16, bond: &mut Bond) -> Res<()> {
-        self.secure_classic(handle, true)?;
-        bond.key = self.pairing.as_ref().and_then(|p| p.key).ok_or("The device did not give a key to remember it by")?;
+    fn pair_classic(&mut self, handle: u16, bond: &mut Bond) -> Res<bool> {
+        let done = self.secure_classic(handle, true);
+        if bond.kind == DeviceKind::Keyboard && done.is_err() && self.pairing.as_ref().is_some_and(|p| p.unproven_only) {
+            return Err(String::from(NO_CODE));
+        }
+        done?;
+        let (key, proven) = self.pairing.as_ref().map_or((None, false), |p| (p.key, p.proven));
+        bond.key = key.ok_or("The device did not give a key to remember it by")?;
         if bond.kind == DeviceKind::Audio {
-            return self.open_audio(handle);
+            return self.open_audio(handle).map(|_| proven);
         }
         // บางเครื่องไม่มีคำอธิบายให้ถาม: ใช้แบบมาตรฐานขั้นต่ำ
         bond.descriptor = self.ask_descriptor(handle).unwrap_or_default();
-        self.open_hid(handle, bond)
+        self.open_hid(handle, bond).map(|_| proven)
     }
 
     fn open_hid(&mut self, handle: u16, bond: &Bond) -> Res<()> {
@@ -1136,6 +1164,7 @@ impl Host {
         link.reader = if bond.descriptor.is_empty() { Reader::boot() } else { Reader::new(&bond.descriptor) };
         link.reports = bond.reports.clone();
         link.bond = Some(bond.address);
+        link.types = bond.kind == DeviceKind::Keyboard;
         link.live = link.encrypted;
         let live = link.live;
         serial_println!("bluetooth: {} {} connected{}", bond.kind.name(), text(&bond.address), if live { ", encrypted" } else { " WITHOUT encryption, ignored" });
@@ -1534,6 +1563,11 @@ fn parse(line: &str) -> Option<Bond> {
         retry: 0,
         called: false,
     })
+}
+
+// เครื่องที่พิมพ์ได้ หรือยังไม่รู้ว่าเป็นอะไร: ขอให้ยืนยันด้วยเลข
+fn may_type(kind: DeviceKind) -> bool {
+    matches!(kind, DeviceKind::Keyboard | DeviceKind::Other)
 }
 
 // ปุ่มตาม HID → รหัสแป้นแบบเดียวกับคีย์บอร์ดอื่น

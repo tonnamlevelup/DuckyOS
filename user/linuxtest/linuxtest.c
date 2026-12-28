@@ -759,6 +759,56 @@ static void memory_tests(void) {
     S1(3, fd);
 }
 
+/* things a program must not be able to do (reported by navy300753thipok-cmyk, issue 1) */
+static void guard_tests(void) {
+    long fd = S3(2, "ltguard", 0x242, 0600);
+    S3(1, fd, "original", 8); S2(77, fd, 4096); S1(3, fd);
+    fd = S3(2, "ltguard", 0, 0); /* opened only for reading */
+    char *f = (char *)S6(9, 0, 4096, 1, 1, fd, 0);
+    long wide = S3(10, f, 4096, 3);
+    check("a file opened for reading cannot be written through memory", (long)f > 0 && wide == -13 && S3(10, f, 4096, 1) == 0 && S3(10, f, 4096, 0) == 0 && S3(10, f, 4096, 1) == 0, wide);
+    char *own = (char *)S6(9, 0, 4096, 1, 2, fd, 0);
+    check("a private copy of it can", S3(10, own, 4096, 3) == 0 && (own[0] = 'X') && f[0] == 'o', (long)own);
+    /* fork writes the number of the child where the program says: not into that file */
+    long child = sys(56, 0x1000000 | 17, 0, 0, (long)f, 0, 0);
+    if (!child) S1(231, 0);
+    status_of(child);
+    check("fork does not write into it either", child > 0 && f[0] == 'o' && f[1] == 'r', f[0]);
+    u32 *number_here = (u32 *)S6(9, 0, 4096, 3, 0x22, -1, 0);
+    child = sys(56, 0x1000000 | 17, 0, 0, (long)number_here, 0, 0);
+    if (!child) S1(231, *number_here == S0(39) ? 0 : 1);
+    check("fork tells the child its number", status_of(child) == 0 && *number_here == 0, *number_here);
+    S2(11, f, 4096); S2(11, own, 4096); S1(3, fd); S1(87, "ltguard");
+    /* a memfd that will never be written again */
+    long m = S2(319, "g", 2);
+    S2(77, m, 4096);
+    char *later = (char *)S6(9, 0, 4096, 1, 1, m, 0); /* only reading now, but it may ask for more */
+    long busy = S3(72, m, 1033, 8);
+    int first = S3(10, later, 4096, 3) == 0;
+    S2(11, later, 4096);
+    int ends[2]; char c;
+    S1(22, ends);
+    child = S0(57);
+    if (!child) { char *w = (char *)S6(9, 0, 4096, 3, 1, m, 0); w[0] = 'W'; S3(1, ends[1], "x", 1); S1(3, ends[1]); S0(34); }
+    S1(3, ends[1]);
+    S3(0, ends[0], &c, 1);
+    long other = S3(72, m, 1033, 8); /* another program can still write it */
+    S2(62, child, 9); status_of(child);
+    long sealed = S3(72, m, 1033, 8);
+    later = (char *)S6(9, 0, 4096, 1, 1, m, 0);
+    long after = S3(10, later, 4096, 3);
+    check("F_SEAL_WRITE is a promise", busy == -16 && first && other == -16 && sealed == 0 && later[0] == 'W' && after == -13, busy * 1000000 + other * 1000 + after);
+    S2(11, later, 4096); S1(3, m); S1(3, ends[0]);
+    /* a thread pointer the processor does not accept must not reach the kernel */
+    long strange = sys(56, 0x80000 | 17, 0, 0, 0, 0x8000000000000000, 0);
+    if (!strange) S1(231, 0);
+    if (strange > 0) status_of(strange);
+    u64 *stack = (u64 *)S6(9, 0, 65536, 3, 0x22, -1, 0);
+    stack[8190] = 0; stack[8191] = (u64)here((char *)nothing);
+    long thread = clone_raw(0x3D0F00, stack + 8190, (u32 *)number_here, (u32 *)number_here, (void *)0xFFFF800000000000);
+    check("clone refuses a bad thread pointer", strange == -1 && thread == -1, strange * 1000 + thread);
+}
+
 /* locks on parts of a file: between programs (fcntl) and between openings (flock) */
 typedef struct { short kind, from; int pad; long start, length; int pid, pad2; } Range;
 static long lock_range(long fd, int command, int kind, long start, long length, Range *out) {
@@ -976,6 +1026,7 @@ __attribute__((used)) static void start(u64 *sp) {
     if (argc > 1) { say("      arguments:"); for (int i = 1; i < argc; i++) { say(" ["); say(argv[i]); say("]"); } say("\n"); }
 
     if (argc > 1 && same(argv[1], "exec-child")) S1(231, 77);
+    if (argc > 1 && same(argv[1], "guard")) { guard_tests(); S1(231, failed ? 1 : 0); }
     if (argc > 1 && same(argv[1], "exec-link")) { char me[300] = {0}; long n = S3(89, "/proc/self/exe", me, 299); S1(231, n > 0 && !same(me, "/tmp/lt-link") ? 78 : 1); }
     char name[390];
     check("uname", S1(63, name) == 0 && same(name, "Linux"), 0);
@@ -1200,6 +1251,7 @@ __attribute__((used)) static void start(u64 *sp) {
     card_tests();
     fd_tests();
     memory_tests();
+    guard_tests();
     lock_tests();
     socket_tests();
     say(failed ? "SOME TESTS FAILED\n" : "all Linux tests passed\n");

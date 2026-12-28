@@ -179,7 +179,7 @@ class Adapter:
             for p in self.peers:
                 if p.le and not p.link:
                     a, kind = p.air()
-                    data = ad(1, b"\x06") + ad(0x19, b"\xc1\x03" if p.keyboard else b"\xc2\x03") + ad(9, p.name)
+                    data = ad(1, b"\x06") + ({"keyboard": ad(0x19, b"\xc1\x03"), "mouse": ad(0x19, b"\xc2\x03"), "": b""}[p.looks]) + ad(9, p.name)
                     self.event(0x3E, bytes([2, 1, 0, kind]) + a + bytes([len(data)]) + data + bytes([p.rssi & 255]))
             if "--bad" in self.flags:
                 self.event(0x3E, b"\x02\x09\x00\x01" + address("BA:D0:00:00:00:01") + b"\xf0\x20")  # says 240 bytes, has 1
@@ -313,8 +313,8 @@ class Adapter:
         elif opcode == 0x040C:
             self.event(0x31, p.address)
         elif opcode == 0x042B:
-            self.event(0x32, p.address + (b"\x02" if p.keyboard else b"\x03") + b"\0\x05")
-            if p.keyboard:
+            self.event(0x32, p.address + (b"\x02" if p.keyboard and not p.silent else b"\x03") + b"\0\x05")
+            if p.keyboard and not p.silent:
                 assert rest[0] == 0, "the computer must show the code"
                 self.event(0x3B, p.address + struct.pack("<I", 420137))
                 self.later(3, lambda: self.finish(link, "--wrong" not in self.flags))
@@ -330,7 +330,7 @@ class Adapter:
         self.event(0x36, bytes([0 if good else 5]) + p.address)
         if good:
             p.bond = (b"", os.urandom(16))
-            self.event(0x18, p.address + p.bond[1] + b"\x05")
+            self.event(0x18, p.address + p.bond[1] + (b"\x05" if p.keyboard and not p.silent else b"\x04"))  # 5 = somebody compared the code
             p.say("PAIRED (classic)")
         self.event(0x06, struct.pack("<BH", 0 if good else 5, link.handle))
 

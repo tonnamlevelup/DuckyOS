@@ -426,6 +426,11 @@ fn add_fd(object: Object, flags: u64, lowest: usize) -> i64 {
     install(Fd::new(object, flags), lowest)
 }
 
+// แก้ช่อง fd: thread อื่นอาจปิดมัน (หรือทั้งตาราง) ไปตั้งแต่ที่เราเช็กครั้งก่อน ห้ามใช้ fds[เลข] ตรง ๆ (panic ขณะถือ STATES)
+fn with_fd(fd: u64, change: impl FnOnce(&mut Fd)) -> i64 {
+    state(|s| s.fds.get_mut(fd as usize).and_then(|f| f.as_mut()).map(change)).map_or(-EBADF, |_| 0)
+}
+
 // ใส่ fd ลงช่องว่างช่องแรก คืนเลขช่อง
 fn install(fd: Fd, lowest: usize) -> i64 {
     state(|s| {
@@ -1129,8 +1134,16 @@ fn signal_mask(how: u64, new: u64, old: u64) -> i64 {
 const SHARE_MEMORY: u64 = 0x100; // CLONE_VM
 const WAIT_FOR_EXEC: u64 = 0x4000; // CLONE_VFORK
 
+// ที่อยู่ TLS ที่ CPU ไม่รับ = wrmsr เกิด exception ในเคอร์เนลตอนสลับงาน ทั้งเครื่องล่ม: ต้องตรวจทุกทางที่รับค่านี้
+fn good_tls(address: u64) -> bool {
+    address == 0 || in_user(address, 8)
+}
+
 // ids = ที่อยู่ที่ให้เขียนหมายเลขลูก: (ในแม่ CLONE_PARENT_SETTID / pidfd, ในลูก CLONE_CHILD_SETTID)
 fn fork(context: &Context, flags: u64, stack: u64, ids: (u64, u64), tls: Option<u64>) -> i64 {
+    if tls.is_some_and(|a| !good_tls(a)) {
+        return -EPERM;
+    }
     let (cage, caged) = match cage::for_child(flags) {
         Ok(c) => c,
         Err(e) => return e,
@@ -1153,10 +1166,13 @@ fn fork(context: &Context, flags: u64, stack: u64, ids: (u64, u64), tls: Option<
     let pid = tasks::reserve_id();
     let own_name = cage::name(&cage, pid); // หมายเลขที่ลูกเห็นตัวเอง
     // libc จำหมายเลขของตัวเองไว้ในหน่วยความจำ: ต้องเปลี่ยนในสำเนาของลูกก่อนที่มันจะเริ่มทำ
+    // เขียนด้วยสิทธิ์ของโปรแกรมเอง (เคยเขียนโดยไม่ดูสิทธิ์: ไฟล์ที่อ่านได้อย่างเดียวถูกแก้ทางนี้ได้) เขียนไม่ได้ = ข้ามไปแบบ Linux
     if flags & 0x100_0000 != 0 && in_user(ids.1, 4) {
-        let _ = copy.write(ids.1, &own_name.to_le_bytes(), 0);
+        let _ = copy.write_as_program(ids.1, &own_name.to_le_bytes());
     }
     if flags & 0x10_0000 != 0 && put(ids.0, &cage::shown(pid).to_le_bytes()) < 0 {
+        cage::forget(&cage, pid);
+        close_all(core::mem::take(&mut new.fds));
         return -EFAULT;
     }
     // ถือตาราง STATES ไว้จนลงทะเบียนลูกเสร็จ: ลูกอาจเริ่มทำงานบนคอร์อื่นทันที แล้วต้องหาข้อมูลตัวเองเจอ
@@ -1211,6 +1227,9 @@ fn new_thread(context: &Context, flags: u64, stack: u64, parent_id: u64, child_i
     let clear = write(0x20_0000, child_id);
     if stack == 0 || ids.into_iter().chain([clear]).any(|a| a != 0 && (a % 4 != 0 || user_room(a, 4).is_none())) {
         return -EINVAL;
+    }
+    if flags & 0x80000 != 0 && !good_tls(tls) {
+        return -EPERM;
     }
     vm::room_for_task(tasks::USER_STACK);
     let (cage, filter) = (state(|s| s.cage.clone()), thread(|t| t.filter.clone())); // ลูกได้กรงและตัวกรองเดียวกัน
@@ -1652,7 +1671,7 @@ fn place(space: &Space, file: &Arc<fs::Handle>, name: &str, base: u64) -> Result
                 let (start, from_file, end) = (at & !(PAGE - 1), page_up(at + in_file), page_up(at + in_memory));
                 space.with(|m| {
                     if in_file > 0 {
-                        m.insert(start, Region { end: from_file, allowed, kind: Kind::File { handle: file.clone(), offset: offset & !(PAGE - 1), name: name.clone() }, shared: false, stack: false });
+                        m.insert(start, Region { end: from_file, allowed, kind: Kind::File { handle: file.clone(), offset: offset & !(PAGE - 1), name: name.clone() }, most: READ | WRITE | EXEC, shared: false, stack: false });
                     }
                     let rest = if in_file > 0 { from_file } else { start };
                     if end > rest {
@@ -2755,15 +2774,13 @@ fn control(fd: u64, request: u64, argument: u64) -> i64 {
         // FIONBIO: ไม่ต้องรอเวลาอ่าน/เขียน
         (Some(_), 0x5421) => match user_slice(argument, 4).and_then(|b| u32_at(&b, 0)) {
             Some(on) => {
-                state(|s| s.fds[fd as usize].as_ref().map(|f| if on != 0 { f.flags.fetch_or(0x800, Ordering::Relaxed) } else { f.flags.fetch_and(!0x800, Ordering::Relaxed) }));
-                0
+                with_fd(fd, |f| { if on != 0 { f.flags.fetch_or(0x800, Ordering::Relaxed) } else { f.flags.fetch_and(!0x800, Ordering::Relaxed) }; })
             }
             None => -EFAULT,
         },
         // FIOCLEX / FIONCLEX
         (Some(_), 0x5451 | 0x5450) => {
-            state(|s| s.fds[fd as usize].as_mut().map(|f| f.cloexec = request == 0x5451));
-            0
+            with_fd(fd, |f| f.cloexec = request == 0x5451)
         }
         // SIOCGIFINDEX / SIOCGIFNAME: ชื่อการ์ดแลน ↔ หมายเลข (lo = 1, eth0 = 2)
         (Some(Object::Socket(_) | Object::Unix(_)), 0x8933 | 0x8910) => {
@@ -2844,8 +2861,7 @@ fn file_control(fd: u64, command: u64, argument: u64) -> i64 {
         }
         1 => entry.cloexec as i64,
         2 => {
-            state(|s| s.fds[fd as usize].as_mut().map(|f| f.cloexec = argument & 1 != 0));
-            0
+            with_fd(fd, |f| f.cloexec = argument & 1 != 0)
         }
         3 => (entry.flags.load(Ordering::Relaxed) & (3 | 0x400 | 0x800 | 0x20_0000)) as i64,
         4 => {
@@ -2929,6 +2945,8 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
     let length = page_up(length);
     let (fixed, anonymous, shared) = (flags & 0x10_0010 != 0, flags & 0x20 != 0, matches!(flags & 0x0F, 1 | 3));
     let allowed = rights(protection);
+    let mut most = READ | WRITE | EXEC;
+    let mut seals = None;
     let empty = || if shared { Kind::Shared { object: SharedMemory::new(), offset: 0 } } else { Kind::Memory };
     let kind = if anonymous {
         // ให้ RAM ตอนแตะ จึงจองเกินที่มีได้ (โปรแกรมส่วนใหญ่จองเผื่อ) แต่ก้อนเดียวใหญ่กว่า RAM + swap คือใช้จริงไม่ได้แน่
@@ -2948,6 +2966,13 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
                 }
                 if shared && allowed & WRITE != 0 && !f.handle.can_share() {
                     return -ENODEV; // ไฟล์บนดิสก์ FAT: เขียนผ่านหน่วยความจำไม่ได้
+                }
+                // ใช้ร่วมกับไฟล์จริง: mprotect ทีหลังต้องไม่ได้สิทธิ์เขียนที่ขอตอนนี้ไม่ได้
+                if shared && (!f.writable || !f.handle.can_share() || f.sealed().is_some_and(|s| s & (more::SEAL_WRITE | more::SEAL_FUTURE) != 0)) {
+                    most &= !WRITE;
+                }
+                if shared && most & WRITE != 0 {
+                    seals = f.seals.clone();
                 }
                 Kind::File { handle: f.handle.clone(), offset, name: Arc::from(f.path.as_str()) }
             }
@@ -2987,10 +3012,15 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
                 m.find_gap(length).ok_or(-ENOMEM)?
             }
         };
-        m.insert(start, Region { end: start + length, allowed, kind, shared, stack: false });
+        m.insert(start, Region { end: start + length, allowed, most, kind, shared, stack: false });
         Ok(start)
     });
     match place {
+        // มีคนผนึกไฟล์นี้ระหว่างที่เราวาง (more::seals ตั้งผนึกก่อนแล้วค่อยดูว่ามีใครวางอยู่): ถอยออก
+        Ok(start) if seals.is_some_and(|s| s.load(Ordering::SeqCst) & more::SEAL_WRITE != 0) => {
+            unmap(start, length);
+            -EPERM
+        }
         Ok(start) => {
             if flags & 0x8000 != 0 {
                 let _ = vm::fault_in(start, length.min(64 << 20), allowed & WRITE != 0); // MAP_POPULATE
@@ -3019,7 +3049,11 @@ fn unmap(start: u64, length: u64) -> i64 {
 
 fn protect(start: u64, length: u64, protection: u64) -> i64 {
     match (pages(start, length), tasks::current_space()) {
-        (Some((a, b)), Some(space)) => if space.with(|m| m.protect(a, b, rights(protection))) { 0 } else { -ENOMEM },
+        (Some((a, b)), Some(space)) => match space.with(|m| m.protect(a, b, rights(protection))) {
+            Ok(()) => 0,
+            Err(vm::Refused::Nothing) => -ENOMEM,
+            Err(vm::Refused::Rights) => -EACCES,
+        },
         _ => -EINVAL,
     }
 }

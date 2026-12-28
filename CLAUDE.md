@@ -272,6 +272,13 @@ OS แนว Unix เขียนด้วย Rust ทำเพื่อเร�
   - `usb::now()` เดินตั้งแต่ก่อน timer เริ่ม, `delay_us` วัดเวลาจริงด้วย TSC (CPUID 0x15 หรือเทียบ PIT ช่อง 2)
   - คำสั่ง `dmesg [คำ]` = ข้อความ serial 64 KB ล่าสุด (`serial::book`): เครื่องจริงมีปัญหาให้ขอรูป `dmesg usb` / `dmesg disk`
   - ทดสอบ: build ด้วย env `MYOS_USB_TROUBLE=1` แล้วเปิด QEMU ด้วย `-fw_cfg name=opt/usb,string=KIND` (slow late never stuck notready big liar) | ไดรฟ์ 6 TB: แปลงแผ่นเป็น qcow2 แล้ว resize, `logical_block_size=4096`
+- **ช่องโหว่จาก issue 1 (2026-12-28, navy300753thipok-cmyk เป็นคนเจอ, ผู้ใช้สั่ง "แก้ทั้ง 6 เรื่องเลย"): ห้ามผ่อน**
+  - `Region.most` (vm.rs) = สิทธิ์มากสุดที่ mprotect ให้ได้ ตั้งตอน mmap จากสิทธิ์ที่ไฟล์ถูกเปิด: เคยเปิดไฟล์ของ root แบบอ่านอย่างเดียวแล้วขอเขียนทีหลังได้ | `Space::write` ไม่ดูสิทธิ์ ใช้เตรียมโปรแกรมเท่านั้น ที่อยู่ที่โปรแกรมบอกใช้ `write_as_program`/`poke`/`user_room`
+  - ที่อยู่ TLS ทุกทางต้องผ่าน `good_tls`/`in_user` ก่อนถึง wrmsr (ค่าที่ CPU ไม่รับ = เคอร์เนลล่ม) | ห้าม `s.fds[เลข]` ใช้ `with_fd` | ผนึก memfd: ตั้งก่อนแล้วค่อยดูทุกโปรแกรม (`vm::may_be_written`)
+  - ค่าจากดิสก์ทุกตัวเชื่อไม่ได้: FAT/exFAT มีด่านสุดท้ายที่ `Volume::range` (ออกนอกพาร์ทิชันไม่ได้), โฟลเดอร์จำกัดขนาดตามสเปก, ext4 ต้นไม้ของไฟล์ห้ามชี้ซ้ำ (`branch`) | ทดสอบ: `cd tools/fattest; cargo run --release -- 15000 SEED`, `cd tools/ext4test; cargo run --release -- damage 30000 SEED` (สุ่มทำดิสก์เสีย ต้องได้ good) แก้สองส่วนนี้แล้วต้องรันทุกครั้ง
+  - `http::follow`: https ไม่ลงไป http, ข้ามเว็บไม่พารหัสกับคุกกี้ไป | ทดสอบ `cd tools/httptest; cargo run --release`
+  - คีย์บอร์ด Bluetooth ที่พิมพ์เลขยืนยันไม่ได้ = ไม่จับคู่ (ทั้ง LE และ Classic), เครื่องที่ไม่บอกชนิดแต่มีแป้นใช้กฎเดียวกัน, เมาส์ส่งตัวอักษรไม่ได้ (`Link.types`) | ตัวจำลองมีเครื่องเกเร: Silent Keyboard, Fake Mouse, Plain Thing, Classic Silent
+  - `linuxtest guard` = เฉพาะข้อเจาะเหล่านี้
 - **พักเครื่อง (2026-12-28, ผู้ใช้ขอ; ยังไม่ได้ลองบน Dell)**: `src/rest.rs` พับจอ (`_LID` ถามในงาน battery ทุกครึ่งวินาที) หรือเมนูโลโก้ > Sleep → ล็อก จอดำ ดับไฟส่องหลัง (PP_CONTROL ของการ์ดจอ Intel รุ่นที่ 6-9) แช่โปรแกรมที่อยู่ใน ring 3 (`Slot.outside`) ปิดวิทยุ Wi-Fi CPU หลับลึก (mwait C6-C8 เฉพาะเครื่องที่นาฬิกาเดินต่อขณะหลับ) | ไม่ใช่ S3: ตื่นจาก S3 แล้วจอไม่ติดถ้าไม่มีไดรเวอร์การ์ดจอ | แบต ≤ 3% ขณะพัก = ปิดเครื่อง | เลือกไม่พักได้ใน Settings > Battery (`lid.cfg`)
   - ทดสอบ: `batterytable.py OUT drain 24 34` = ฝาพับวินาทีที่ 24 เปิดที่ 34 | build ด้วย env `MYOS_MWAIT=1` + `-accel tcg -cpu max` = ลองคำสั่ง mwait
 - **การ์ดแลน I219 (2026-12-28, ยังไม่ได้ลองบน Dell)**: อยู่ใน `src/e1000.rs` (`chipset`): ปลุก PHY จาก ULP ผ่าน ME, ขอธง PHY ก่อนแตะ, ไม่รีเซ็ต PHY | ขอรูป `dmesg eth` ถ้าไม่ขึ้น | QEMU ไม่มีให้จำลอง (ลองได้แค่ e1000e ซึ่งใช้วงแหวนเดียวกัน)

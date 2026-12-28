@@ -258,7 +258,7 @@ impl<D: Device> Volume<D> {
         if self.inode_size < 128 || self.inode_size > self.bs || !self.inode_size.is_power_of_two() || self.desc_size > self.bs {
             return Err(Error::Damaged("inode size"));
         }
-        if self.blocks <= self.first_block || self.blocks.saturating_mul(self.bs as u64 / SECTOR as u64) > sectors {
+        if self.first_block != (self.bs == 1024) as u64 || self.blocks <= self.first_block || self.blocks.saturating_mul(self.bs as u64 / SECTOR as u64) > sectors {
             return Err(Error::Damaged("the disk is smaller than its file system"));
         }
         self.first_meta = if incompat & INCOMPAT_META_BG != 0 { le32(h, 0x104) as u64 } else { u64::MAX };
@@ -708,15 +708,27 @@ impl<D: Device> Volume<D> {
             return Err(Error::Unsupported("inline data"));
         }
         if flags & FLAG_EXTENTS != 0 {
-            self.walk_tree(&raw[0x28..0x64], None, &mut out, &mut used)?;
+            self.walk_tree(&raw[0x28..0x64], None, &mut out, &mut used, &mut BTreeSet::new())?;
             out.sort_by_key(|e| e.logical);
         } else {
             self.old_map(raw, &mut out, &mut used)?;
         }
+        if out.iter().any(|e| e.start < self.first_block.max(1) || e.start + e.len as u64 > self.blocks) {
+            return Err(Error::Damaged("extent"));
+        }
         Ok((out, used))
     }
 
-    fn walk_tree(&mut self, node: &[u8], expect: Option<u16>, out: &mut Vec<Extent>, used: &mut Vec<u64>) -> Result<()> {
+    // block ของต้นไม้เจอได้ครั้งเดียว: ต้นไม้ที่กิ่งชี้มาที่เดิม 5 ชั้นไล่ได้เป็นพันล้านรอบ (ค้างและ RAM หมด)
+    fn branch(&self, block: u64, used: &mut Vec<u64>, seen: &mut BTreeSet<u64>) -> Result<()> {
+        if block < self.first_block.max(1) || block >= self.blocks || !seen.insert(block) {
+            return Err(Error::Damaged("extent tree"));
+        }
+        used.push(block);
+        Ok(())
+    }
+
+    fn walk_tree(&mut self, node: &[u8], expect: Option<u16>, out: &mut Vec<Extent>, used: &mut Vec<u64>, seen: &mut BTreeSet<u64>) -> Result<()> {
         let (count, depth) = (le16(node, 2) as usize, le16(node, 6));
         if le16(node, 0) != EXTENT_MAGIC || 12 + count * 12 > node.len() || depth > 5 || expect.is_some_and(|d| d != depth) {
             return Err(Error::Damaged("extent tree"));
@@ -731,9 +743,9 @@ impl<D: Device> Volume<D> {
                 out.push(e);
             } else {
                 let child = le32(e, 4) as u64 | (le16(e, 8) as u64) << 32;
+                self.branch(child, used, seen)?;
                 let data = self.get(child)?.clone();
-                used.push(child);
-                self.walk_tree(&data, Some(depth - 1), out, used)?;
+                self.walk_tree(&data, Some(depth - 1), out, used, seen)?;
             }
         }
         Ok(())
@@ -753,14 +765,15 @@ impl<D: Device> Volume<D> {
             }
         }
         let per = self.bs as u64 / 4;
+        let mut seen = BTreeSet::new();
         let mut base = 12u64;
         for level in 1..=3u32 {
             let top = le32(raw, 0x28 + 44 + level as usize * 4);
             if top != 0 {
                 let mut stack = vec![(top, level, base)];
                 while let Some((block, level, at)) = stack.pop() {
+                    self.branch(block as u64, used, &mut seen)?;
                     let table = self.get(block as u64)?.clone();
-                    used.push(block as u64);
                     let span = per.pow(level - 1);
                     for i in (0..per).rev() {
                         let child = le32(&table, i as usize * 4);
@@ -903,12 +916,20 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
+    // ปลายทางของ symlink: Linux ให้ยาวไม่เกินหนึ่ง block ยาวกว่านั้น = ดิสก์เสีย (อย่าจอง RAM ตามเลขที่อ่านมา)
+    pub fn read_link(&mut self, ino: u32) -> Result<Vec<u8>> {
+        if self.attr(ino)?.size > self.bs as u64 {
+            return Err(Error::Damaged("link"));
+        }
+        self.read_file(ino)
+    }
+
     pub fn read_file(&mut self, ino: u32) -> Result<Vec<u8>> {
         let raw = self.inode(ino)?;
         let size = Self::attr_of(&raw).size as usize;
         if Self::has_no_blocks(&raw) {
             let size = if le16(&raw, 0) & KIND == LINK { size } else { 0 };
-            return Ok(raw[0x28..0x28 + size].to_vec());
+            return raw[0x28..0x64].get(..size).map(|t| t.to_vec()).ok_or(Error::Damaged("link"));
         }
         let extents = self.tree(&raw)?.0;
         let mut out = vec![0u8; size];
@@ -1211,7 +1232,8 @@ impl<D: Device> Volume<D> {
         let length = be32(&head, 0x10).min(blocks.len() as u32);
         let first = be32(&head, 0x14);
         let start = be32(&head, 0x1C);
-        if first == 0 || first >= length {
+        // start = 0 คือไม่มีงานค้าง นอกนั้นต้องอยู่ในวง ไม่งั้น replay อ่านเลยท้ายรายการ (ดิสก์เสียแผ่นเดียวทำให้เปิดเครื่องไม่ได้)
+        if first == 0 || first >= length || start != 0 && !(first..length).contains(&start) {
             return Err(Error::Damaged("journal"));
         }
         let blocks = blocks[..length as usize].to_vec();
