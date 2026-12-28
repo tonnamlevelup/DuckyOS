@@ -468,6 +468,9 @@ pub fn run() -> String {
     match &card {
         Some(card) => {
             serial_println!("audio: {}", card.name);
+            if let Some(input) = card.input() {
+                tasks::spawn("mic", false, move || crate::mic::run(input));
+            }
             MIXER.lock().card = card.name.clone();
             READY.store(1, Ordering::Relaxed);
         }

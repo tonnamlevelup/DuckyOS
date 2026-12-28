@@ -118,6 +118,20 @@ fn find_panel() -> u64 {
     if sane { base } else { 1 }
 }
 
+// ที่อยู่รีจิสเตอร์ของการ์ดจอ (light.rs ใช้ด้วย) None = ไม่รู้จัก
+pub fn panel_base() -> Option<u64> {
+    let mut p = PANEL.lock();
+    if p.base == 0 {
+        p.base = find_panel();
+    }
+    (p.base > 1).then_some(p.base)
+}
+
+// ชิปเซ็ตของรุ่นที่ 6-7 (รุ่น 8-9 บางเครื่องวางรีจิสเตอร์ของไฟหลังจอไว้คนละแบบ)
+pub fn panel_is_sunrise_point() -> bool {
+    matches!(Device { bus: 0, slot: 2, function: 0 }.read32(0) >> 24, 0x19 | 0x59)
+}
+
 // เครื่องที่ไม่รู้จัก = จอเป็นสีดำเฉย ๆ ไฟส่องหลังยังติด
 pub fn panel(on: bool) {
     let mut p = PANEL.lock();

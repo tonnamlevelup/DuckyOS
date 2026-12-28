@@ -196,6 +196,7 @@ pub fn try_keys(pid: u32, buffer: &mut [u8]) -> Option<i64> {
 pub fn forget(pid: u32, closing: bool) {
     crate::linux::forget(pid, closing);
     crate::audio::forget(pid);
+    crate::mic::forget(pid);
     crate::media::forget(pid);
     crate::usergfx::forget(pid);
     // โปรแกรมจบ = เลิกทุกงานโหลดของมัน (หยุดงานเบื้องหลังด้วย ไม่ให้โหลดต่อเปล่า ๆ)
@@ -496,7 +497,7 @@ extern "C" fn user_fault_entry() -> ! {
     if tasks::should_stop() {
         tasks::end(Exit::Stopped, Some(String::from("stopped")));
     }
-    return_to_user(&context); // ทำคำสั่งเดิมซ้ำ คราวนี้มีหน้าแล้ว
+    back_to_program(&context) // ทำคำสั่งเดิมซ้ำ คราวนี้มีหน้าแล้ว
 }
 
 // เปลี่ยนเฟรมให้ interrupt "กลับ" ไปที่ entry บน stack ของงานนี้เอง แทนที่จะกลับไปที่โปรแกรม
@@ -523,7 +524,7 @@ extern "C" fn syscall_entry() -> ! {
     if tasks::should_stop() {
         tasks::end(Exit::Stopped, Some(String::from("stopped")));
     }
-    return_to_user(&context);
+    back_to_program(&context)
 }
 
 // ช่วงที่โปรแกรมส่งมาต้องอยู่ในพื้นที่ของ user ทั้งหมด (ไม่งั้นโปรแกรมหลอกให้เคอร์เนลอ่าน/เขียนหน่วยความจำของเคอร์เนลได้)
@@ -1400,6 +1401,19 @@ pub fn try_line(pid: u32, buffer: &mut [u8], show: bool) -> Option<i64> {
     let n = p.ready.len().min(buffer.len());
     buffer.iter_mut().zip(p.ready.drain(..n)).for_each(|(o, b)| *o = b);
     (n > 0).then_some(n as i64)
+}
+
+// ประตูกลับเข้าโปรแกรม: rip ที่อยู่นอกพื้นที่ของมัน (ฟังก์ชันรับสัญญาณมั่ว ฯลฯ sysfuzz เจอ 2026-12-28) ทำให้ iretq
+// เกิด exception ทั้งที่ยังเป็นเคอร์เนลอยู่ จึงตรวจที่นี่ที่เดียวครบทุกทาง
+fn back_to_program(context: &Context) -> ! {
+    let rip = context.frame.rip;
+    if !in_user(rip, 1) {
+        if tasks::current_space().is_some_and(|s| s.linux) {
+            crate::linux::lost();
+        }
+        tasks::end(Exit::Crashed, Some(alloc::format!("jumped to a bad address ({:#x})", rip)));
+    }
+    return_to_user(context)
 }
 
 // คืนรีจิสเตอร์ทั้งหมดของโปรแกรมแล้วกลับ ring 3 (ลำดับใน InterruptFrame = ลำดับที่ stub ของ interrupt push ไว้)

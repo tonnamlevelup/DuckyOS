@@ -198,6 +198,7 @@ Disks: df, mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow wr
   growdisk (use the free space after the end), cryptdisk (is the disk encrypted?)
   quota, repquota, setquota NAME SIZE [FILES]   how much disk a user may use
 Sound: play FILE.wav/.flac/.mp3/.m4a/.mp4, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
+  mic [on|off|0-100] (who is listening?), record FILE.wav [SECONDS], brightness [5-100] (laptops)
 Bluetooth: bluetooth (list devices), bluetooth search | connect NAME | disconnect NAME | remove NAME
 User programs (ring 3, own memory, talk to the kernel by system calls):
   hello, count, segv, loop, chello, threads, paint, tone [HZ] [MS] (C), lua [FILE]  or  ./FILE [ARGS]  (Ctrl+C stops)
@@ -212,7 +213,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "ln", "zip", "unzip", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "nice", "renice", "top", "cores", "gfxbench", "gpu", "licenses", "dmesg", "battery", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "wifi", "mount", "growdisk", "cryptdisk", "swapon", "swapoff", "quota", "setquota", "repquota", "osupdate", "debian",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "nice", "renice", "top", "cores", "gfxbench", "gpu", "licenses", "dmesg", "battery", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "mic", "record", "brightness", "tone", "linuxtest", "webserver", "bluetooth", "wifi", "mount", "growdisk", "cryptdisk", "swapon", "swapoff", "quota", "setquota", "repquota", "osupdate", "debian",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf",
 ];
@@ -250,7 +251,7 @@ fn needs_shell(line: &str, command: &str) -> bool {
 // คำสั่งในตัวที่พิมพ์ผลออกมาแล้วจบเลย: ผลของมันลงไฟล์ด้วย > ได้
 const PRINTS: &[&str] = &[
     "echo", "ls", "cat", "ps", "df", "dmesg", "battery", "free", "mem", "date", "uptime", "uname", "whoami", "id", "groups", "users", "history", "cal", "help", "pwd", "tools", "cores", "gpu",
-    "volume", "ifconfig", "mount", "calc", "quota", "repquota", "trash",
+    "volume", "mic", "brightness", "ifconfig", "mount", "calc", "quota", "repquota", "trash",
 ];
 
 // คำสั่งนี้ shell จริงทำแทนได้ไหม (ไม่ได้ = ต้องเป็นเราทำ เช่น cd ของ Terminal นี้ หรือคำสั่งที่มีแต่ใน OS นี้)
@@ -2435,6 +2436,54 @@ impl Terminal {
                     Ok(_) => self.error("play: no notes"),
                     Err(e) => self.error(&alloc::format!("play: {}", e)),
                 }
+            }
+            "record" => {
+                // record FILE.wav [วินาที] ไม่บอกเวลา = จนกว่าจะ kill
+                let words = self.words(args);
+                let (Some(name), seconds) = (words.first(), words.get(1).map(|s| s.parse::<u64>())) else {
+                    return self.error("usage: record FILE.wav [SECONDS]");
+                };
+                let most = match seconds {
+                    None => u64::MAX / 4,
+                    Some(Ok(n)) if n > 0 => n * crate::mic::RATE as u64,
+                    _ => return self.error("usage: record FILE.wav [SECONDS]"),
+                };
+                let path = self.path(name);
+                self.start_job(&alloc::format!("record {}", args), move || match crate::recorder::record(&path, most, &crate::recorder::shared()) {
+                    Ok(()) => String::from("saved"),
+                    Err(why) => why,
+                });
+            }
+            "mic" => {
+                match args {
+                    "" => {}
+                    "on" | "off" => crate::mic::set_on(args == "on"),
+                    _ => match args.trim_end_matches('%').parse::<u8>() {
+                        Ok(v) if v <= 100 => crate::mic::set_volume(v),
+                        _ => return self.error("usage: mic [on | off | 0-100]"),
+                    },
+                }
+                let s = crate::mic::info();
+                if !s.ready {
+                    return self.error("no microphone found (dmesg hda shows what the sound card has)");
+                }
+                let _ = writeln!(self, "microphone {}, volume {}%", if s.on { "on" } else { "off" }, s.volume);
+                for (name, plugged, used) in &s.sources {
+                    let _ = writeln!(self, "  {}{}{}", name, match plugged { Some(true) => " (plugged in)", Some(false) => " (nothing plugged in)", None => "" }, if *used { "  <- in use" } else { "" });
+                }
+                let _ = writeln!(self, "  listening now: {}", if s.programs.is_empty() { String::from("nobody") } else { s.programs.join(", ") });
+            }
+            "brightness" => {
+                let Some(now) = crate::light::percent() else { return self.error("this screen has no brightness DuckyOS can change") };
+                match args.trim_end_matches('%').parse::<u8>() {
+                    Ok(v) if v <= 100 => {
+                        crate::light::set(v);
+                        crate::light::save();
+                    }
+                    _ if args.is_empty() => {}
+                    _ => return self.error("usage: brightness [5-100]"),
+                }
+                let _ = writeln!(self, "brightness {}%", crate::light::percent().unwrap_or(now));
             }
             "crashjob" => self.start_job("crashjob", jobs::crash),
             "panicjob" => self.start_job("panicjob", jobs::panic_job),

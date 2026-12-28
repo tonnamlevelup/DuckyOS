@@ -16,13 +16,16 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Deref;
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 // บัฟเฟอร์วงกลม: 8192 เฟรม (~170 ms ที่ 48 kHz) หนึ่งเฟรม = ซ้าย + ขวา อย่างละ 16 บิต
 pub const RING_FRAMES: usize = 8192;
 const CHUNKS: usize = 16;
 const FORMAT_48K_STEREO_16: u16 = 0x0011;
 const STREAM_TAG: u32 = 1;
+const MIC_TAG: u32 = 2;
 
 // รีจิสเตอร์ของ controller
 const GCAP: usize = 0x00;
@@ -84,13 +87,23 @@ struct Output {
     hp_amp: bool,
 }
 
-pub struct Hda {
+// ทางคุยกับชิป: ก๊อปได้ เพราะฝั่งเล่นเสียงกับฝั่งไมค์อยู่คนละงานแต่ใช้ชิปตัวเดียวกัน
+#[derive(Clone, Copy)]
+pub struct Link {
     base: usize,
+    codec: u8,
+    corb: usize,
+    rirb: usize,
+}
+
+static TALK: crate::spin::SpinLock<()> = crate::spin::SpinLock::new(()); // วงแหวนคำสั่งมีวงเดียว: ทีละคน
+static RIRB_READ: AtomicUsize = AtomicUsize::new(0);
+
+pub struct Hda {
+    link: Link,
     stream: usize,
     memory: Box<Memory>,
     ring: Box<Ring>,
-    rirb_read: usize,
-    codec: u8,
     outputs: Vec<Output>,
     pub name: String,
     running: bool,
@@ -100,6 +113,7 @@ pub struct Hda {
 
 // ชนิดของ widget (บิต 20-23 ของความสามารถ)
 const W_DAC: u32 = 0;
+const W_ADC: u32 = 1;
 const W_MIXER: u32 = 2;
 const W_SELECTOR: u32 = 3;
 const W_PIN: u32 = 4;
@@ -114,7 +128,14 @@ fn wait(us: u32, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-impl Hda {
+impl Deref for Hda {
+    type Target = Link;
+    fn deref(&self) -> &Link {
+        &self.link
+    }
+}
+
+impl Link {
     fn read8(&self, r: usize) -> u8 {
         unsafe { read_volatile((self.base + r) as *const u8) }
     }
@@ -134,6 +155,111 @@ impl Hda {
         unsafe { write_volatile((self.base + r) as *mut u32, v) }
     }
 
+    // ส่งคำสั่งดิบหนึ่งตัวแล้วรอคำตอบ (ไม่ตอบ = None)
+    fn command(&self, value: u32) -> Option<u32> {
+        let _one = TALK.lock();
+        let at = (self.read16(CORBWP) as usize + 1) % 256;
+        unsafe { write_volatile((self.corb as *mut u32).add(at), value) };
+        self.write16(CORBWP, at as u16);
+        for _ in 0..2000 {
+            while RIRB_READ.load(Ordering::Relaxed) != self.read16(RIRBWP) as usize % 256 {
+                let n = (RIRB_READ.load(Ordering::Relaxed) + 1) % 256;
+                RIRB_READ.store(n, Ordering::Relaxed);
+                let [answer, info] = unsafe { read_volatile((self.rirb as *const [u32; 2]).add(n)) };
+                self.write8(RIRBSTS, 5);
+                if info & 0x10 == 0 {
+                    return Some(answer); // บิต 4 = codec พูดเองโดยไม่ได้ถาม (ข้าม)
+                }
+            }
+            delay_us(5);
+        }
+        None
+    }
+
+    // verb แบบ 12 บิต + ข้อมูล 8 บิต
+    fn verb(&self, node: u8, verb: u32, data: u8) -> u32 {
+        self.command((self.codec as u32) << 28 | (node as u32) << 20 | verb << 8 | data as u32).unwrap_or(0)
+    }
+
+    // verb แบบ 4 บิต + ข้อมูล 16 บิต (ตั้งความดัง, รูปแบบเสียง)
+    fn verb16(&self, node: u8, verb: u32, data: u16) -> u32 {
+        self.command((self.codec as u32) << 28 | (node as u32) << 20 | verb << 16 | data as u32).unwrap_or(0)
+    }
+
+    fn param(&self, node: u8, id: u8) -> u32 {
+        self.verb(node, 0xF00, id)
+    }
+
+    // ---------- อ่านกราฟของ codec ----------
+
+    // กล่องที่ต่อเข้ามาหากล่องนี้ (แบบย่อ: บิตบนสุดของรายการ = "ช่วงตั้งแต่ตัวก่อนหน้าถึงตัวนี้")
+    fn connections(&self, node: u8) -> Vec<u8> {
+        let length = self.param(node, 0x0E);
+        let count = (length & 0x7F).min(64);
+        let long = length & 0x80 != 0;
+        let mut out: Vec<u8> = Vec::new();
+        let per_read = if long { 2 } else { 4 };
+        for i in 0..count {
+            let data = self.verb(node, 0xF02, (i / per_read * per_read) as u8);
+            let (value, range) = if long {
+                let v = data >> (i % 2 * 16) & 0xFFFF;
+                (v & 0x7FFF, v & 0x8000 != 0)
+            } else {
+                let v = data >> (i % 4 * 8) & 0xFF;
+                (v & 0x7F, v & 0x80 != 0)
+            };
+            if let (true, Some(&last)) = (range, out.last()) {
+                out.extend(last.saturating_add(1)..value as u8);
+            }
+            out.push(value as u8);
+            if out.len() > 128 {
+                break;
+            }
+        }
+        out
+    }
+
+    // เปิดเสียงผ่านกล่องนี้ที่ระดับ 0 dB (ไม่ขยายไม่ลด): ความดังจริงคุมด้วยตัวผสมเสียงของเรา (audio.rs)
+    fn open_amp(&self, group: u8, node: u8, input: Option<u8>) {
+        let caps = self.param(node, 0x09);
+        let present = if input.is_some() { caps & 2 != 0 } else { caps & 4 != 0 };
+        if !present {
+            return;
+        }
+        let from = if caps & 8 != 0 { node } else { group }; // บิต 3 = มีค่าของตัวเอง
+        let amp = self.param(from, if input.is_some() { 0x0D } else { 0x12 });
+        let gain = (amp & 0x7F) as u16;
+        let direction = if input.is_some() { 1 << 14 } else { 1 << 15 };
+        self.verb16(node, 3, direction | 0x3000 | (input.unwrap_or(0) as u16) << 8 | gain);
+    }
+
+    // ตั้งสาย DMA หนึ่งสาย: วงแหวน ring แบ่งเป็น CHUNKS ก้อนตามรายการ bdl
+    fn prepare(&self, s: usize, tag: u32, bdl: &[[u32; 4]; CHUNKS]) {
+        self.write32(s + SD_CTL, self.read32(s + SD_CTL) & 0xFF_FFFD);
+        wait(1000, || self.read32(s + SD_CTL) & 2 == 0);
+        self.write32(s + SD_CTL, 1); // รีเซ็ตสาย
+        wait(1000, || self.read32(s + SD_CTL) & 1 == 1);
+        self.write32(s + SD_CTL, 0);
+        wait(1000, || self.read32(s + SD_CTL) & 1 == 0);
+        let bdl = bdl.as_ptr() as u64;
+        self.write32(s + SD_BDPL, bdl as u32);
+        self.write32(s + SD_BDPU, (bdl >> 32) as u32);
+        self.write32(s + SD_CBL, (RING_FRAMES * 4) as u32);
+        self.write16(s + SD_LVI, (CHUNKS - 1) as u16);
+        self.write16(s + SD_FMT, FORMAT_48K_STEREO_16);
+        self.write32(s + SD_CTL, tag << 20);
+    }
+}
+
+fn pieces(ring: &Ring) -> [[u32; 4]; CHUNKS] {
+    let bytes = RING_FRAMES * 4 / CHUNKS;
+    core::array::from_fn(|i| {
+        let at = ring.0.as_ptr() as u64 + (i * bytes) as u64;
+        [at as u32, (at >> 32) as u32, bytes as u32, 0]
+    })
+}
+
+impl Hda {
     // หาการ์ดเสียงตัวแรกที่มีช่องเสียงแบบอนาล็อก (การ์ดจอก็มี HDA ของตัวเองไว้ส่งเสียงทาง HDMI ข้ามไป)
     pub fn detect() -> Option<Hda> {
         pci::find_class(4, 3, 0).into_iter().chain(pci::find_class(4, 3, 0x80)).find_map(Hda::open)
@@ -147,13 +273,13 @@ impl Hda {
             device.write32(0x44, device.read32(0x44) & !7);
             device.write32(0x78, device.read32(0x78) & !(1 << 11));
         }
+        let memory: Box<Memory> = zeroed_box();
+        let link = Link { base, codec: 0, corb: memory.corb.as_ptr() as usize, rirb: memory.rirb.as_ptr() as usize };
         let mut hda = Hda {
-            base,
+            link,
             stream: 0,
-            memory: zeroed_box(),
+            memory,
             ring: zeroed_box(),
-            rirb_read: 0,
-            codec: 0,
             outputs: Vec::new(),
             name: String::new(),
             running: false,
@@ -170,7 +296,7 @@ impl Hda {
             if present & (1 << codec) == 0 {
                 continue;
             }
-            hda.codec = codec;
+            hda.link.codec = codec;
             if hda.setup_codec() {
                 hda.setup_stream();
                 return Some(hda);
@@ -217,72 +343,10 @@ impl Hda {
         wait(1000, || self.read16(CORBRP) & 0x8000 == 0);
         self.write16(RIRBWP, 0x8000);
         self.write16(RINTCNT, 1);
-        self.rirb_read = 0;
+        RIRB_READ.store(0, Ordering::Relaxed);
         self.write8(CORBCTL, 2);
         self.write8(RIRBCTL, 2 | 1);
         true
-    }
-
-    // ส่งคำสั่งดิบหนึ่งตัวแล้วรอคำตอบ (ไม่ตอบ = None)
-    fn command(&mut self, value: u32) -> Option<u32> {
-        let at = (self.read16(CORBWP) as usize + 1) % 256;
-        unsafe { write_volatile(&mut self.memory.corb[at], value) };
-        self.write16(CORBWP, at as u16);
-        for _ in 0..2000 {
-            while self.rirb_read != self.read16(RIRBWP) as usize % 256 {
-                self.rirb_read = (self.rirb_read + 1) % 256;
-                let [answer, info] = unsafe { read_volatile(&self.memory.rirb[self.rirb_read]) };
-                self.write8(RIRBSTS, 5);
-                if info & 0x10 == 0 {
-                    return Some(answer); // บิต 4 = codec พูดเองโดยไม่ได้ถาม (ข้าม)
-                }
-            }
-            delay_us(5);
-        }
-        None
-    }
-
-    // verb แบบ 12 บิต + ข้อมูล 8 บิต
-    fn verb(&mut self, node: u8, verb: u32, data: u8) -> u32 {
-        self.command((self.codec as u32) << 28 | (node as u32) << 20 | verb << 8 | data as u32).unwrap_or(0)
-    }
-
-    // verb แบบ 4 บิต + ข้อมูล 16 บิต (ตั้งความดัง, รูปแบบเสียง)
-    fn verb16(&mut self, node: u8, verb: u32, data: u16) -> u32 {
-        self.command((self.codec as u32) << 28 | (node as u32) << 20 | verb << 16 | data as u32).unwrap_or(0)
-    }
-
-    fn param(&mut self, node: u8, id: u8) -> u32 {
-        self.verb(node, 0xF00, id)
-    }
-
-    // ---------- อ่านกราฟของ codec ----------
-
-    // กล่องที่ต่อเข้ามาหากล่องนี้ (แบบย่อ: บิตบนสุดของรายการ = "ช่วงตั้งแต่ตัวก่อนหน้าถึงตัวนี้")
-    fn connections(&mut self, node: u8) -> Vec<u8> {
-        let length = self.param(node, 0x0E);
-        let count = (length & 0x7F).min(64);
-        let long = length & 0x80 != 0;
-        let mut out: Vec<u8> = Vec::new();
-        let per_read = if long { 2 } else { 4 };
-        for i in 0..count {
-            let data = self.verb(node, 0xF02, (i / per_read * per_read) as u8);
-            let (value, range) = if long {
-                let v = data >> (i % 2 * 16) & 0xFFFF;
-                (v & 0x7FFF, v & 0x8000 != 0)
-            } else {
-                let v = data >> (i % 4 * 8) & 0xFF;
-                (v & 0x7F, v & 0x80 != 0)
-            };
-            if let (true, Some(&last)) = (range, out.last()) {
-                out.extend(last.saturating_add(1)..value as u8);
-            }
-            out.push(value as u8);
-            if out.len() > 128 {
-                break;
-            }
-        }
-        out
     }
 
     // หาทางจาก node กลับไปถึง DAC: คืน [(node, ใช้ทางเข้าที่เท่าไร)] ตัวท้ายคือ DAC (used = DAC ที่รูอื่นใช้แล้ว)
@@ -304,20 +368,6 @@ impl Hda {
             }
         }
         None
-    }
-
-    // เปิดเสียงผ่านกล่องนี้ที่ระดับ 0 dB (ไม่ขยายไม่ลด): ความดังจริงคุมด้วยตัวผสมเสียงของเรา (audio.rs)
-    fn open_amp(&mut self, group: u8, node: u8, input: Option<u8>) {
-        let caps = self.param(node, 0x09);
-        let present = if input.is_some() { caps & 2 != 0 } else { caps & 4 != 0 };
-        if !present {
-            return;
-        }
-        let from = if caps & 8 != 0 { node } else { group }; // บิต 3 = มีค่าของตัวเอง
-        let amp = self.param(from, if input.is_some() { 0x0D } else { 0x12 });
-        let gain = (amp & 0x7F) as u16;
-        let direction = if input.is_some() { 1 << 14 } else { 1 << 15 };
-        self.verb16(node, 3, direction | 0x3000 | (input.unwrap_or(0) as u16) << 8 | gain);
     }
 
     fn setup_codec(&mut self) -> bool {
@@ -412,6 +462,11 @@ impl Hda {
             .collect()
     }
 
+    // ไมค์และช่องเสียงเข้า (แยกออกไปให้งาน "mic" ใช้ ไม่มี = None)
+    pub fn input(&self) -> Option<Input> {
+        Input::find(self.link)
+    }
+
     // ให้เสียงออกเฉพาะรูที่เลือก
     pub fn select(&mut self, on: &[bool]) {
         for i in 0..self.outputs.len() {
@@ -427,30 +482,12 @@ impl Hda {
     fn setup_stream(&mut self) {
         let caps = self.read16(GCAP) as usize;
         self.stream = 0x80 + (caps >> 8 & 0xF) * 0x20; // สายขาเข้า (ไมค์) มาก่อน สายขาออกตัวแรกอยู่ถัดจากนั้น
-        let start = self.ring.0.as_ptr() as u64;
-        let bytes = RING_FRAMES * 4 / CHUNKS;
-        for i in 0..CHUNKS {
-            let at = start + (i * bytes) as u64;
-            self.memory.bdl[i] = [at as u32, (at >> 32) as u32, bytes as u32, 0];
-        }
+        self.memory.bdl = pieces(&self.ring);
         self.prepare_stream();
     }
 
     fn prepare_stream(&mut self) {
-        let s = self.stream;
-        self.write32(s + SD_CTL, self.read32(s + SD_CTL) & 0xFF_FFFD);
-        wait(1000, || self.read32(s + SD_CTL) & 2 == 0);
-        self.write32(s + SD_CTL, 1); // รีเซ็ตสาย
-        wait(1000, || self.read32(s + SD_CTL) & 1 == 1);
-        self.write32(s + SD_CTL, 0);
-        wait(1000, || self.read32(s + SD_CTL) & 1 == 0);
-        let bdl = self.memory.bdl.as_ptr() as u64;
-        self.write32(s + SD_BDPL, bdl as u32);
-        self.write32(s + SD_BDPU, (bdl >> 32) as u32);
-        self.write32(s + SD_CBL, (RING_FRAMES * 4) as u32);
-        self.write16(s + SD_LVI, (CHUNKS - 1) as u16);
-        self.write16(s + SD_FMT, FORMAT_48K_STEREO_16);
-        self.write32(s + SD_CTL, STREAM_TAG << 20);
+        self.link.prepare(self.stream, STREAM_TAG, &self.memory.bdl);
         self.last_position = 0;
         self.played = 0;
     }
@@ -486,6 +523,204 @@ impl Hda {
     pub fn put(&mut self, at: u64, frames: &[[i16; 2]]) {
         for (i, f) in frames.iter().enumerate() {
             unsafe { write_volatile(&mut self.ring.0[(at as usize + i) % RING_FRAMES], *f) };
+        }
+    }
+}
+
+// ---------- ไมโครโฟน ----------
+// ทางกลับกัน: pin (รูไมค์) → mixer/selector → ADC → DMA เขียนลงวงแหวนของเรา
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum InKind {
+    Internal, // ไมค์ในเครื่อง (โน้ตบุ๊ก)
+    Mic,      // รูเสียบไมค์
+    Line,     // ช่องเสียงเข้าจากเครื่องอื่น
+}
+
+impl InKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            InKind::Internal => "Built-in microphone",
+            InKind::Mic => "Microphone",
+            InKind::Line => "Line in",
+        }
+    }
+}
+
+struct Source {
+    pin: u8,
+    kind: InKind,
+    senses: bool,
+    power: u8,           // ไฟเลี้ยงไมค์ (VREF) ที่รูนี้ให้ได้
+    path: Vec<(u8, u8)>, // จาก ADC ลงมาถึงกล่องก่อน pin: (กล่อง, ใช้ทางเข้าที่เท่าไร)
+}
+
+pub struct Input {
+    link: Link,
+    group: u8,
+    stream: usize,
+    bdl: Box<Bdl>,
+    ring: Box<Ring>,
+    sources: Vec<Source>,
+    using: Option<usize>,
+    running: bool,
+    last: usize,
+}
+
+#[repr(C, align(4096))]
+struct Bdl([[u32; 4]; CHUNKS]);
+
+impl Input {
+    fn find(link: Link) -> Option<Input> {
+        if link.read16(GCAP) >> 8 & 0xF == 0 {
+            return None; // ชิปเซ็ตนี้ไม่มีสายขาเข้า
+        }
+        let groups = link.param(0, 0x04);
+        let (first, count) = (groups >> 16 & 0xFF, groups & 0xFF);
+        let group = (first..first + count.min(16)).map(|n| n as u8).find(|&n| link.param(n, 0x05) & 0xFF == 1)?;
+        let nodes = link.param(group, 0x04);
+        let (first, count) = (nodes >> 16 & 0xFF, nodes & 0xFF);
+        let all: Vec<(u8, u32)> = (first..first + count).map(|n| (n as u8, link.param(n as u8, 0x09))).collect();
+        let kind = |caps: u32| caps >> 20 & 0xF;
+        let adcs: Vec<u8> = all.iter().filter(|(_, c)| kind(*c) == W_ADC && c & (1 << 9) == 0).map(|n| n.0).collect();
+        let mut sources = Vec::new();
+        for &(pin, _) in all.iter().filter(|(_, c)| kind(*c) == W_PIN && c & (1 << 9) == 0) {
+            let config = link.verb(pin, 0xF1C, 0);
+            let can = link.param(pin, 0x0C);
+            let fixed = config >> 30 == 2; // ต่อไว้ข้างใน ไม่มีรู
+            let kind = match config >> 20 & 0xF {
+                0xA if fixed => InKind::Internal,
+                0xA => InKind::Mic,
+                0x8 => InKind::Line,
+                _ => continue,
+            };
+            if config >> 30 == 1 || can & 0x20 == 0 {
+                continue;
+            }
+            let Some(path) = adcs.iter().find_map(|&adc| Self::route(&link, adc, pin, 0)) else { continue };
+            // ไฟเลี้ยงไมค์: 80% ของไฟวงจรคือค่าที่ไมค์คอมพิวเตอร์ต้องการ ไม่มีก็ 50%
+            let power = if kind == InKind::Line { 0 } else if can & (1 << 12) != 0 { 4 } else if can & (1 << 9) != 0 { 1 } else { 0 };
+            serial_println!("hda: pin {:#x} {} -> ADC {:#x} ({} steps)", pin, kind.name(), path[0].0, path.len());
+            sources.push(Source { pin, kind, senses: can & 4 != 0 && config >> 8 & 1 == 0 && !fixed, power, path });
+        }
+        if sources.is_empty() {
+            return None;
+        }
+        let ring: Box<Ring> = zeroed_box();
+        let mut bdl: Box<Bdl> = zeroed_box();
+        bdl.0 = pieces(&ring);
+        Some(Input { link, group, stream: 0x80, bdl, ring, sources, using: None, running: false, last: 0 }) // สายขาเข้าตัวแรก
+    }
+
+    fn route(link: &Link, node: u8, pin: u8, depth: usize) -> Option<Vec<(u8, u8)>> {
+        let from = link.connections(node);
+        if let Some(i) = from.iter().position(|&n| n == pin) {
+            return Some(alloc::vec![(node, i as u8)]);
+        }
+        if depth > 4 {
+            return None;
+        }
+        from.into_iter().enumerate().find_map(|(i, next)| {
+            let kind = link.param(next, 0x09) >> 20 & 0xF;
+            if kind != W_MIXER && kind != W_SELECTOR {
+                return None;
+            }
+            let mut path = Self::route(link, next, pin, depth + 1)?;
+            path.insert(0, (node, i as u8));
+            Some(path)
+        })
+    }
+
+    pub fn sources(&self) -> Vec<(InKind, Option<bool>)> {
+        self.sources.iter().map(|s| (s.kind, s.senses.then(|| self.link.verb(s.pin, 0xF09, 0) & 1 << 31 != 0))).collect()
+    }
+
+    // ต่อสายข้างในให้ฟังจากช่องนี้
+    pub fn select(&mut self, which: usize) {
+        if self.using == Some(which) || which >= self.sources.len() {
+            return;
+        }
+        let was_running = self.running;
+        self.stop();
+        let link = self.link;
+        if let Some(old) = self.using.replace(which).map(|i| &self.sources[i]) {
+            link.verb(old.pin, 0x707, 0);
+            link.verb(old.path[0].0, 0x706, 0);
+        }
+        let s = &self.sources[which];
+        for &(node, input) in &s.path {
+            let caps = link.param(node, 0x09);
+            if caps & (1 << 10) != 0 {
+                link.verb(node, 0x705, 0);
+            }
+            let sources = if caps & (1 << 8) != 0 { link.param(node, 0x0E) & 0x7F } else { 0 };
+            if caps >> 20 & 0xF == W_MIXER {
+                for other in (0..sources as u16).filter(|&i| i != input as u16) {
+                    link.verb16(node, 3, 1 << 14 | 0x3000 | other << 8 | 0x80);
+                }
+            } else if sources > 1 {
+                link.verb(node, 0x701, input);
+            }
+            // ADC มีวงจรขยายขาเข้าตัวเดียว นอกนั้นหนึ่งตัวต่อทางเข้า
+            link.open_amp(self.group, node, Some(if caps >> 20 & 0xF == W_ADC { 0 } else { input }));
+            link.open_amp(self.group, node, None);
+        }
+        if link.param(s.pin, 0x09) & (1 << 10) != 0 {
+            link.verb(s.pin, 0x705, 0);
+        }
+        self.boost(s);
+        link.verb(s.pin, 0x707, 0x20 | s.power);
+        let adc = s.path[0].0;
+        link.verb16(adc, 2, FORMAT_48K_STEREO_16);
+        link.verb(adc, 0x706, (MIC_TAG as u8) << 4);
+        if was_running {
+            self.start();
+        }
+    }
+
+    // ภาคขยายที่ตัวรูไมค์ ("mic boost"): ราว 10 dB ที่เหลือคูณเอาในซอฟต์แวร์
+    fn boost(&self, s: &Source) {
+        let caps = self.link.param(s.pin, 0x09);
+        if caps & 2 == 0 {
+            return;
+        }
+        let amp = self.link.param(if caps & 8 != 0 { s.pin } else { self.group }, 0x0D);
+        let (zero, most, step) = (amp & 0x7F, amp >> 8 & 0x7F, (amp >> 16 & 0x7F) + 1); // step ละ 0.25 dB
+        let more = if s.kind == InKind::Line { 0 } else { (40 / step).max((step <= 48) as u32) };
+        self.link.verb16(s.pin, 3, 1 << 14 | 0x3000 | (zero + more).min(most.max(zero)) as u16);
+    }
+
+    pub fn start(&mut self) {
+        if !self.running {
+            self.link.prepare(self.stream, MIC_TAG, &self.bdl.0);
+            self.last = 0;
+            self.link.write32(self.stream + SD_CTL, MIC_TAG << 20 | 2);
+            self.running = true;
+        }
+    }
+
+    // หยุด DMA: หลังจากนี้ไม่มีเสียงเข้ามาในหน่วยความจำเลย
+    pub fn stop(&mut self) {
+        if self.running {
+            self.link.write32(self.stream + SD_CTL, MIC_TAG << 20);
+            wait(1000, || self.link.read32(self.stream + SD_CTL) & 2 == 0);
+            self.running = false;
+        }
+        self.ring.0.fill([0, 0]); // คำพูดเก่าไม่ค้างอยู่ใน RAM
+    }
+
+    // เฟรมใหม่ตั้งแต่ครั้งก่อน (ต้องถามบ่อยกว่ารอบละ 170 ms)
+    pub fn take(&mut self, out: &mut Vec<[i16; 2]>) {
+        out.clear();
+        if !self.running {
+            return;
+        }
+        // ชิปบอกว่าเขียนถึงไหน แต่ท้าย ๆ อาจยังเดินทางไม่ถึง RAM: เหลือไว้หนึ่งมิลลิวินาที
+        let now = self.link.read32(self.stream + SD_LPIB) as usize / 4 % RING_FRAMES;
+        let ready = ((now + RING_FRAMES - self.last) % RING_FRAMES).saturating_sub(48);
+        for _ in 0..ready {
+            out.push(unsafe { read_volatile(&self.ring.0[self.last]) });
+            self.last = (self.last + 1) % RING_FRAMES;
         }
     }
 }

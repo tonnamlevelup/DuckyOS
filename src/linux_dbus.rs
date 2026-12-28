@@ -532,6 +532,9 @@ impl Bus {
                 self.reply(i, m, "u", w);
                 if notify::quiet() || !wayland::is_logged_in(who.uid) {
                     self.tell_outcome(note.from, note.id, Outcome::Closed(1));
+                    if wayland::is_logged_in(who.uid) {
+                        notify::record(Arc::new(note)); // ไม่ขึ้นจอ แต่ดูย้อนหลังได้
+                    }
                 } else {
                     notify::post(note);
                 }

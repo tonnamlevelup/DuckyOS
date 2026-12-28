@@ -31,7 +31,7 @@ const INK: Tone = Tone(Rgb(232, 232, 238), Rgb(232, 232, 238)).duck(Rgb(245, 236
 const ACCENT: Tone = crate::theme::ACCENT;
 const ERROR: Tone = Tone(Rgb(255, 150, 140), Rgb(255, 150, 140)).duck(Rgb(255, 150, 140), Rgb(200, 40, 30));
 const WHITE: Rgb = Rgb(255, 255, 255);
-const AVATAR_SIZE: i32 = 140;
+const AVATAR_SIZE: i32 = crate::face::BIG as i32;
 const SOFT_WHITE: Rgb = Rgb(236, 234, 232);
 const RETRY_TICKS: u64 = 100;
 const FULL: i32 = 1024; // slide เลื่อนสุดแล้ว
@@ -56,6 +56,7 @@ pub struct Login {
     reveal: bool,         // กำลังกดปุ่มตาค้างไว้
     pull: Option<(i32, i32)>, // กำลังปัด: (y ที่เริ่มกด, ขยับไกลสุดกี่จุด)
     used: u64,            // แตะแป้น/เมาส์ครั้งล่าสุด
+    faces: u32,           // รุ่นของรูปโปรไฟล์ที่วาดอยู่
     away: bool, // แค่ล็อกหน้าจอ: หน้าต่างของคนนี้ยังเปิดอยู่ข้างหลัง คนอื่นเข้าไม่ได้
 }
 
@@ -67,11 +68,13 @@ impl Login {
     pub fn new() -> Login {
         let locked = crate::storage::is_locked();
         let setup = !locked && users::needs_setup();
+        let people: Vec<User> = users::all().into_iter().filter(|u| u.uid >= 1000 && u.uid < 60000).collect();
+        crate::face::load(&people);
         Login {
             locked,
             setup,
             saved: crate::storage::info().is_some(),
-            users: users::all().into_iter().filter(|u| u.uid >= 1000 && u.uid < 60000).collect(),
+            users: people,
             chosen: 0,
             fields: [const { String::new() }; 3],
             focus: if setup { 0 } else { 1 },
@@ -84,6 +87,7 @@ impl Login {
             reveal: false,
             pull: None,
             used: crate::pic::ticks(),
+            faces: 0,
             away: false,
         }
     }
@@ -326,6 +330,10 @@ impl Login {
 
     // เรียกเป็นระยะ: (ต้องวาดใหม่ไหม, ผู้ใช้ที่ล็อกอินสำเร็จ)
     pub fn update(&mut self) -> (bool, Option<User>) {
+        let faces = crate::face::version();
+        if core::mem::replace(&mut self.faces, faces) != faces {
+            return (true, None);
+        }
         let Some(answer) = &self.waiting else {
             if self.open && self.has_cover() && crate::pic::ticks() > self.used + IDLE_TICKS {
                 self.close();
@@ -417,6 +425,8 @@ impl Login {
         c.blend_round(circle, AVATAR_SIZE / 2, WHITE, 255);
         if self.locked {
             draw_tinted(c, middle - 44, p.y + AVATAR_SIZE / 2 - 44, 88, Icon::LineLock, Rgb(30, 26, 22));
+        } else if let Some(face) = self.users.get(self.chosen).and_then(|u| crate::face::big(u.uid)) {
+            c.draw_rgba(circle.x, circle.y, AVATAR_SIZE, &face);
         } else {
             Icon::DuckInk.draw(c, middle - 44, p.y + AVATAR_SIZE / 2 - 44, 88);
         }

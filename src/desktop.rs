@@ -14,6 +14,7 @@ use crate::appstore::{self, Store};
 use crate::viewer::{self, Viewer};
 use crate::audio;
 use crate::player::{self, Player};
+use crate::recorder::{self, Recorder};
 use crate::video::{self, Video};
 use crate::login::Login;
 use crate::users::{self, User};
@@ -120,6 +121,7 @@ enum App {
     Settings(Settings),
     Viewer(Viewer),
     Player(Player),
+    Recorder(Recorder),
     Video(Video),
     User(UserWin), // หน้าต่างของโปรแกรมผู้ใช้ (ring 3) ภาพมาจาก usergfx
 }
@@ -136,6 +138,7 @@ enum AppKind {
     Settings,
     Viewer,
     Player,
+    Recorder,
     Video,
     User,
     Linux(u16), // โปรแกรม Linux ที่บอกชื่อตัวเอง (ลำดับใน art::program)
@@ -173,6 +176,7 @@ impl AppKind {
             AppKind::Settings => "Settings",
             AppKind::Viewer => "Image Viewer",
             AppKind::Player => "Music",
+            AppKind::Recorder => "Sound Recorder",
             AppKind::Video => "Video",
             AppKind::User => "Program",
             AppKind::Linux(i) => art::program_name(i),
@@ -192,6 +196,7 @@ impl AppKind {
             AppKind::Settings => Icon::Settings,
             AppKind::Viewer => Icon::Viewer,
             AppKind::Player => Icon::Music,
+            AppKind::Recorder => Icon::Mic,
             AppKind::Video => Icon::Video,
             AppKind::User => Icon::Program,
             AppKind::Linux(i) => return art::program_look(i),
@@ -210,13 +215,14 @@ enum MenuAction {
 }
 
 // รายการในเมนู Start (ชื่อสั้นให้พอดีช่องในตาราง)
-const START_APPS: [(&str, MenuAction); 8] = [
+const START_APPS: [(&str, MenuAction); 9] = [
     ("Terminal", MenuAction::Open(AppKind::Terminal)),
     ("NetSurf", MenuAction::Open(AppKind::NetSurf)),
     ("Files", MenuAction::Open(AppKind::Files)),
     ("Editor", MenuAction::Open(AppKind::Editor)),
     ("App Store", MenuAction::Open(AppKind::Store)),
     ("Tasks", MenuAction::Open(AppKind::TaskManager)),
+    ("Recorder", MenuAction::Open(AppKind::Recorder)),
     ("Settings", MenuAction::Open(AppKind::Settings)),
     ("Wallpaper", MenuAction::NextWallpaper),
 ];
@@ -400,6 +406,7 @@ impl Window {
             App::Files(f) => f.resize(c.w, c.h),
             App::Viewer(v) => v.resize(c.w, c.h),
             App::Player(p) => p.resize(c.w, c.h),
+            App::Recorder(_) => {} // ขนาดตายตัว
             App::Video(v) => v.resize(c.w, c.h),
             App::User(u) => u.resize(c.w, c.h),
         }
@@ -435,6 +442,8 @@ enum Target {
     Start, // ตัวแรกใน Dock: เปิดเมนูแอป
     Language,
     Sound,
+    Mic, // มีเฉพาะตอนมีคนฟังไมค์อยู่
+    Bell, // ประวัติแจ้งเตือน
     Net,
     Battery, // มีเฉพาะเครื่องที่มีแบตเตอรี่
     Clock,
@@ -505,7 +514,7 @@ struct DesktopIcon {
 }
 
 // แอปที่มากับ OS กับชื่อที่ใช้จำใน dock.cfg (แอปที่ติดตั้งเพิ่มดูที่ Desktop::dock_name)
-const DOCK_NAMES: [(&str, AppKind); 7] = [
+const DOCK_NAMES: [(&str, AppKind); 8] = [
     ("files", AppKind::Files),
     ("terminal", AppKind::Terminal),
     ("netsurf", AppKind::NetSurf),
@@ -513,6 +522,7 @@ const DOCK_NAMES: [(&str, AppKind); 7] = [
     ("store", AppKind::Store),
     ("tasks", AppKind::TaskManager),
     ("settings", AppKind::Settings),
+    ("recorder", AppKind::Recorder),
 ];
 
 // ของใน Dock อยู่ตรงไหนบ้าง (หรือเลื่อนไปจากที่จริงกี่จุด ระหว่างที่กำลังเลื่อนหลีกทางกัน)
@@ -584,6 +594,10 @@ enum MenuCmd {
     UsePicture(usize),       // ไอคอนรูปบน desktop → พื้นหลัง
     FilesUsePicture(usize),  // แถวที่เลือกใน Files
     ViewerUsePicture(usize), // รูปที่เปิดอยู่ใน Image Viewer
+    UseFace(usize), // สามทางเดียวกัน → รูปโปรไฟล์
+    FilesUseFace(usize),
+    ViewerUseFace(usize),
+    MicSwitch, // ปิด/เปิดไมค์
     SwitchTheme, // มืด <-> สว่าง
     About,
     Restore(usize),
@@ -707,6 +721,11 @@ pub struct Desktop {
     net_menu_open: bool,
     sound: audio::Info,    // สถานะเสียงที่วาดอยู่ (อ่านจาก audio.rs ใน tick)
     sound_menu_open: bool,
+    mic: crate::mic::Info,
+    bell_open: bool,
+    bell_top: usize, // เลื่อนลงมากี่ใบ
+    history: Vec<Arc<crate::notify::Old>>, // ประวัติแจ้งเตือนที่วาดอยู่
+    unseen: u32,
     notes: Vec<Card>, // แจ้งเตือนจากโปรแกรมที่กำลังแสดง (notify.rs)
     notes_seen: u32,
     lock_slow: u32,
@@ -804,6 +823,11 @@ impl Desktop {
             net_menu_open: false,
             sound: audio::Info { card: String::new(), wireless: None, outputs: Vec::new(), choice: 0, volume: 60, muted: false, streams: Vec::new() },
             sound_menu_open: false,
+            mic: crate::mic::Info { ready: false, on: true, volume: 0, level: 0, choice: 0, sources: Vec::new(), programs: Vec::new() },
+            bell_open: false,
+            bell_top: 0,
+            history: Vec::new(),
+            unseen: 0,
             notes: Vec::new(),
             notes_seen: 0,
             lock_slow: 0,
@@ -910,8 +934,10 @@ impl Desktop {
         crate::anim::load();
         crate::notify::load();
         crate::rest::load();
+        crate::light::load();
         crate::autolock::load();
         audio::load_settings();
+        crate::mic::load_settings();
         crate::display::load();
         self.disk_warned = usize::MAX;
         self.dock = crate::dock::Dock::load();
@@ -1023,6 +1049,9 @@ impl Desktop {
         self.windows.clear();
         self.order.clear();
         crate::linux::log_out();
+        crate::mic::nobody_here();
+        self.bell_open = false;
+        self.history.clear();
         for (pid, _) in &self.launched {
             let _ = crate::tasks::stop(*pid); // reap_apps เก็บกวาดให้ใน tick ถัดไป
         }
@@ -1721,6 +1750,10 @@ impl Desktop {
                 }
             }
             AppKind::Settings => self.open_settings(Page::Home),
+            AppKind::Recorder => match self.windows_of(kind).first() {
+                Some(&slot) => self.bring_to_front(slot),
+                None => self.open_window(kind, "Sound Recorder", App::Recorder(Recorder::new()), recorder::PIXEL_WIDTH, recorder::PIXEL_HEIGHT),
+            },
             AppKind::NetSurf => self.open_browser(None),
             AppKind::Linux(i) if kind.opens_again() => self.launch_linux(i),
             AppKind::User | AppKind::Linux(_) => self.open_terminal_app(),
@@ -1898,7 +1931,8 @@ impl Desktop {
             Some(settings::Action::Wallpaper(i)) => self.set_wallpaper(i),
             Some(settings::Action::LookChanged) => self.mark_all(),
             Some(settings::Action::Style(duck)) => self.choose_style(duck),
-            Some(settings::Action::PickPicture) => self.pick_picture(),
+            Some(settings::Action::PickPicture) => self.pick_picture("Set as wallpaper"),
+            Some(settings::Action::PickFace) => self.pick_picture("Set as profile picture"),
             Some(settings::Action::Motion(closing)) => self.show_motion(closing),
             Some(settings::Action::Wobble) => {
                 self.stop_wobbles();
@@ -2227,7 +2261,7 @@ impl Desktop {
         let Some((code, down)) = raw else { return };
         self.tell_focus(); // Alt+Tab เพิ่งเปลี่ยนหน้าต่าง: แป้นนี้ต้องไปถูกบาน
         let Some(id) = self.told_focus else { return };
-        let busy = self.menu.is_some() || self.start_open || self.net_menu_open || self.sound_menu_open || self.switcher.is_some() || self.renaming.is_some();
+        let busy = self.menu.is_some() || self.start_open || self.net_menu_open || self.sound_menu_open || self.bell_open || self.switcher.is_some() || self.renaming.is_some();
         // แป้นของ desktop เอง: สลับหน้าต่าง, เสียง, ภาษา, ถ่ายจอ ฯลฯ
         let ours = matches!(key, Some(Key::AltTab(_) | Key::AltF4 | Key::Super | Key::SuperArrow(_) | Key::LanguageChanged | Key::VolumeUp | Key::VolumeDown | Key::VolumeMute | Key::Media(_) | Key::PrintScreen(_) | Key::Lock | Key::F(11)));
         let held = self.raw_down.contains(&code);
@@ -2706,14 +2740,14 @@ impl Desktop {
     }
 
     // ช่อง "Your picture" ใน Settings: เปิดโฟลเดอร์ที่น่าจะมีรูป แล้วบอกว่าทำยังไงต่อ
-    fn pick_picture(&mut self) {
+    fn pick_picture(&mut self, item: &str) {
         let has = |name: &str| {
             let dir = crate::fs::join(&self.home, name);
             FS.lock().list_dir(&dir).iter().any(|e| crate::image::is_image_name(&e.name)).then_some(dir)
         };
         let dir = has("Downloads").or_else(|| has("Pictures")).unwrap_or_else(|| self.home.clone());
         self.open_files(&dir);
-        self.show_toast(String::from("Right-click a picture, then Set as wallpaper"));
+        self.show_toast(alloc::format!("Right-click a picture, then {}", item));
     }
 
     // เรื่องที่ผู้ใช้ต้องได้อ่าน: อยู่นานกว่าปกติ
@@ -2863,6 +2897,9 @@ impl Desktop {
         }
         if self.sound_menu_open && self.sound_menu_rect().contains(x, y) {
             return self.sound_menu_items().into_iter().find(|r| r.contains(x, y));
+        }
+        if self.bell_open && self.bell_rect().contains(x, y) {
+            return self.bell_items().into_iter().map(|b| b.0).find(|r| r.contains(x, y));
         }
         if self.on_bars(x, y) {
             return self.taskbar_targets().into_iter().map(|(r, _)| r).find(|r| r.contains(x, y));
@@ -3299,6 +3336,23 @@ impl Desktop {
             }
         }
 
+        // ประวัติแจ้งเตือน: คลิกใบ = ไปที่โปรแกรม, ที่อื่น = ปิด
+        if self.bell_open {
+            let panel = self.bell_rect();
+            let hit = self.bell_items().into_iter().find(|b| b.0.contains(x, y)).map(|b| b.1);
+            if let Some(hit) = hit {
+                self.click_bell(hit);
+                return;
+            }
+            if panel.contains(x, y) {
+                return;
+            }
+            self.close_bell();
+            if self.target_rect(Target::Bell).contains(x, y) {
+                return;
+            }
+        }
+
         // เมนูเสียง: ลากแถบ, ปิดเสียง, เปิดหน้าตั้งค่า ที่อื่น = ปิดเมนู
         if self.sound_menu_open {
             let menu = self.sound_menu_rect();
@@ -3373,6 +3427,7 @@ impl Desktop {
                     let (cx, cy) = (x - content.x, y - content.y);
                     let mut action = None;
                     let mut settings_action = None;
+                    let mut recorder_want = None;
                     let mut store_action = None;
                     let mut task_action = None;
                     let mut select = false; // กดในข้อความ = เริ่มลากเลือก
@@ -3409,6 +3464,10 @@ impl Desktop {
                                 win.title = p.title();
                             }
                             App::Video(v) => v.click(cx, cy),
+                            App::Recorder(r) => {
+                                r.click(cx, cy);
+                                recorder_want = r.want.take();
+                            }
                             App::Viewer(v) => {
                                 v.click(cx, cy);
                                 win.title = v.title();
@@ -3421,6 +3480,12 @@ impl Desktop {
                     self.mark_window(slot);
                     self.files_action(action);
                     self.settings_action(settings_action);
+                    match recorder_want {
+                        Some(recorder::Want::Play(path)) => self.open_path(&path),
+                        Some(recorder::Want::Settings) => self.open_settings(Page::Microphone),
+                        Some(recorder::Want::Show(dir)) => self.open_files(&dir),
+                        None => {}
+                    }
                     self.store_action(store_action);
                     self.task_action(task_action);
                     self.run_in_terminal(run);
@@ -3675,6 +3740,7 @@ impl Desktop {
                 key("Previous picture", "Left", Key::Left, true),
                 separator(),
                 item("Set as wallpaper", "", MenuCmd::ViewerUsePicture(slot), true),
+                item("Set as profile picture", "", MenuCmd::ViewerUseFace(slot), true),
             ],
             ("Controls", _) => vec![
                 key("Play / Pause", "Space", Key::Char(' '), true),
@@ -3775,6 +3841,22 @@ impl Desktop {
                 self.sound_menu_open = true;
                 self.mark_sheet(shadowed(self.sound_menu_rect()).union(self.target_rect(Target::Sound)));
             }
+            Target::Mic => {
+                let mut items = vec![item(if self.mic.on { "Listening now" } else { "Microphone is off" }, "", MenuCmd::Label, false)];
+                items.extend(self.mic.programs.iter().map(|p| item(&alloc::format!("  {}", p), "", MenuCmd::Label, false)));
+                items.push(separator());
+                items.push(item(if self.mic.on { "Turn microphone off" } else { "Turn microphone on" }, "", MenuCmd::MicSwitch, true));
+                items.push(item("Microphone settings", "", MenuCmd::Page(Page::Microphone), true));
+                self.open_menu(self.target_rect(Target::Mic).x, bar_h() + 2, items);
+            }
+            Target::Bell => {
+                let before = self.notes_area();
+                self.bell_open = true;
+                self.bell_top = 0;
+                crate::notify::mark_seen();
+                self.unseen = 0;
+                self.mark_sheet(shadowed(self.bell_rect()).union(self.target_rect(Target::Bell)).union(before).union(self.notes_area()));
+            }
             Target::Net => {
                 self.net_menu_open = true;
                 self.mark_sheet(shadowed(self.net_menu_rect()).union(self.target_rect(Target::Net)));
@@ -3835,6 +3917,12 @@ impl Desktop {
             self.change_volume(-notches * 4, false);
             return;
         }
+        if self.bell_open && self.bell_rect().contains(px, py) {
+            let last = self.history.len().saturating_sub(self.bell_rows());
+            self.bell_top = (self.bell_top as i32 + notches).clamp(0, last as i32) as usize;
+            self.mark_sheet(shadowed(self.bell_rect()));
+            return;
+        }
         let Some(slot) = self.window_at(self.pointer_x, self.pointer_y) else { return };
         let Some(win) = &mut self.windows[slot] else { return };
         let lines = notches * 3;
@@ -3887,7 +3975,8 @@ impl Desktop {
             self.open_menu(x, y, items);
             return;
         }
-        if self.start_open || self.net_menu_open || self.sound_menu_open {
+        if self.start_open || self.net_menu_open || self.sound_menu_open || self.bell_open {
+            self.close_bell();
             self.close_sound_menu();
             self.start_open = false;
             self.net_menu_open = false;
@@ -3985,7 +4074,8 @@ impl Desktop {
                         separator(),
                         item("Properties", "", MenuCmd::FilesProperties(slot), true),
                     ]),
-                    Some(Some(_)) => self.open_menu(x, y, vec![
+                    Some(Some(_)) => {
+                        let mut items = vec![
                         item("Open", "Enter", MenuCmd::FilesOpen(slot), true),
                         if picture { item("Set as wallpaper", "", MenuCmd::FilesUsePicture(slot), true) } else if zips { item("Extract", "", MenuCmd::FilesUnzip(slot), true) } else { item("Compress to zip", "", MenuCmd::FilesZip(slot), true) },
                         separator(),
@@ -3995,7 +4085,12 @@ impl Desktop {
                         item("Move to Trash", "Del", MenuCmd::FilesDelete(slot), true),
                         separator(),
                         item("Properties", "", MenuCmd::FilesProperties(slot), true),
-                    ]),
+                        ];
+                        if picture {
+                            items.insert(2, item("Set as profile picture", "", MenuCmd::FilesUseFace(slot), true));
+                        }
+                        self.open_menu(x, y, items)
+                    }
                     Some(None) if in_trash => self.open_menu(x, y, vec![item("Empty Trash", "", MenuCmd::FilesEmptyTrash(slot), true)]),
                     Some(None) => self.open_menu(x, y, vec![
                         item("New folder", "", MenuCmd::FilesNewFolder(slot), true),
@@ -4014,7 +4109,7 @@ impl Desktop {
         let hit = self.icon_at(x, y);
         self.select_icon(hit);
         let hit_dir = hit.and_then(|i| self.icons.get(i)).map_or(false, |icon| icon.is_dir);
-        let items = match hit {
+        let mut items = match hit {
             Some(i) => vec![
                 item("Open", "Enter", MenuCmd::Open(i), true),
                 if matches!(self.icon_group(i).as_slice(), [one] if crate::image::is_image_name(one)) {
@@ -4046,6 +4141,9 @@ impl Desktop {
                 item("About DuckyOS", "", MenuCmd::About, true),
             ],
         };
+        if let Some(i) = hit.filter(|&i| matches!(self.icon_group(i).as_slice(), [one] if crate::image::is_image_name(one))) {
+            items.insert(2, item("Set as profile picture", "", MenuCmd::UseFace(i), !hit_dir));
+        }
         self.open_menu(x, y, items);
     }
 
@@ -4122,6 +4220,14 @@ impl Desktop {
                 self.show_toast(text);
                 return;
             }
+            Key::Brighter | Key::Dimmer => {
+                if let Some(now) = crate::light::percent() {
+                    crate::light::set(if key == Key::Brighter { now.saturating_add(10) } else { now.saturating_sub(10) });
+                    crate::light::save();
+                    self.show_toast(alloc::format!("Brightness {}%", crate::light::percent().unwrap_or(now)));
+                }
+                return;
+            }
             Key::Super => {
                 self.start_open = !self.start_open;
                 self.search_start(String::new());
@@ -4170,8 +4276,9 @@ impl Desktop {
                 }
                 return;
             }
-            Key::Escape if self.start_open || self.net_menu_open || self.sound_menu_open => {
+            Key::Escape if self.start_open || self.net_menu_open || self.sound_menu_open || self.bell_open => {
                 self.sound_menu_open = false;
+                self.bell_open = false;
                 self.start_open = false;
                 self.net_menu_open = false;
                 self.mark_all();
@@ -4234,6 +4341,7 @@ impl Desktop {
                 }
                 App::Store(s) => s.key(key),
                 App::Video(v) => v.key(key),
+                App::Recorder(r) => r.key(key),
                 App::Player(p) => {
                     p.key(key);
                     win.title = p.title();
@@ -4400,6 +4508,7 @@ impl Desktop {
                 }
                 App::Settings(s) => s.update(now),
                 App::Viewer(v) => v.update(now),
+                App::Recorder(r) => r.update(now),
                 App::Video(v) => {
                     let (changed, sized) = v.update(now);
                     if sized && win.placement == Placement::Normal {
@@ -4564,6 +4673,13 @@ impl Desktop {
                 self.mark_sheet(shadowed(self.sound_menu_rect()));
             }
             self.sound = sound;
+        }
+        // ไมค์: ใครเริ่ม/เลิกฟัง ไอคอนต้องขึ้น/หายทันที
+        let mic = crate::mic::info();
+        if (mic.on, &mic.programs) != (self.mic.on, &self.mic.programs) {
+            let pill = Rect::new(self.width / 2, 0, self.width - self.width / 2, bar_h());
+            self.mark_sheet(pill);
+            self.mic = mic;
         }
         let ticks = crate::pic::ticks();
         let uid = crate::tasks::cred().uid;
@@ -4910,6 +5026,7 @@ impl Desktop {
             (self.start_open, self.start_rect()),
             (self.net_menu_open, self.net_menu_rect()),
             (self.sound_menu_open, self.sound_menu_rect()),
+            (self.bell_open, self.bell_rect()),
             (self.toast.is_some(), self.toast_rect()),
             (self.switcher.is_some(), self.switcher_rect()),
             (self.menu.is_some(), self.menu_rect()),
@@ -4937,6 +5054,7 @@ impl Desktop {
             (self.start_open, self.start_rect()),
             (self.net_menu_open, self.net_menu_rect()),
             (self.sound_menu_open, self.sound_menu_rect()),
+            (self.bell_open, self.bell_rect()),
             (self.toast.is_some(), self.toast_rect()),
             (self.switcher.is_some(), self.switcher_rect()),
             (self.menu.is_some(), self.menu_rect()),
@@ -4983,7 +5101,7 @@ impl Desktop {
             Some(Drag::Resize { edges, .. }) => edges,
             Some(Drag::Volume) | Some(Drag::App { .. }) | Some(Drag::Move { .. }) | Some(Drag::Icon { .. }) | Some(Drag::Row { .. }) | Some(Drag::Band { .. }) | Some(Drag::Select { .. }) => 0,
             None if self.login.is_some() => 0,
-            None if self.start_open || self.net_menu_open || self.sound_menu_open || self.menu.is_some() || self.on_bars(self.pointer_x, self.pointer_y) => 0,
+            None if self.start_open || self.net_menu_open || self.sound_menu_open || self.bell_open || self.menu.is_some() || self.on_bars(self.pointer_x, self.pointer_y) => 0,
             None => {
                 let (x, y) = (self.pointer_x, self.pointer_y);
                 // หน้าต่างบนสุดที่ตำแหน่งนี้อยู่ในกรอบ (รวมขอบนอก)
@@ -5119,6 +5237,9 @@ impl Desktop {
         if self.sound_menu_open {
             self.draw_sound_menu(c);
         }
+        if self.bell_open {
+            self.draw_bell(c);
+        }
         if let Some((text, _)) = &self.toast {
             let r = self.toast_rect();
             draw_panel(c, r);
@@ -5210,13 +5331,20 @@ impl Desktop {
         let battery = small(clock.x, 76);
         let net = small(if self.battery.is_some() { battery.x } else { clock.x }, 36);
         let sound = small(net.x, 36);
-        let lang = small(sound.x, 42);
-        out.extend([(clock, Target::Clock), (net, Target::Net), (sound, Target::Sound), (lang, Target::Language)]);
+        let bell = small(sound.x, 34);
+        let lang = small(bell.x, 42);
+        out.extend([(clock, Target::Clock), (net, Target::Net), (sound, Target::Sound), (bell, Target::Bell), (lang, Target::Language)]);
+        let mut left_end = lang.x;
+        if !self.mic.programs.is_empty() {
+            let mic = small(left_end, 34);
+            out.push((mic, Target::Mic));
+            left_end = mic.x;
+        }
         if self.battery.is_some() {
             out.push((battery, Target::Battery));
         }
         if !self.downloads.is_empty() {
-            out.push((small(lang.x, 62), Target::Downloads));
+            out.push((small(left_end, 62), Target::Downloads));
         }
         // Dock: แต่ละไอคอนกินลงไปถึงขอบล่างของจอ (ลากเมาส์ลงสุดแล้วคลิกได้เลย ไม่ต้องเล็ง)
         let (dock, icons) = self.dock_layout();
@@ -5402,6 +5530,22 @@ impl Desktop {
                     c.fill_rect(Rect::new(x, y + 12, 12, 2), color);
                     let text = crate::downloads::percent(&self.downloads).map_or(String::from("..."), |p| alloc::format!("{}%", p));
                     c.draw_text(x + 17, r.y + 6, &text, color);
+                }
+                Target::Mic => {
+                    glow(c, hover);
+                    // ส้มทึบ = มีคนฟังอยู่จริง, จาง = ปิดไมค์ไว้ (โปรแกรมได้แต่ความเงียบ)
+                    let color = if self.mic.on { Rgb(255, 122, 10) } else { TASKBAR_DIM.now() };
+                    art::draw_tinted(c, r.x + 8, r.y + 4, 18, Icon::LineMic, color);
+                    if !self.mic.on {
+                        (0..14).for_each(|i| c.fill_rect(Rect::new(r.x + 10 + i, r.y + 6 + i, 2, 2), Rgb(235, 90, 80)));
+                    }
+                }
+                Target::Bell => {
+                    glow(c, hover || self.bell_open);
+                    art::draw_tinted(c, r.x + 8, r.y + 4, 18, Icon::LineBell, TASKBAR_TEXT.now());
+                    if self.unseen > 0 {
+                        c.blend_round(Rect::new(r.x + 20, r.y + 4, 7, 7), 3, Rgb(255, 122, 10), 255);
+                    }
                 }
                 Target::Sound => {
                     glow(c, hover || self.sound_menu_open);
@@ -5623,7 +5767,10 @@ impl Desktop {
             c.blend_rect(Rect::new(m.x + 1, y, m.w - 2, 47), BLACK, if crate::theme::light() { 14 } else { 50 });
             c.fill_circle(m.x + 40, y + 24, 13, Rgb(90, 96, 112));
         }
-        c.draw_char(m.x + 36, y + 16, self.user.bytes().next().unwrap_or(b'?'), WHITE, None);
+        match crate::face::small(crate::tasks::cred().uid) {
+            Some(face) => c.draw_rgba(m.x + 26, y + 10, crate::face::SMALL as i32, &face),
+            None => c.draw_char(m.x + 36, y + 16, self.user.bytes().next().unwrap_or(b'?'), WHITE, None),
+        }
         c.draw_text(m.x + 62, y + 16, &self.user, TASKBAR_TEXT.now());
     }
 
@@ -5751,6 +5898,111 @@ impl Desktop {
         c.draw_text(settings.x + 10, settings.y + 7, "Sound settings", TASKBAR_TEXT.now());
     }
 
+    // ---------- ประวัติแจ้งเตือน (กระดิ่ง) ----------
+
+    // แสดงพร้อมกันได้กี่ใบ (จอเตี้ย = น้อยลง)
+    fn bell_rows(&self) -> usize {
+        (((self.height - bar_h() - 200) / BELL_ROW).clamp(2, 7)) as usize
+    }
+
+    fn bell_rect(&self) -> Rect {
+        let rows = self.history.len().clamp(1, self.bell_rows()) as i32;
+        Rect::new(self.width - NOTE_W - 14, bar_h() + 6, NOTE_W, 52 + rows * BELL_ROW + 46)
+    }
+
+    // ที่กดได้: แต่ละใบ, ปุ่มลบทั้งหมด, สวิตช์ห้ามรบกวน
+    fn bell_items(&self) -> Vec<(Rect, BellHit)> {
+        let p = self.bell_rect();
+        let mut out = vec![(Rect::new(p.x + 10, p.bottom() - 38, p.w - 20, 30), BellHit::Quiet)];
+        if !self.history.is_empty() {
+            out.push((Rect::new(p.right() - 96, p.y + 10, 84, 28), BellHit::Clear));
+        }
+        for (n, i) in (self.bell_top..self.history.len()).take(self.bell_rows()).enumerate() {
+            let row = Rect::new(p.x + 8, p.y + 48 + n as i32 * BELL_ROW, p.w - 16, BELL_ROW - 4);
+            out.push((Rect::new(row.right() - 30, row.y + 28, 24, 24), BellHit::Remove(i)));
+            out.push((row, BellHit::Open(i)));
+        }
+        out
+    }
+
+    fn close_bell(&mut self) {
+        if self.bell_open {
+            let before = self.notes_area();
+            self.bell_open = false;
+            self.mark_sheet(shadowed(self.bell_rect()).union(self.target_rect(Target::Bell)).union(before).union(self.notes_area()));
+        }
+    }
+
+    fn click_bell(&mut self, hit: BellHit) {
+        match hit {
+            BellHit::Clear => crate::notify::erase(None),
+            BellHit::Remove(i) => crate::notify::erase(self.history.get(i)),
+            BellHit::Quiet => {
+                crate::notify::set_quiet(!crate::notify::quiet());
+                self.mark_sheet(shadowed(self.bell_rect()));
+            }
+            BellHit::Open(i) => {
+                let Some(old) = self.history.get(i).cloned() else { return };
+                self.close_bell();
+                self.go_to_program(&old.note, true);
+                crate::notify::erase(Some(&old));
+            }
+        }
+    }
+
+    fn draw_bell(&self, c: &mut Canvas) {
+        let p = self.bell_rect();
+        draw_panel(c, p);
+        c.draw_text_scaled(p.x + 16, p.y + 10, "Notifications", TASKBAR_TEXT.now(), 2);
+        if self.history.is_empty() {
+            let text = "Nothing new";
+            c.draw_text(p.x + (p.w - text_width(text)) / 2, p.y + 74, text, TASKBAR_DIM.now());
+        }
+        for (r, hit) in self.bell_items().into_iter().rev() {
+            let hover = self.hot == Some(r);
+            match hit {
+                BellHit::Open(i) => {
+                    let old = &self.history[i];
+                    c.blend_round(r, 10, HOVER_DARK.now(), if hover { 30 } else { 12 });
+                    match &old.note.picture {
+                        Some(pixels) => c.draw_rgba_scaled(r.x + 10, r.y + 12, 36, crate::notify::PICTURE, pixels),
+                        None => draw_icon(c, r.x + 10, r.y + 12, 36, old.note.icon()),
+                    }
+                    c.draw_text(r.x + 58, r.y + 7, &fit_text(&old.note.app, 200), TASKBAR_DIM.now());
+                    c.draw_text(r.right() - 10 - text_width(&old.time), r.y + 7, &old.time, TASKBAR_DIM.now());
+                    c.draw_text_bold(r.x + 58, r.y + 24, &fit_text(&old.note.title, r.w - 100), TASKBAR_TEXT.now());
+                    let body = old.note.body.split('\n').find(|l| !l.trim().is_empty()).unwrap_or("");
+                    c.draw_text(r.x + 58, r.y + 42, &fit_text(body, r.w - 100), TASKBAR_TEXT.now());
+                }
+                BellHit::Remove(_) => {
+                    if hover {
+                        c.blend_round(r, 12, HOVER_DARK.now(), 50);
+                    }
+                    draw_cross(c, r.x + 8, r.y + 8, TASKBAR_DIM.now());
+                }
+                BellHit::Clear => {
+                    c.blend_round(r, 14, HOVER_DARK.now(), if hover { 44 } else { 20 });
+                    c.draw_text(r.x + (r.w - text_width("Clear all")) / 2, r.y + 6, "Clear all", TASKBAR_TEXT.now());
+                }
+                BellHit::Quiet => {
+                    if hover {
+                        c.blend_round(r, 10, HOVER_DARK.now(), 24);
+                    }
+                    let quiet = crate::notify::quiet();
+                    c.draw_text(r.x + 10, r.y + 7, "Do not disturb", TASKBAR_TEXT.now());
+                    let s = Rect::new(r.right() - 48, r.y + 5, 38, 20);
+                    c.blend_round(s, 10, if quiet { ACCENT.now() } else { TASKBAR_DIM.now() }, 255);
+                    c.blend_round(Rect::new(if quiet { s.right() - 18 } else { s.x + 2 }, s.y + 2, 16, 16), 8, WHITE, 255);
+                }
+            }
+        }
+        let below = self.history.len().saturating_sub(self.bell_top + self.bell_rows());
+        if below > 0 {
+            let text = alloc::format!("{} more, scroll down", below);
+            c.draw_text(p.right() - 16 - 60 - text_width(&text), p.bottom() - 31, &text, TASKBAR_DIM.now());
+        }
+    }
+
     fn toast_rect(&self) -> Rect {
         let w = self.toast.as_ref().map(|(t, _)| text_width(t)).unwrap_or(0).max(text_width("Notification")) + 40;
         Rect::new(self.width - w - 14, bar_h() + 10, w, 60) // แจ้งเตือนมุมขวาบนแบบ Mac
@@ -5760,7 +6012,8 @@ impl Desktop {
 
     // ใบที่ i จากบน: ชิดขวา ต่อจากแจ้งเตือนของระบบ (ถ้ามี) ใบใหม่เลื่อนเข้ามาจากขอบจอ
     fn note_rect(&self, i: usize) -> Rect {
-        let top = if self.toast.is_some() { self.toast_rect().bottom() } else { bar_h() } + 10;
+        // แผงประวัติเปิดอยู่: การ์ดลงไปอยู่ใต้แผง ไม่ทับกัน
+        let top = if self.bell_open { self.bell_rect().bottom() } else if self.toast.is_some() { self.toast_rect().bottom() } else { bar_h() } + 10;
         let y = top + self.notes[..i].iter().map(|n| n.height + 10).sum::<i32>();
         Rect::new(self.width - NOTE_W - 14 + self.notes[i].slide, y, NOTE_W, self.notes[i].height)
     }
@@ -5792,8 +6045,16 @@ impl Desktop {
         if version == self.notes_seen {
             return;
         }
+        let (old_bell, before) = (self.bell_rect(), self.notes_area()); // ก่อนแผงเปลี่ยนความสูง
+        self.history = crate::notify::history();
+        self.bell_top = self.bell_top.min(self.history.len().saturating_sub(1));
+        if self.bell_open {
+            crate::notify::mark_seen();
+            self.mark_sheet(shadowed(old_bell).union(shadowed(self.bell_rect())));
+        }
+        self.unseen = crate::notify::unseen();
+        self.mark_sheet(self.target_rect(Target::Bell));
         self.notes_seen = version;
-        let before = self.notes_area();
         let waiting = crate::notify::list();
         let mut old = core::mem::take(&mut self.notes);
         for note in waiting.into_iter().filter(|n| n.uid == crate::tasks::cred().uid).take(NOTES_SHOWN) {
@@ -5838,15 +6099,20 @@ impl Desktop {
         };
         // พาไปที่โปรแกรมที่ส่งมา: หน้าต่างที่เปิดอยู่ หรือเปิดให้ใหม่ถ้ามันอยู่แต่เบื้องหลัง
         if button.is_none() {
-            let open = self.order.iter().rev().copied().find(|&s| matches!(&self.windows[s], Some(Window { app: App::User(u), .. }) if u.pid == note.pid));
-            match (open, note.program) {
-                (Some(slot), _) => self.bring_to_front(slot),
-                (None, Some(program)) if action.is_none() => self.open(AppKind::Linux(program)),
-                _ => {}
-            }
+            self.go_to_program(&note, action.is_none());
         }
         crate::notify::answer(&note, action.map_or(Outcome::Closed(2), Outcome::Action));
         true
+    }
+
+    // หน้าต่างของโปรแกรมที่ส่งข้อความนี้ ไม่มีแล้ว = เปิดให้ใหม่ (start)
+    fn go_to_program(&mut self, note: &crate::notify::Note, start: bool) {
+        let open = self.order.iter().rev().copied().find(|&s| matches!(&self.windows[s], Some(Window { app: App::User(u), .. }) if u.pid == note.pid));
+        match (open, note.program) {
+            (Some(slot), _) => self.bring_to_front(slot),
+            (None, Some(program)) if start => self.open(AppKind::Linux(program)),
+            _ => {}
+        }
     }
 
     fn draw_note(&self, c: &mut Canvas, i: usize) {
@@ -6627,6 +6893,25 @@ impl Desktop {
             MenuCmd::OpenTerminal => self.open(AppKind::Terminal),
             MenuCmd::NextWallpaper => self.activate(MenuAction::NextWallpaper),
             MenuCmd::UsePicture(i) => self.use_picture(self.icon_path(i)),
+            MenuCmd::UseFace(i) => {
+                if let Some(path) = self.icon_path(i) {
+                    crate::face::choose(path);
+                }
+            }
+            MenuCmd::FilesUseFace(slot) => {
+                if let Some(Some(Window { app: App::Files(f), .. })) = self.windows.get(slot) {
+                    f.selected_path().into_iter().for_each(crate::face::choose);
+                }
+            }
+            MenuCmd::ViewerUseFace(slot) => {
+                if let Some(Some(Window { app: App::Viewer(v), .. })) = self.windows.get(slot) {
+                    crate::face::choose(String::from(v.path()));
+                }
+            }
+            MenuCmd::MicSwitch => {
+                crate::mic::set_on(!crate::mic::on());
+                self.show_toast(String::from(if crate::mic::on() { "Microphone is on" } else { "Microphone is off: programs hear only silence" }));
+            }
             MenuCmd::FilesUsePicture(slot) => {
                 let path = if let Some(Some(Window { app: App::Files(f), .. })) = self.windows.get(slot) { f.selected_path() } else { None };
                 self.use_picture(path);
@@ -6820,6 +7105,23 @@ struct Card {
 }
 
 const NOTE_W: i32 = 380;
+const BELL_ROW: i32 = 68;
+
+// ที่กดได้ในแผงประวัติแจ้งเตือน (เลข = ใบที่เท่าไรในประวัติ)
+#[derive(Clone, Copy, PartialEq)]
+enum BellHit {
+    Open(usize),
+    Remove(usize),
+    Clear,
+    Quiet,
+}
+
+fn draw_cross(c: &mut Canvas, x: i32, y: i32, color: Rgb) {
+    for i in 0..8 {
+        c.fill_rect(Rect::new(x + i, y + i, 2, 1), color);
+        c.fill_rect(Rect::new(x + 7 - i, y + i, 2, 1), color);
+    }
+}
 const NOTES_SHOWN: usize = 3;
 
 impl Card {
@@ -7092,6 +7394,7 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>, p
             App::Viewer(v) => v.draw(c, content.x, content.y),
             App::Player(p) => p.draw(c, content.x, content.y),
             App::Video(v) => v.draw(c, content.x, content.y),
+            App::Recorder(r) => r.draw(c, content.x, content.y),
             App::User(u) => u.draw(c, content.x, content.y, plain),
         }
         if duck() {

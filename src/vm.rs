@@ -380,7 +380,12 @@ fn spaces() -> Vec<Arc<Space>> {
 impl Space {
     pub fn new(memory: AddressSpace, linux: bool) -> Arc<Space> {
         let space = Arc::new(Space { cr3: memory.top.0.as_ptr() as u64, low: memory.low.as_ref().map_or(0, |t| t.0.as_ptr() as u64), linux, pages: memory.resident.into(), swapped: memory.swapped.into(), memory: SpinLock::new(memory) });
-        SPACES.lock().push(Arc::downgrade(&space));
+        let mut list = SPACES.lock();
+        if list.len() == list.capacity() {
+            list.retain(|s| s.strong_count() > 0); // เต็มแล้วค่อยลบตัวที่จบไป: ไม่งั้นทุก fork ทิ้งไว้ 128 ไบต์จนกว่าจะมีคนเรียก spaces()
+        }
+        list.push(Arc::downgrade(&space));
+        drop(list);
         space
     }
 

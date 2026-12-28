@@ -10,10 +10,12 @@
 // - "การ์ดเล่นถึงไหนแล้ว" คิดจากนาฬิกา: ตัวผสมเสียงหยิบเสียงไปล่วงหน้าทีละก้อนใหญ่ ถ้าบอกตามนั้นโปรแกรมจะคิดว่าส่งไม่ทัน
 //   จึงใส่ความเงียบนำไว้ให้ตัวผสมหยิบไปก่อน (LEAD) เสียงจริงตามมาตามจังหวะนาฬิกา
 //
-// ยังไม่มี: ไมโครโฟน, ปุ่มปรับเสียงของการ์ด (mixer)
+// - ไมโครโฟน (pcmC0D0c) = ภาษาเดียวกันกลับทิศ: การ์ดเขียน โปรแกรมอ่าน (struct Ear ล่างไฟล์)
+//
+// ยังไม่มี: ปุ่มปรับเสียงของการ์ด (mixer)
 
 use super::*;
-use crate::audio;
+use crate::{audio, mic};
 
 const RATE: u64 = audio::RATE as u64;
 const LONGEST: u32 = 16_384; // รวมกับ LEAD แล้วไม่เกินที่สายหนึ่งของ audio.rs เก็บได้ (ครึ่งวินาที)
@@ -120,7 +122,7 @@ impl Pcm {
         let number = || user_slice(argument, 4).and_then(|b| u32_at(&b, 0));
         match (request & 0xFF, size) {
             (0x00, 4) => put(argument, &0x0002_000Fu32.to_le_bytes()), // รุ่นของภาษานี้: 2.0.15
-            (0x01, 288) => put(argument, &pcm_info()),
+            (0x01, 288) => put(argument, &pcm_info(false)),
             (0x02..=0x04, 4) => 0, // แบบของเวลาที่อยากได้: เราไม่ได้บอกเวลา
             (0x10, 608) => self.refine(argument, false),
             (0x11, 608) => self.refine(argument, true),
@@ -280,21 +282,7 @@ impl Pcm {
 
     // ต่อรองรูปแบบเสียง: ตัดช่วงที่โปรแกรมให้มาจนเหลือที่เราทำได้ (decide = เลือกค่าเดียวแล้วเปิดสายเลย)
     fn refine(&self, address: u64, decide: bool) -> i64 {
-        let Some(raw) = user_slice(address, 608).map(|b| b.to_vec()) else { return -EFAULT };
-        let mut p = Parameters(raw);
-        let changed = match p.narrow() {
-            Some(c) => c,
-            None => return -EINVAL,
-        };
-        if decide {
-            // ยังเหลือหลายค่า: ก้อนเล็กสุด ที่เก็บใหญ่สุด
-            let period = p.range(PERIOD_SIZE).0;
-            let count = (p.range(BUFFER_SIZE).1 / period).max(2);
-            p.set(PERIOD_SIZE, period, period);
-            p.set(BUFFER_SIZE, period * count, period * count);
-            if p.narrow().is_none() {
-                return -EINVAL;
-            }
+        negotiate(address, decide, |period, buffer| {
             let mut i = self.inner.lock();
             if !matches!(i.state, OPEN | SETUP | PREPARED) {
                 return -EBADFD;
@@ -304,17 +292,45 @@ impl Pcm {
             let name = name.split('.').next().unwrap_or("program");
             let Some(stream) = audio::open(name, audio::RATE, 2, tasks::current_process()) else { return -EBUSY };
             audio::set_paused(stream, true);
-            (i.stream, i.period, i.buffer, i.state, i.sent, i.still, i.ring) = (Some(stream), period, period * count, SETUP, 0, 0, None);
-            (i.wake_at, i.start_at, i.boundary) = (period as u64, 1, i.buffer as u64);
-            while i.boundary * 2 <= i64::MAX as u64 - i.buffer as u64 {
-                i.boundary *= 2;
-            }
+            (i.stream, i.period, i.buffer, i.state, i.sent, i.still, i.ring) = (Some(stream), period, buffer, SETUP, 0, 0, None);
+            (i.wake_at, i.start_at, i.boundary) = (period as u64, 1, boundary(buffer));
+            0
+        })
+    }
+}
+
+// ตัวนับเฟรมวนกลับที่นี่: เท่าของที่เก็บที่ใหญ่สุดที่ยังไม่ล้น
+fn boundary(buffer: u32) -> u64 {
+    let mut b = buffer as u64;
+    while b * 2 <= i64::MAX as u64 - buffer as u64 {
+        b *= 2;
+    }
+    b
+}
+
+// agree(ก้อน, ที่เก็บ) เรียกเมื่อโปรแกรมตกลงแล้ว (decide) คืนไม่ใช่ 0 = ไม่ได้
+fn negotiate(address: u64, decide: bool, agree: impl FnOnce(u32, u32) -> i64) -> i64 {
+    let Some(raw) = user_slice(address, 608).map(|b| b.to_vec()) else { return -EFAULT };
+    let mut p = Parameters(raw);
+    let Some(changed) = p.narrow() else { return -EINVAL };
+    if decide {
+        // ยังเหลือหลายค่า: ก้อนเล็กสุด ที่เก็บใหญ่สุด
+        let period = p.range(PERIOD_SIZE).0;
+        let count = (p.range(BUFFER_SIZE).1 / period).max(2);
+        p.set(PERIOD_SIZE, period, period);
+        p.set(BUFFER_SIZE, period * count, period * count);
+        if p.narrow().is_none() {
+            return -EINVAL;
         }
+        let answer = agree(period, period * count);
+        if answer != 0 {
+            return answer;
+        }
+    }
         for (at, v) in [(REQUESTED, 0), (REQUESTED + 4, changed), (520, 3 | 0x100 | 0x1_0000 | 0x8_0000), (524, 16), (528, RATE as u32), (532, 1), (536, 0), (540, 0)] {
             p.0[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
         }
-        put(address, &p.0)
-    }
+    put(address, &p.0)
 }
 
 impl Pcm {
@@ -546,10 +562,11 @@ fn text(b: &mut [u8], at: usize, room: usize, text: &str) {
     b[at..at + n].copy_from_slice(&text.as_bytes()[..n]);
 }
 
-fn pcm_info() -> [u8; 288] {
+fn pcm_info(ear: bool) -> [u8; 288] {
     let mut b = [0u8; 288];
+    b[8..12].copy_from_slice(&(ear as u32).to_le_bytes()); // ทิศ: 0 = ออก, 1 = เข้า
     text(&mut b, 16, 64, "DuckyOS");
-    text(&mut b, 80, 80, "DuckyOS mixer");
+    text(&mut b, 80, 80, if ear { "DuckyOS microphone" } else { "DuckyOS mixer" });
     text(&mut b, 160, 32, "subdevice #0");
     for at in [200, 204] {
         b[at..at + 4].copy_from_slice(&8u32.to_le_bytes()); // เปิดพร้อมกันได้ 8 สาย: ตัวผสมเสียงรวมให้
@@ -580,13 +597,345 @@ pub fn card_control(request: u64, argument: u64) -> i64 {
             None => -EFAULT,
         },
         (0x31, 288) => match user_slice(argument, 12).map(|b| (u32_at(&b, 0).unwrap_or(1), u32_at(&b, 8).unwrap_or(1))) {
-            Some((0, 0)) => put(argument, &pcm_info()),
-            Some(_) => -ENOENT, // ไมโครโฟนไม่มี
+            Some((0, 0)) => put(argument, &pcm_info(false)),
+            Some((0, 1)) if mic::ready() => put(argument, &pcm_info(true)),
+            Some(_) => -ENOENT,
             None => -EFAULT,
         },
         (0x32, 4) => 0,
         (0x40, 4) => put(argument, &(-1i32).to_le_bytes()), // MIDI: ไม่มี
         (0xD1, 4) => put(argument, &0u32.to_le_bytes()),
         _ => -25,
+    }
+}
+
+// ---------- ไมโครโฟน (/dev/snd/pcmC0D0c) ----------
+// ตัวนับสองตัว: heard = การ์ดเขียนมาถึงไหน, read = โปรแกรมอ่านถึงไหน ต่างกันเกินที่เก็บ = อ่านไม่ทัน (XRUN)
+// ผู้ฟังใน mic.rs มีอยู่เฉพาะตอนกำลังฟังจริง: ไอคอนไมค์บนแถบจึงตรงกับความจริงเสมอ
+
+pub struct Ear {
+    inner: SpinLock<Hearing>,
+}
+
+struct Hearing {
+    state: u32,
+    id: Option<u32>,
+    period: u32,
+    buffer: u32,
+    start_at: u64,
+    stop_at: u64,
+    wake_at: u64,
+    boundary: u64,
+    heard: u64,
+    read: u64,
+    kept: Vec<[i16; 2]>, // วงแหวนของเรา (READI)
+    ring: Option<Arc<fs::Handle>>, // วงแหวนที่โปรแกรมอ่านเอง (mmap)
+}
+
+impl Ear {
+    pub fn open() -> Arc<Ear> {
+        Arc::new(Ear { inner: SpinLock::new(Hearing { state: OPEN, id: None, period: 0, buffer: 0, start_at: 1, stop_at: 0, wake_at: 1, boundary: 1 << 62, heard: 0, read: 0, kept: Vec::new(), ring: None }) })
+    }
+
+    pub fn events(&self) -> u16 {
+        let mut i = self.inner.lock();
+        i.pull();
+        match i.state {
+            DRY => socket::FAILED | socket::IN,
+            RUNNING if i.waiting() >= i.wake_at => socket::IN,
+            _ => 0,
+        }
+    }
+
+    fn read(&self, fd: u64, address: u64, frames: u64) -> Result<u64, i64> {
+        let mut done = 0;
+        while done < frames {
+            let seen = tasks::event_count();
+            let mut block = [[0i16; 2]; 1024];
+            let n = {
+                let mut i = self.inner.lock();
+                if i.state == PREPARED && frames >= i.start_at {
+                    i.go()?;
+                }
+                i.pull();
+                match i.state {
+                    RUNNING => {}
+                    DRY => return if done > 0 { Ok(done) } else { Err(-EPIPE) },
+                    PREPARED | PAUSED => {}
+                    _ => return Err(-EBADFD),
+                }
+                let n = i.waiting().min(frames - done).min(1024) as usize;
+                for (k, f) in block[..n].iter_mut().enumerate() {
+                    *f = i.kept[((i.read + k as u64) % i.buffer as u64) as usize];
+                }
+                i.read += n as u64;
+                n
+            };
+            if n > 0 {
+                let mut bytes = [0u8; 4096];
+                for (b, f) in bytes.chunks_exact_mut(4).zip(&block[..n]) {
+                    b[..2].copy_from_slice(&f[0].to_le_bytes());
+                    b[2..].copy_from_slice(&f[1].to_le_bytes());
+                }
+                if put(address + done * 4, &bytes[..n * 4]) < 0 {
+                    return Err(-EFAULT);
+                }
+                done += n as u64;
+                continue;
+            }
+            if is_nonblocking(fd) {
+                return if done > 0 { Ok(done) } else { Err(-EAGAIN) };
+            }
+            if let Err(e) = wait_on(seen, ticks() + 5, tasks::SOUND) {
+                return if done > 0 { Ok(done) } else { Err(e) };
+            }
+        }
+        Ok(done)
+    }
+
+    pub fn control(&self, fd: u64, request: u64, argument: u64) -> i64 {
+        if request >> 8 & 0xFF != b'A' as u64 {
+            return -25;
+        }
+        let number = || user_slice(argument, 4).and_then(|b| u32_at(&b, 0));
+        match (request & 0xFF, request >> 16 & 0x3FFF) {
+            (0x00, 4) => put(argument, &0x0002_000Fu32.to_le_bytes()),
+            (0x01, 288) => put(argument, &pcm_info(true)),
+            (0x02..=0x04, 4) => 0,
+            (0x10, 608) => self.refine(argument, false),
+            (0x11, 608) => self.refine(argument, true),
+            (0x32, 24) => match number() {
+                Some(channel @ 0..=1) => put(argument + 8, &words(&[0, (channel as u64 * 16) | 32 << 32])),
+                Some(_) => -EINVAL,
+                None => -EFAULT,
+            },
+            (0x12, 0) => {
+                let mut i = self.inner.lock();
+                i.rest(OPEN);
+                0
+            }
+            (0x13, 136) => {
+                let Some(b) = user_slice(argument, 136) else { return -EFAULT };
+                let v = |at: usize| u64_at(&b, at).unwrap_or(0);
+                let (wake, start, stop) = (v(16), v(32), v(40));
+                drop(b);
+                let mut i = self.inner.lock();
+                if i.state == OPEN {
+                    return -EBADFD;
+                }
+                (i.wake_at, i.start_at, i.stop_at) = (wake.clamp(1, i.buffer as u64), start.max(1), stop);
+                let boundary = i.boundary;
+                drop(i);
+                put(argument + 64, &boundary.to_le_bytes())
+            }
+            (0x20 | 0x24, 152) => {
+                let mut i = self.inner.lock();
+                i.pull();
+                let mut b = [0u8; 152];
+                b[0..4].copy_from_slice(&i.state.to_le_bytes());
+                let now = clock(1).unwrap_or((0, 0));
+                for (at, v) in [(24, now.0), (32, now.1), (40, i.read % i.boundary), (48, i.heard % i.boundary), (56, i.waiting()), (64, i.waiting()), (72, i.buffer as u64)] {
+                    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+                }
+                drop(i);
+                put(argument, &b)
+            }
+            (0x21, 8) => {
+                let mut i = self.inner.lock();
+                i.pull();
+                match i.state {
+                    DRY => return -EPIPE,
+                    PREPARED | RUNNING | PAUSED => {}
+                    _ => return -EBADFD,
+                }
+                let delay = i.waiting();
+                drop(i);
+                put(argument, &delay.to_le_bytes())
+            }
+            (0x22, 0) => {
+                let mut i = self.inner.lock();
+                i.pull();
+                if i.state == DRY { -EPIPE } else { 0 }
+            }
+            (0x23, 136) => {
+                let Some(flags) = number() else { return -EFAULT };
+                let Some((read, wake)) = user_slice(argument + 72, 16).and_then(|b| Some((u64_at(&b, 0)?, u64_at(&b, 8)?))) else { return -EFAULT };
+                let mut i = self.inner.lock();
+                i.pull();
+                if flags & 2 == 0 {
+                    // โปรแกรมอ่านจากวงแหวนเองถึงตรงนี้แล้ว
+                    let step = (read % i.boundary + i.boundary - i.read % i.boundary) % i.boundary;
+                    if step <= i.waiting() {
+                        i.read += step;
+                    }
+                }
+                if flags & 4 == 0 && i.buffer > 0 {
+                    i.wake_at = wake.clamp(1, i.buffer as u64);
+                }
+                let now = clock(1).unwrap_or((0, 0));
+                let mut b = [0u8; 128];
+                b[0..4].copy_from_slice(&i.state.to_le_bytes());
+                for (at, v) in [(8, i.heard % i.boundary), (16, now.0), (24, now.1), (64, i.read % i.boundary), (72, i.wake_at)] {
+                    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+                }
+                drop(i);
+                put(argument + 8, &b)
+            }
+            (0x40 | 0x41, 0) => {
+                let mut i = self.inner.lock();
+                if i.state == OPEN {
+                    return -EBADFD;
+                }
+                i.rest(PREPARED);
+                0
+            }
+            (0x42, 0) => {
+                let mut i = self.inner.lock();
+                if i.state != PREPARED {
+                    return -EBADFD;
+                }
+                i.go().map_or_else(|e| e, |_| 0)
+            }
+            (0x43 | 0x44, 0) => {
+                let mut i = self.inner.lock();
+                if i.state == OPEN {
+                    return -EBADFD;
+                }
+                i.rest(SETUP);
+                0
+            }
+            (0x45, 4) => {
+                let mut i = self.inner.lock();
+                match (i.state, argument as u32) {
+                    (RUNNING, 1) => {
+                        i.pull();
+                        i.hush();
+                        i.state = PAUSED;
+                        0
+                    }
+                    (PAUSED, 0) => i.go().map_or_else(|e| e, |_| 0),
+                    _ => -EBADFD,
+                }
+            }
+            (0x48, 0) => {
+                let mut i = self.inner.lock();
+                if i.state == RUNNING {
+                    i.hush();
+                    i.state = DRY;
+                }
+                0
+            }
+            (0x51, 24) => {
+                let Some(b) = user_slice(argument, 24) else { return -EFAULT };
+                let (address, frames) = (u64_at(&b, 8).unwrap_or(0), u64_at(&b, 16).unwrap_or(0));
+                drop(b);
+                match self.read(fd, address, frames.min(1 << 20)) {
+                    Ok(n) => put(argument, &n.to_le_bytes()),
+                    Err(e) => e,
+                }
+            }
+            _ => -25,
+        }
+    }
+
+    fn refine(&self, address: u64, decide: bool) -> i64 {
+        negotiate(address, decide, |period, buffer| {
+            let mut i = self.inner.lock();
+            if !matches!(i.state, OPEN | SETUP | PREPARED) {
+                return -EBADFD;
+            }
+            if !mic::ready() {
+                return -19; // ENODEV
+            }
+            i.rest(SETUP);
+            (i.period, i.buffer, i.ring) = (period, buffer, None);
+            i.kept = alloc::vec![[0; 2]; buffer as usize];
+            (i.wake_at, i.start_at, i.stop_at, i.boundary) = (period as u64, 1, buffer as u64, boundary(buffer));
+            0
+        })
+    }
+
+    pub fn ring(&self, offset: u64, length: u64) -> Result<Arc<fs::Handle>, i64> {
+        let mut i = self.inner.lock();
+        let size = (i.buffer as u64 * 4).next_multiple_of(PAGE);
+        if offset != 0 || i.buffer == 0 || length > size {
+            return Err(-EINVAL);
+        }
+        if let Some(r) = &i.ring {
+            return Ok(r.clone());
+        }
+        let ring = Arc::new(fs::open_nameless().map_err(errno)?);
+        ring.set_len(size as usize).map_err(errno)?;
+        i.ring = Some(ring.clone());
+        Ok(ring)
+    }
+}
+
+impl Drop for Ear {
+    fn drop(&mut self) {
+        self.inner.lock().hush();
+    }
+}
+
+impl Hearing {
+    fn waiting(&self) -> u64 {
+        self.heard - self.read
+    }
+
+    fn go(&mut self) -> Result<(), i64> {
+        if self.id.is_none() {
+            let name = String::from(tasks::name());
+            self.id = Some(mic::open(name.split('.').next().unwrap_or("program"), tasks::current_process()).ok_or(-EBUSY)?);
+        }
+        self.state = RUNNING;
+        Ok(())
+    }
+
+    fn hush(&mut self) {
+        if let Some(id) = self.id.take() {
+            mic::close(id);
+        }
+    }
+
+    // หยุดฟังและเริ่มนับใหม่
+    fn rest(&mut self, state: u32) {
+        self.hush();
+        (self.heard, self.read, self.state) = (0, 0, state);
+    }
+
+    // ย้ายเสียงที่มาใหม่ลงวงแหวน
+    fn pull(&mut self) {
+        let (RUNNING, Some(id)) = (self.state, self.id) else { return };
+        let mut block = [[0i16; 2]; 512];
+        loop {
+            let at = (self.heard % self.buffer as u64) as usize;
+            let room = (self.buffer as usize - at).min(512);
+            match mic::read(id, &mut block[..room]) {
+                Some(0) => break,
+                Some(n) => {
+                    self.kept[at..at + n].copy_from_slice(&block[..n]);
+                    if let Some(ring) = &self.ring {
+                        let mut bytes = [0u8; 2048];
+                        for (b, f) in bytes.chunks_exact_mut(4).zip(&block[..n]) {
+                            b[..2].copy_from_slice(&f[0].to_le_bytes());
+                            b[2..].copy_from_slice(&f[1].to_le_bytes());
+                        }
+                        let _ = ring.write(Some(at * 4), &bytes[..n * 4]);
+                    }
+                    self.heard += n as u64;
+                }
+                None => {
+                    self.hush();
+                    self.state = DRY;
+                    return;
+                }
+            }
+        }
+        if self.waiting() >= self.stop_at.max(1) && self.stop_at <= self.buffer as u64 {
+            self.hush();
+            self.state = DRY; // อ่านไม่ทัน: โปรแกรมต้องเตรียมใหม่
+        } else if self.waiting() > self.buffer as u64 {
+            self.read = self.heard - self.buffer as u64; // ขอไม่ให้หยุด: ของเก่าถูกเขียนทับ
+        }
     }
 }

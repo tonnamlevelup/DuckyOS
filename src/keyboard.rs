@@ -29,6 +29,8 @@ pub enum Key {
     VolumeUp, // แป้นปรับเสียงบนคีย์บอร์ดแบบมัลติมีเดีย
     VolumeDown,
     VolumeMute,
+    Brighter,
+    Dimmer,
     Media(u8),         // b'P' = เล่น/หยุด, b'N' = เพลงถัดไป, b'B' = เพลงก่อน
     F(u8),             // F1-F12
     PrintScreen(bool), // ถ่ายภาพหน้าจอ (true = กด Alt ด้วย: เฉพาะหน้าต่างที่ใช้อยู่)
@@ -234,6 +236,8 @@ impl Keyboard {
                 0x30 => Some(Key::VolumeUp),
                 0x2E => Some(Key::VolumeDown),
                 0x20 => Some(Key::VolumeMute),
+                0x05 => Some(Key::Dimmer), // โน้ตบุ๊ก Dell: Fn + ลูกศร
+                0x06 => Some(Key::Brighter),
                 0x22 => Some(Key::Media(b'P')),
                 0x19 => Some(Key::Media(b'N')),
                 0x10 => Some(Key::Media(b'B')),

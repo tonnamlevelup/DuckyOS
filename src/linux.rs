@@ -170,6 +170,7 @@ enum Object {
     Folder { path: String, at: Arc<SpinLock<Listing>> },
     Null,
     Sound(Arc<sound::Pcm>), // /dev/snd/pcmC0D0p
+    Ear(Arc<sound::Ear>),   // /dev/snd/pcmC0D0c (ไมโครโฟน)
     SoundCard,              // /dev/snd/controlC0
     Card(Arc<dri::Card>),   // /dev/dri/renderD128
     Picture(Arc<crate::render::Picture>), // ภาพในการ์ดจอที่ส่งต่อกันได้ (dma-buf)
@@ -721,6 +722,11 @@ fn sweep() {
 // งาน keeper เรียกเป็นระยะ: โปรแกรมที่พังต้องวางสายที่ค้างอยู่ แม้ไม่มีใครเรียก system call
 pub fn tidy() {
     sweep();
+}
+
+// โปรแกรมจะไปต่อที่ที่อยู่ที่ไม่มีอยู่จริง
+pub fn lost() -> ! {
+    leave(SIGSEGV)
 }
 
 // จบโปรแกรมนี้ status แบบ wait4: รหัส << 8 หรือเลข signal
@@ -2292,7 +2298,7 @@ fn read_bytes(fd: u64, object: Object, out: &mut [u8], at: Option<u64>) -> i64 {
         }
         Object::Folder { .. } => -EISDIR,
         Object::Null => 0,
-        Object::Map(_) | Object::Sound(_) | Object::SoundCard | Object::Card(_) | Object::Picture(_) => -EINVAL,
+        Object::Map(_) | Object::Sound(_) | Object::Ear(_) | Object::SoundCard | Object::Card(_) | Object::Picture(_) => -EINVAL,
         Object::Zero | Object::Full => {
             out.fill(0);
             out.len() as i64
@@ -2396,7 +2402,7 @@ fn write_bytes(fd: u64, object: &Object, bytes: &[u8], at: Option<u64>) -> i64 {
         }
         Object::Null | Object::Zero | Object::Random => bytes.len() as i64,
         Object::Map(which) => cage::write_map(*which, bytes),
-        Object::Sound(_) | Object::SoundCard | Object::Card(_) | Object::Picture(_) => -EINVAL,
+        Object::Sound(_) | Object::Ear(_) | Object::SoundCard | Object::Card(_) | Object::Picture(_) => -EINVAL,
         Object::Full => -28, // ENOSPC
         Object::Socket(s) => {
             let data = bytes[..bytes.len().min(1 << 20)].to_vec();
@@ -2638,7 +2644,7 @@ fn stat_object(object: Object) -> Result<Stat, i64> {
         Object::Socket(s) => Stat { inode: Arc::as_ptr(&s) as u64 >> 4, ..own(0o140777, 0, "") },
         Object::Unix(s) => Stat { inode: Arc::as_ptr(&s) as u64 >> 4, ..own(0o140777, 0, "") },
         Object::Map(_) => own(0o100644, 0, "proc/self/uid_map"),
-        Object::Sound(_) | Object::SoundCard => Stat { device, uid: 0, gid: 0, ..own(0o020666, 0, "dev/snd") },
+        Object::Sound(_) | Object::Ear(_) | Object::SoundCard => Stat { device, uid: 0, gid: 0, ..own(0o020666, 0, "dev/snd") },
         Object::Card(_) => Stat { device, uid: 0, gid: 0, ..own(0o020666, 0, "dev/dri/renderD128") },
         Object::Picture(p) => Stat { inode: p.id as u64, ..own(0o100600, p.size as u64, "") },
         Object::Event(_) | Object::Epoll(_) | Object::Timer(_) | Object::Signals(_) | Object::Process(_) => own(0o600, 0, "anon"),
@@ -2768,6 +2774,7 @@ fn control(fd: u64, request: u64, argument: u64) -> i64 {
         (None, _) => -EBADF,
         (Some(Object::Pty(p, master)), _) if !matches!(request, 0x5421 | 0x5450 | 0x5451) => p.control(master, request, argument),
         (Some(Object::Sound(p)), _) if !matches!(request, 0x5421 | 0x5450 | 0x5451) => p.control(fd, request, argument),
+        (Some(Object::Ear(p)), _) if !matches!(request, 0x5421 | 0x5450 | 0x5451) => p.control(fd, request, argument),
         (Some(Object::SoundCard), _) if !matches!(request, 0x5421 | 0x5450 | 0x5451) => sound::card_control(request, argument),
         (Some(Object::Card(c)), _) if !matches!(request, 0x5421 | 0x5450 | 0x5451) => c.control(request, argument),
         (Some(Object::Picture(_)), _) if !matches!(request, 0x5421 | 0x5450 | 0x5451) => dri::picture_control(request),
@@ -2977,6 +2984,10 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
                 Kind::File { handle: f.handle.clone(), offset, name: Arc::from(f.path.as_str()) }
             }
             Some(Object::Zero) => empty(),
+            Some(Object::Ear(p)) => match p.ring(offset, length) {
+                Ok(handle) => Kind::File { handle, offset: 0, name: Arc::from("dev/snd/pcmC0D0c") },
+                Err(e) => return e,
+            },
             Some(Object::Sound(p)) => match p.ring(offset, length) {
                 Ok(handle) => Kind::File { handle, offset: 0, name: Arc::from("dev/snd/pcmC0D0p") },
                 Err(e) => return e,
@@ -3664,7 +3675,12 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             None => -EFAULT,
         },
         _ => {
-            serial_println!("linux: system call {} is not supported yet", number);
+            // เลขละครั้งเดียวตั้งแต่เปิดเครื่อง: โปรแกรมที่เรียกรัว ๆ เคยทำให้ทุกคอร์ต่อคิวรอพอร์ตอนุกรม
+            static TOLD: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+            let told = TOLD.get(number as usize / 64).map(|t| t.fetch_or(1 << (number % 64), Ordering::Relaxed) >> (number % 64) & 1);
+            if told == Some(0) {
+                serial_println!("linux: system call {} is not supported yet", number);
+            }
             -ENOSYS
         }
     }

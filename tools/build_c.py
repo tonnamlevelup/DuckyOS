@@ -66,6 +66,7 @@ def main():
         print(f"{name}.elf {os.path.getsize(elf)} bytes")
     linux_program("linuxtest")
     linux_program("webserver")
+    linux_program("sysfuzz")  # only for test machines, not part of the OS
 
 
 def linux_program(name):

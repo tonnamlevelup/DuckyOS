@@ -272,6 +272,17 @@ OS แนว Unix เขียนด้วย Rust ทำเพื่อเร�
   - `usb::now()` เดินตั้งแต่ก่อน timer เริ่ม, `delay_us` วัดเวลาจริงด้วย TSC (CPUID 0x15 หรือเทียบ PIT ช่อง 2)
   - คำสั่ง `dmesg [คำ]` = ข้อความ serial 64 KB ล่าสุด (`serial::book`): เครื่องจริงมีปัญหาให้ขอรูป `dmesg usb` / `dmesg disk`
   - ทดสอบ: build ด้วย env `MYOS_USB_TROUBLE=1` แล้วเปิด QEMU ด้วย `-fw_cfg name=opt/usb,string=KIND` (slow late never stuck notready big liar) | ไดรฟ์ 6 TB: แปลงแผ่นเป็น qcow2 แล้ว resize, `logical_block_size=4096`
+- **ไมโครโฟน (2026-12-28, ผู้ใช้สั่ง "ทำหมดเลย"; ยังไม่ได้ลองบนเครื่องจริง)**: `hda::Input` (pin → ADC, สาย DMA ขาเข้า tag 2) → `src/mic.rs` งาน "mic" แจกให้ผู้ฟังทุกคน → `/dev/snd/pcmC0D0c` (`Ear` ใน linux_sound.rs), แอป Sound Recorder (`src/recorder.rs`), คำสั่ง `mic` `record`, หน้า Settings > Microphone
+  - ฝั่งเล่นกับฝั่งไมค์อยู่คนละงานแต่ใช้ codec ตัวเดียว: คำสั่งทุกตัวผ่าน `hda::Link` (กุญแจ `TALK`)
+  - **ความเป็นส่วนตัว ห้ามผ่อน**: ไม่มีคนฟัง = DMA หยุดและวงแหวนถูกล้าง, มีคนฟัง (รวมหน้า Settings เอง) = ไอคอนส้มบนแถบเสมอ, ปิดไมค์ = DMA หยุดจริง โปรแกรมได้ความเงียบ, โปรแกรมของคนที่ไม่ได้นั่งหน้าเครื่องได้ความเงียบ (`OWNER`)
+  - ทดสอบใน QEMU โดยไม่แตะไมค์จริงของเครื่อง: env `SDL_AUDIODRIVER=disk SDL_DISKAUDIOFILEIN=ไฟล์.raw` + `-audiodev sdl,id=s0,in.frequency=48000,in.format=s16,out.frequency=48000,out.format=s16 -device intel-hda -device hda-micro,audiodev=s0` | ตัวจำลองนี้ส่งเสียงเร็วกว่าเวลาจริง ~7% (serial บอก "mic: N frames in M ms") เบราว์เซอร์จึงทิ้งส่วนเกินเป็นระยะ ไม่ใช่บั๊กเรา | `record` แล้วเทียบกับไฟล์ต้นทาง = ตรงทุกเฟรม
+- **ประวัติแจ้งเตือน, รูปโปรไฟล์, ความสว่าง (2026-12-28)**
+  - กระดิ่งบนแถบ (`Target::Bell`, `bell_*` ใน desktop.rs): `notify::record` เก็บ 50 ใบใน RAM เท่านั้น **ห้ามเขียนลงดิสก์** ออกจากระบบ = หาย | Do not disturb = ไม่ขึ้นการ์ดแต่ยังลงประวัติ
+  - `src/face.rs`: `~/.face` (PNG 192x192) อ่านในนามของเจ้าของ ถอดในงานเบื้องหลัง | ตั้งจากคลิกขวาที่รูป > Set as profile picture
+  - `src/light.rs`: PWM ของการ์ดจอ Intel รุ่นที่ 6-7 (0xC8254) ยังไม่ได้ลองบน Dell | ลองหน้าจอด้วย env `MYOS_FAKE_LIGHT=1` | แป้น Fn ของ Dell = E0 05/06
+- **ยิง system call มั่ว (2026-12-28)**: `user/sysfuzz/sysfuzz.c` → `user/out/sysfuzz.elf` (ไม่อยู่ใน OS) ก๊อปเข้าไปแล้ว `./sysfuzz วินาที SEED กี่ตัว` **ใช้กับสำเนาดิสก์เท่านั้น** (มันลบและย้ายไฟล์ที่เอื้อมถึง) จบแล้ว `free` ต้องเท่าเดิม แล้วรัน `linuxtest` | ใส่เลขแรกกับเลขสุดท้ายต่อท้าย = ยิงเฉพาะช่วงนั้น (ไว้หาตัวการ)
+  - เจอแล้วแก้: ฟังก์ชันรับสัญญาณที่ชี้ไปที่อยู่มั่ว = เคอร์เนลเกิด exception ที่ iretq → ทุกทางกลับเข้าโปรแกรมผ่าน `process::back_to_program` ที่ตรวจ rip **ห้ามเรียก `return_to_user` ตรง ๆ กับค่าที่โปรแกรมกำหนดได้** | `vm::SPACES` จำโปรแกรมที่ตายแล้วไว้จนกว่าจะมีคนเรียก `spaces()`
+  - หาของที่ค้างใน heap: `pmemsave` ของ QEMU ก่อน/หลัง แล้วนับช่อง slab จากป้ายของ buddy.rs เทียบกัน (ของที่เพิ่มขึ้นมักเป็นชนิดเดียว ดูเนื้อแล้วรู้เลย)
 - **ช่องโหว่จาก issue 1 (2026-12-28, navy300753thipok-cmyk เป็นคนเจอ, ผู้ใช้สั่ง "แก้ทั้ง 6 เรื่องเลย"): ห้ามผ่อน**
   - `Region.most` (vm.rs) = สิทธิ์มากสุดที่ mprotect ให้ได้ ตั้งตอน mmap จากสิทธิ์ที่ไฟล์ถูกเปิด: เคยเปิดไฟล์ของ root แบบอ่านอย่างเดียวแล้วขอเขียนทีหลังได้ | `Space::write` ไม่ดูสิทธิ์ ใช้เตรียมโปรแกรมเท่านั้น ที่อยู่ที่โปรแกรมบอกใช้ `write_as_program`/`poke`/`user_room`
   - ที่อยู่ TLS ทุกทางต้องผ่าน `good_tls`/`in_user` ก่อนถึง wrmsr (ค่าที่ CPU ไม่รับ = เคอร์เนลล่ม) | ห้าม `s.fds[เลข]` ใช้ `with_fd` | ผนึก memfd: ตั้งก่อนแล้วค่อยดูทุกโปรแกรม (`vm::may_be_written`)

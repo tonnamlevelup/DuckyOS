@@ -806,6 +806,9 @@ static void guard_tests(void) {
     u64 *stack = (u64 *)S6(9, 0, 65536, 3, 0x22, -1, 0);
     stack[8190] = 0; stack[8191] = (u64)here((char *)nothing);
     long thread = clone_raw(0x3D0F00, stack + 8190, (u32 *)number_here, (u32 *)number_here, (void *)0xFFFF800000000000);
+    child = S0(57);
+    if (!child) { handle(10, (void *)0xFFFF800000001000, 0); S2(62, S0(39), 10); S1(231, 0); }
+    check("a signal handler at a bad address ends the program", status_of(child) == 11, 0);
     check("clone refuses a bad thread pointer", strange == -1 && thread == -1, strange * 1000 + thread);
 }
 

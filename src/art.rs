@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 const SIZES: [usize; 5] = [18, 28, 44, 56, 88]; // ตัวสุดท้ายเป็นต้นแบบของไอคอนที่กำลังขยายใน Dock
 const EACH: usize = (18 * 18 + 28 * 28 + 44 * 44 + 56 * 56 + 88 * 88) * 4;
-const COUNT: usize = Icon::LineEye as usize + 1; // LineEye = ตัวสุดท้ายใน enum
+const COUNT: usize = Icon::LineSun as usize + 1; // LineSun = ตัวสุดท้ายใน enum
 const FIRST: u32 = 0xE800; // ไอคอนภาพแทนด้วยตัวอักษรช่วงนี้ (ช่วง "ใช้ส่วนตัว" ของ Unicode) ส่งผ่าน (Rgb, char) เดิมได้เลย
 
 // ลำดับต้องตรงกับ tools/art/icons.html
@@ -37,6 +37,7 @@ pub enum Icon {
     // แฟ้มสีส้มของหน้าตา Ducky: ไม่ต้องเรียกเอง ขอ Files/Folder แล้วได้ตัวนี้เมื่อใช้หน้าตานั้น (picture)
     FilesDuck, FolderDuck,
     LineEye,
+    Mic, LineMic, LineBell, LineSun,
 }
 
 impl Icon {

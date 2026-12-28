@@ -3,7 +3,8 @@
 // - คนส่งวาง `Note` ไว้ที่นี่ desktop หยิบไปแสดงเป็นการ์ดมุมขวาบน ครั้งละไม่เกิน 3 ใบ ที่เหลือรอคิว
 // - ผู้ใช้กดหรือปิด = `answer` ส่งกลับไปบอกโปรแกรม
 // - ล็อกหน้าจออยู่: ไม่แสดง (คนเดินผ่านต้องไม่เห็นข้อความ) ปลดล็อกแล้วค่อยขึ้น
-// - Settings > Personalization > Notifications = Quiet: ไม่ขึ้นเลย
+// - Settings > Personalization > Notifications = Quiet: ไม่ขึ้นเลย แต่ยังลงประวัติ
+// - ประวัติ (กระดิ่งบนแถบบน): อยู่ใน RAM เท่านั้น ออกจากระบบ = หาย ไม่เคยเขียนลงดิสก์ (ข้อความส่วนตัวของผู้ใช้)
 
 use crate::gfx::Rgb;
 use crate::spin::SpinLock;
@@ -35,6 +36,53 @@ impl Note {
     pub fn icon(&self) -> (Rgb, char) {
         self.program.map_or(crate::art::Icon::Program.look(), crate::art::program_look)
     }
+}
+
+pub const REMEMBER: usize = 50;
+
+// ใบเก่าในประวัติ
+pub struct Old {
+    pub note: Arc<Note>,
+    pub time: String, // "14:05"
+}
+
+static HISTORY: SpinLock<Vec<Arc<Old>>> = SpinLock::new(Vec::new()); // ใหม่สุดอยู่หน้า
+static UNSEEN: AtomicU32 = AtomicU32::new(0);
+
+pub fn history() -> Vec<Arc<Old>> {
+    HISTORY.lock().clone()
+}
+
+pub fn unseen() -> u32 {
+    UNSEEN.load(Ordering::Relaxed)
+}
+
+pub fn mark_seen() {
+    UNSEEN.store(0, Ordering::Relaxed);
+}
+
+// เอาออกจากประวัติ (None = ทั้งหมด)
+pub fn erase(which: Option<&Arc<Old>>) {
+    HISTORY.lock().retain(|o| which.is_some_and(|w| !Arc::ptr_eq(o, w)));
+    VERSION.fetch_add(1, Ordering::AcqRel);
+}
+
+// ลงประวัติ: โปรแกรมแก้ใบเดิม (เลขเดิม จากสายเดิม) = แทนที่ ไม่ใช่เพิ่ม
+pub fn record(note: Arc<Note>) {
+    let t = crate::rtc::now();
+    let old = Arc::new(Old { note, time: alloc::format!("{:02}:{:02}", t.hour, t.minute) });
+    let mut h = HISTORY.lock();
+    let same = h.iter().position(|o| o.note.id == old.note.id && o.note.from == old.note.from);
+    if let Some(i) = same {
+        h.remove(i);
+    }
+    h.insert(0, old);
+    h.truncate(REMEMBER);
+    drop(h);
+    if same.is_none() {
+        UNSEEN.fetch_add(1, Ordering::Relaxed);
+    }
+    VERSION.fetch_add(1, Ordering::AcqRel);
 }
 
 pub enum Outcome {
@@ -82,6 +130,7 @@ pub fn bell() -> tasks::Bells {
 
 pub fn post(note: Note) {
     let note = Arc::new(note);
+    record(note.clone());
     let mut lost = None;
     {
         let mut notes = NOTES.lock();
@@ -130,5 +179,7 @@ pub fn answers() -> Vec<(u32, u32, Outcome)> {
 // ออกจากระบบ: ข้อความของคนก่อนต้องไม่เหลือ
 pub fn forget() {
     NOTES.lock().clear();
+    HISTORY.lock().clear();
+    mark_seen();
     VERSION.fetch_add(1, Ordering::AcqRel);
 }

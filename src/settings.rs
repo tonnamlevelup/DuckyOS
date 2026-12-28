@@ -13,6 +13,7 @@ use crate::display;
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
 use crate::theme::{duck, Tone};
 use crate::keyboard::{self, Key};
+use crate::mic;
 use crate::netsettings::{self, NetSettings};
 use crate::spin::SpinLock;
 use crate::tasks::{self, AsUser};
@@ -36,11 +37,12 @@ fn side_w() -> i32 {
 
 const NAV_W: i32 = 220;
 // ลำดับในเมนูซ้ายของ Ducky (ช่องว่างคั่นหลังหน้าที่เป็น true)
-const NAV: [(Page, Icon, bool); 11] = [
+const NAV: [(Page, Icon, bool); 12] = [
     (Page::Wifi, Icon::LineWifi, false),
     (Page::Network, Icon::LineNetwork, false),
     (Page::Bluetooth, Icon::LineBluetooth, true),
     (Page::Sound, Icon::LineSound, false),
+    (Page::Microphone, Icon::LineMic, false),
     (Page::Display, Icon::LineDisplay, false),
     (Page::Battery, Icon::LineBattery, true),
     (Page::Personalization, Icon::LinePalette, false),
@@ -71,6 +73,7 @@ pub enum Page {
     Network,
     Wifi,
     Sound,
+    Microphone,
     Bluetooth,
     Battery,
     Display,
@@ -81,14 +84,15 @@ pub enum Page {
     About,
 }
 
-const PAGES: [(Page, &str, Icon, &str); 11] = [
+const PAGES: [(Page, &str, Icon, &str); 12] = [
     // หน้า, ชื่อ, ไอคอน, คำอื่นที่คนอาจพิมพ์ค้น
-    (Page::Accounts, "Accounts", Icon::Accounts, "user password login lock"),
-    (Page::Display, "Display", Icon::Display, "screen resolution monitor"),
+    (Page::Accounts, "Accounts", Icon::Accounts, "user password login lock picture photo"),
+    (Page::Display, "Display", Icon::Display, "screen resolution monitor brightness"),
     (Page::Personalization, "Personalization", Icon::Palette, "wallpaper background theme font text dark light animation genie zoom effects open close wobbly drag"),
     (Page::Wifi, "Wi-Fi", Icon::Wifi, "wifi wireless internet network password"),
     (Page::Network, "Network", Icon::Network, "internet dns ip lan"),
     (Page::Sound, "Sound", Icon::Sound, "volume speaker audio mute"),
+    (Page::Microphone, "Microphone", Icon::Mic, "mic record voice input listen privacy"),
     (Page::Bluetooth, "Bluetooth", Icon::Bluetooth, "wireless mouse headphones"),
     (Page::Battery, "Battery", Icon::Battery, "power charge charger laptop health"),
     (Page::Language, "Keyboard", Icon::Keyboard, "language thai english typing"),
@@ -117,6 +121,7 @@ fn matches(page: &(Page, &str, Icon, &str), word: &str) -> bool {
 pub enum Action {
     Wallpaper(usize),
     PickPicture, // เลือกรูปของตัวเองเป็นพื้นหลัง: พาไปที่ Files
+    PickFace,    // เลือกรูปโปรไฟล์: พาไปที่ Files เหมือนกัน
     Style(bool), // เปลี่ยนหน้าตาทั้งระบบ (true = Ducky)
     LookChanged, // สลับฟอนต์หรือธีม ต้องวาดใหม่ทั้งจอ
     LanguageChanged, // ป้ายภาษาบนแถบบนต้องวาดใหม่
@@ -161,6 +166,10 @@ pub struct Settings {
     picked: usize,        // การ์ดที่เลือกด้วยลูกศร
     hot: Option<usize>,   // การ์ดที่เมาส์ชี้ (BACK = ปุ่มย้อนกลับ)
     sound: audio::Info,
+    mic: mic::Info,
+    ear: Option<u32>, // กำลังฟังอยู่เองเพื่อแสดงระดับเสียง (เฉพาะตอนเปิดหน้า Microphone)
+    faces: u32,
+    light: Option<u8>, // ความสว่างของจอ None = ปรับไม่ได้
     bluetooth: bluetooth::Info,
     wifi: wifi::Info,
     battery: Option<crate::battery::Info>,
@@ -192,6 +201,10 @@ impl Settings {
             picked: 0,
             hot: None,
             sound: audio::info(),
+            mic: mic::info(),
+            ear: None,
+            faces: 0,
+            light: crate::light::percent(),
             bluetooth: bluetooth::info(),
             wifi: wifi::info(),
             battery: None,
@@ -262,6 +275,30 @@ impl Settings {
             let sound = audio::info();
             network |= sound != self.sound;
             self.sound = sound;
+        }
+        if self.page == Page::Microphone {
+            if self.ear.is_none() {
+                self.ear = mic::open("Settings", 0);
+            }
+            if let Some(ear) = self.ear {
+                mic::flush(ear);
+            }
+            if now % 6 < 2 {
+                let info = mic::info();
+                network |= info != self.mic;
+                self.mic = info;
+            }
+        } else if let Some(ear) = self.ear.take() {
+            mic::close(ear); // ออกจากหน้านี้แล้ว: เลิกฟังทันที
+        }
+        if self.page == Page::Display && now % 10 < 2 {
+            let light = crate::light::percent();
+            network |= light != self.light;
+            self.light = light;
+        }
+        if self.page == Page::Accounts {
+            let faces = crate::face::version();
+            network |= core::mem::replace(&mut self.faces, faces) != faces;
         }
         if self.page == Page::Bluetooth && now % 20 < 2 {
             let info = bluetooth::info();
@@ -597,6 +634,82 @@ impl Settings {
         }
     }
 
+    // ---------- ไมโครโฟน ----------
+
+    fn mic_switch(&self) -> Rect {
+        let b = self.body();
+        Rect::new(b.x, b.y + 72, 190, 32)
+    }
+
+    fn mic_volume(&self) -> Rect {
+        let b = self.body();
+        Rect::new(b.x + 100, b.y + 136, 260, 8)
+    }
+
+    fn mic_source(&self, i: usize) -> Rect {
+        let b = self.body();
+        Rect::new(b.x, b.y + 232 + i as i32 * 28, 340, 24)
+    }
+
+    fn click_mic(&mut self, x: i32, y: i32) {
+        let v = self.mic_volume();
+        if self.mic_switch().contains(x, y) {
+            mic::set_on(!mic::on());
+        } else if Rect::new(v.x - 4, v.y - 8, v.w + 8, v.h + 16).contains(x, y) {
+            mic::set_volume(((x - v.x).clamp(0, v.w) * 100 / v.w) as u8);
+        } else if let Some(i) = (0..=self.mic.sources.len().min(4)).find(|&i| self.mic_source(i).contains(x, y)) {
+            mic::set_source(i as u8);
+        }
+        self.mic = mic::info();
+    }
+
+    fn draw_mic(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
+        let at = |r: Rect| Rect::new(r.x + x, r.y + y, r.w, r.h);
+        let s = &self.mic;
+        if !s.ready {
+            c.draw_text(b.x, b.y + 44, "This computer has no microphone that DuckyOS knows", DIM.now());
+            return;
+        }
+        c.draw_text(b.x, b.y + 42, if s.on { "Programs can listen. An orange icon in the top bar shows when one does." } else { "Turned off: every program hears only silence." }, DIM.now());
+        button(c, at(self.mic_switch()), if s.on { "Turn microphone off" } else { "Turn microphone on" }, !s.on);
+        let v = at(self.mic_volume());
+        c.draw_text(b.x, v.y - 4, "Volume", TEXT.now());
+        crate::desktop::draw_slider(c, v, s.volume, !s.on);
+        c.draw_text(v.right() + 14, v.y - 4, &format!("{}%", s.volume), TEXT.now());
+        // พูดแล้วแถบขยับ: เขียว = พอดี, แดง = ดังจนแตก
+        c.draw_text(b.x, v.y + 28, "Level", TEXT.now());
+        let bar = Rect::new(v.x, v.y + 32, v.w, 10);
+        c.blend_round(bar, 5, BUTTON.now(), 255);
+        let wide = bar.w * s.level as i32 / 100;
+        if wide >= 6 {
+            c.blend_round(Rect::new(bar.x, bar.y, wide, bar.h), 5, if s.level >= 98 { BAD.now() } else { GOOD.now() }, 255);
+        }
+        let first = at(self.mic_source(0));
+        c.draw_text(b.x, first.y - 22, "Listen through", TEXT.now());
+        for i in 0..=s.sources.len().min(4) {
+            let r = at(self.mic_source(i));
+            c.fill_circle(r.x + 8, r.y + 12, 6, LINE.now());
+            c.fill_circle(r.x + 8, r.y + 12, 4, if s.choice as usize == i { ACCENT.now() } else { PAGE.now() });
+            let text = match i.checked_sub(1).map(|i| &s.sources[i]) {
+                None => String::from("Automatic (a plugged in microphone first)"),
+                Some((name, plugged, used)) => format!("{}{}{}", name, match plugged { Some(true) => " - plugged in", Some(false) => " - nothing plugged in", None => "" }, if *used { "  (in use)" } else { "" }),
+            };
+            c.draw_text(r.x + 24, r.y + 4, &text, TEXT.now());
+        }
+        let top = at(self.mic_source(s.sources.len().min(4) + 1)).y + 14;
+        c.draw_text(b.x, top, "Programs listening now", TEXT.now());
+        let others: Vec<&str> = s.programs.iter().map(|p| p.as_str()).filter(|p| *p != "Settings").collect(); // เราเองฟังเพื่อแสดงแถบระดับ
+        let who = if others.is_empty() { String::from("None") } else { others.join(", ") };
+        c.draw_text(b.x, top + 22, &crate::desktop::fit_text(&who, b.w), DIM.now());
+    }
+
+    // ---------- ความสว่าง (หน้า Display) ----------
+
+    fn light_rect(&self) -> Rect {
+        let b = self.body();
+        Rect::new(b.x + 110, b.bottom() - 34, 260, 8)
+    }
+
     fn click_sound(&mut self, x: i32, y: i32) {
         // คืนเปอร์เซ็นต์ถ้าคลิกโดนแถบ (เผื่อขอบบนล่างให้กดง่าย)
         let hit = |r: Rect| Rect::new(r.x - 4, r.y - 8, r.w + 8, r.h + 16).contains(x, y).then(|| ((x - r.x).clamp(0, r.w) * 100 / r.w) as u8);
@@ -917,6 +1030,14 @@ impl Settings {
         match self.page {
             Page::Network => self.network.click(x - self.network_at().0, y - self.network_at().1, now),
             Page::Sound => self.click_sound(x, y),
+            Page::Microphone => self.click_mic(x, y),
+            Page::Display if crate::light::percent().is_some() && y > self.light_rect().y - 12 => {
+                let r = self.light_rect();
+                if Rect::new(r.x - 4, r.y - 10, r.w + 8, r.h + 20).contains(x, y) {
+                    crate::light::set(((x - r.x).clamp(0, r.w) * 100 / r.w) as u8);
+                    crate::light::save();
+                }
+            }
             Page::About => {
                 if self.update_button(self.body()).contains(x, y) {
                     self.click_update();
@@ -989,14 +1110,14 @@ impl Settings {
                     }
                 }
             }
-            Page::Accounts if self.waiting.is_none() => self.click_accounts(x, y),
+            Page::Accounts if self.waiting.is_none() => return self.click_accounts(x, y),
             Page::Storage if self.waiting.is_none() => self.click_storage(x, y),
             _ => {}
         }
         None
     }
 
-    fn click_accounts(&mut self, x: i32, y: i32) {
+    fn click_accounts(&mut self, x: i32, y: i32) -> Option<Action> {
         if self.form.is_none() {
             if self.account_button(0).contains(x, y) {
                 let name = self.user.as_ref().map(|u| u.name.clone()).unwrap_or_default();
@@ -1017,10 +1138,20 @@ impl Settings {
                 self.message = None;
             } else if self.account_button(1 + self.is_admin as usize).contains(x, y) {
                 crate::autolock::next();
+            } else if self.face_button(0).contains(x, y) {
+                return Some(Action::PickFace);
+            } else if self.face_button(1).contains(x, y) {
+                crate::face::remove();
             }
-            return;
+            return None;
         }
         self.click_form(x, y);
+        None
+    }
+
+    fn face_button(&self, i: usize) -> Rect {
+        let r = self.account_button(i);
+        Rect::new(r.x, r.y + 40, r.w, r.h)
     }
 
     // ปุ่มหน้า Storage ที่แสดงตอนนี้
@@ -1300,6 +1431,7 @@ impl Settings {
         c.draw_text_scaled(b.x, b.y, title, TEXT.now(), 2);
         match self.page {
             Page::Sound => self.draw_sound(c, x, y, b),
+            Page::Microphone => self.draw_mic(c, x, y, b),
             Page::Bluetooth => self.draw_bluetooth(c, x, y, b),
             Page::Wifi => self.draw_wifi(c, x, y, b),
             Page::Battery => {
@@ -1311,7 +1443,16 @@ impl Settings {
                     radio(c, at(1), "Do nothing", !crate::rest::lid_sleeps());
                 }
             }
-            Page::Display => self.draw_display(c, x, y, b),
+            Page::Display => {
+                self.draw_display(c, x, y, b);
+                if let Some(light) = self.light {
+                    let r = self.light_rect();
+                    let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
+                    c.draw_text(b.x, r.y - 4, "Brightness", TEXT.now());
+                    crate::desktop::draw_slider(c, r, light, false);
+                    c.draw_text(r.right() + 14, r.y - 4, &format!("{}%", light), TEXT.now());
+                }
+            }
             Page::Personalization => {
                 self.draw_papers(c, x, y, b);
                 self.draw_looks(c, x, y, b);
@@ -1581,8 +1722,12 @@ impl Settings {
         } else {
             for (i, (u, admin, used)) in self.users.iter().take(7).enumerate() {
                 let row = b.y + 48 + i as i32 * 36;
+                if let Some(face) = crate::face::small(u.uid) {
+                    c.draw_rgba(b.x, row, crate::face::SMALL as i32, &face);
+                } else {
                 c.fill_circle(b.x + 14, row + 14, 13, ACCENT.now());
                 c.draw_char(b.x + 10, row + 6, u.name.as_bytes().first().copied().unwrap_or(b'?').to_ascii_uppercase(), WHITE, None);
+                }
                 let you = self.user.as_ref().map_or(false, |me| me.uid == u.uid);
                 c.draw_text(b.x + 38, row, &format!("{}{}", u.name, if you { "  (you)" } else { "" }), TEXT.now());
                 c.draw_text(b.x + 38, row + 16, &format!("{} - {}", if *admin { "Administrator" } else { "Standard user" }, used), DIM.now());
@@ -1596,6 +1741,10 @@ impl Settings {
                 m => format!("Lock after {} minutes", m),
             };
             button(c, at(self.account_button(1 + self.is_admin as usize)), &lock, false);
+            button(c, at(self.face_button(0)), "Choose your picture", false);
+            if self.user.as_ref().is_some_and(|u| crate::face::small(u.uid).is_some()) {
+                button(c, at(self.face_button(1)), "Remove picture", false);
+            }
         }
         self.draw_message(c, b);
     }
@@ -1792,4 +1941,12 @@ fn add_account(me: &str, name: &str, password: &str, my_password: &str, admin: b
     users::add_user(name, admin)?;
     users::set_password(name, password).map_err(|e| format!("{}", e))?;
     Ok(format!("{} can now log in", name))
+}
+
+impl Drop for Settings {
+    fn drop(&mut self) {
+        if let Some(ear) = self.ear.take() {
+            mic::close(ear);
+        }
+    }
 }
