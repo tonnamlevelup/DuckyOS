@@ -338,7 +338,7 @@ fn segments() -> impl Iterator<Item = (u64, usize, usize, usize)> {
 
 #[no_mangle]
 extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
-    print(st, "DuckyOS - UEFI loader, test 16\n");
+    print(st, "DuckyOS - UEFI loader, test 17\n");
     // ปิด watchdog (firmware รีสตาร์ทเครื่องเองถ้าตัวบูตไม่ทำงานเสร็จใน 5 นาที)
     let watchdog = boot_fn!(st, SET_WATCHDOG_TIMER, extern "efiapi" fn(usize, u64, usize, *const u16) -> Status);
     watchdog(0, 0, 0, core::ptr::null());
@@ -395,7 +395,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
         SCREEN = Some(splash::Splash { base: fb as usize, stride: stride as usize, width: width as usize, height: height as usize, shift: (red, green, blue) });
         if let Some(s) = SCREEN {
             s.paint(0);
-            s.note(&font::FONT, 0, b"test 16".iter().copied());
+            s.note(&font::FONT, 0, b"test 17".iter().copied());
         }
     }
 

@@ -99,7 +99,7 @@ const MAKERS: [Maker; 2] = [
         key: "/usr/share/keyrings/brave-browser-archive-keyring.gpg",
         list: "brave-browser-release.list",
         source: "https://brave-browser-apt-release.s3.brave.com/ stable main",
-        with: "",
+        with: " libegl1 libgles2", // 3D ในหน้าเว็บ (ดู with_3d)
     },
     // https://code.claude.com/docs/en/setup : ทำงานกับโปรเจกต์ผ่าน git, เปิดหน้าล็อกอินด้วย xdg-open
     Maker {
@@ -149,7 +149,7 @@ pub fn get_line(package: &str) -> String {
     let install = "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends";
     let (more, with) = match maker(package) {
         Some(m) => (format!("{} ca-certificates && mv -f /etc/apt/{} /etc/apt/sources.list.d/ && apt-get update && ", install, m.list), m.with),
-        None => (String::new(), ""),
+        None => (String::new(), if package == "chromium" { " libegl1 libgles2" } else { "" }),
     };
     format!("apt-get update && {}{} ca-certificates fonts-tlwg-loma{} {}", more, install, with, package)
 }
@@ -523,6 +523,38 @@ fn logo() -> String {
 }
 
 // เตรียมเปิดคำสั่งในห้อง: (เนื้อโปรแกรม bash, path ของมัน, บรรทัดคำสั่ง, โฟลเดอร์เริ่ม, หมายเลขราก)
+// เครื่องที่ไม่มีการ์ด 3D ให้โปรแกรมใช้: Brave/Chromium ปิด WebGL ไปเลย จึงบอกให้ CPU วาด 3D แทน
+// Mesa (llvmpipe) เร็วกว่าตัวที่มากับเบราว์เซอร์ (SwiftShader) ราว 5 เท่า แต่ต้องมี libegl1 กับ libgles2 ในห้อง
+// ตัวหน้าเว็บเองยังวาดแบบเดิม (--disable-gpu-compositing): วัดแล้วเลื่อนลื่นกว่าให้ Mesa วาดทั้งหน้า
+// ทางไหนก็ต้องใส่ --disable-gpu-compositing: ไม่งั้น Brave เริ่มวาดทั้งหน้าแบบการ์ดจอ พลาด แล้วสลับกลางทาง ภาพ 3D หลุดไปด้วย
+fn with_3d(command: &str) -> String {
+    let command = command.trim_start();
+    if !wants_3d(command) {
+        return String::from(command);
+    }
+    let first = command.split_whitespace().next().unwrap_or("");
+    let how = if has_mesa() { "--use-angle=gl-egl --ignore-gpu-blocklist" } else { "--enable-unsafe-swiftshader" };
+    format!("{} {} --disable-gpu-compositing{}", first, how, &command[first.len()..])
+}
+
+// เป็นเบราว์เซอร์ที่ต้องช่วยเรื่อง 3D ไหม (ผู้ใช้เลือกเองแล้ว = ไม่ยุ่ง)
+fn wants_3d(command: &str) -> bool {
+    let first = command.split_whitespace().next().unwrap_or("");
+    let known = matches!(first.rsplit('/').next(), Some("brave-browser" | "brave-browser-stable" | "chromium"));
+    known && !crate::render::offered() && !["--use-angle", "--use-gl", "--enable-unsafe-swiftshader", "--disable-gpu"].iter().any(|f| command.contains(f))
+}
+
+fn has_mesa() -> bool {
+    let fs = FS.lock();
+    ["libEGL.so.1", "libGLESv2.so.2", "libEGL_mesa.so.0"].iter().all(|f| fs.exists(&format!("{}/usr/lib/x86_64-linux-gnu/{}", ROOT, f)))
+}
+
+// 3D ในเบราว์เซอร์นี้จะช้าเพราะขาดไลบรารี: บอกผู้ใช้ครั้งเดียวต่อการเปิดเครื่อง
+pub fn slow_3d(command: &str) -> bool {
+    static TOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    wants_3d(command) && !has_mesa() && !TOLD.swap(true, core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn enter(command: &str, cwd: &str) -> Result<(Vec<u8>, String, String, String, u8), String> {
     if !is_installed() {
         return Err(String::from("Debian is not installed yet: sudo debian install  (downloads about 30 MB)"));
@@ -534,6 +566,7 @@ pub fn enter(command: &str, cwd: &str) -> Result<(Vec<u8>, String, String, Strin
     let number = FS.lock().add_root(ROOT).ok_or("too many separate roots")?;
     let path = format!("{}/usr/bin/bash", ROOT);
     let elf = fs::read_any(&path).map_err(text)?;
+    let command = &with_3d(command);
     // คำสั่งทั้งบรรทัดเป็นคำเดียวของ bash: ใส่ \ หน้าตัวที่ตัวแยกคำของเราตีความ
     let quoted: String = command.chars().flat_map(|c| if c.is_whitespace() || matches!(c, '"' | '\'' | '\\') { [Some('\\'), Some(c)] } else { [None, Some(c)] }).flatten().collect();
     let line = if command.is_empty() { String::from("bash") } else { format!("bash -c {}", quoted) };

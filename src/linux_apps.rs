@@ -24,12 +24,14 @@ struct Entry {
     class: String, // StartupWMClass: อีกชื่อที่หน้าต่างอาจใช้
     name: String,
     index: u16, // ลำดับใน art::program
+    bare: Option<String>, // ชื่อรูปไอคอนที่ยังหาไม่เจอ
 }
 
 static ENTRIES: SpinLock<Vec<Entry>> = SpinLock::new(Vec::new());
 static SEEN: SpinLock<Vec<(String, u64)>> = SpinLock::new(Vec::new());
 static BUSY: AtomicBool = AtomicBool::new(false);
 static VERSION: AtomicU32 = AtomicU32::new(0);
+static TRIES: AtomicU32 = AtomicU32::new(0); // หาไอคอนที่ขาดไปแล้วกี่รอบ (นับใหม่เมื่อรายชื่อเปลี่ยน)
 
 // เพิ่มทุกครั้งที่รายชื่อเปลี่ยน (desktop วาดเมนูใหม่)
 pub fn version() -> u32 {
@@ -70,6 +72,7 @@ pub fn refresh() {
         return;
     }
     *SEEN.lock() = now.clone();
+    TRIES.store(0, Ordering::Relaxed);
     let task = tasks::spawn("linux apps", false, move || {
         let _root = tasks::AsUser::root();
         tasks::set_nice(0, 5);
@@ -87,6 +90,44 @@ pub fn refresh() {
             BUSY.store(false, Ordering::SeqCst);
         }
     }
+}
+
+// ใบแนะนำตัวโผล่ก่อนรูปได้: Brave วางไอคอนในขั้นสุดท้ายของการติดตั้ง (postinst) เคยขึ้นเป็นตัวอักษรจนกว่าจะรีบูต
+// desktop เรียกได้บ่อย ๆ หาซ้ำทุก 5 วินาทีเฉพาะตัวที่ขาด และเลิกหาหลัง 10 นาที (บางโปรแกรมมีแต่ SVG)
+pub fn look_again() {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let now = crate::pic::ticks();
+    if now < NEXT.load(Ordering::Relaxed) {
+        return;
+    }
+    NEXT.store(now + 500, Ordering::Relaxed);
+    let bare: Vec<(String, String, u16)> = ENTRIES.lock().iter().filter_map(|e| Some((e.name.clone(), e.bare.clone()?, e.index))).collect();
+    if bare.is_empty() || TRIES.fetch_add(1, Ordering::Relaxed) >= 120 || BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let task = tasks::spawn("linux apps", false, move || {
+        let _root = tasks::AsUser::root();
+        tasks::set_nice(0, 5);
+        for (name, file, index) in bare {
+            let (Some(picture), Some(command)) = (icon(&file), art::program_command(index)) else { continue };
+            let _ = art::adopt(&name, Some(picture), command);
+            if let Some(e) = ENTRIES.lock().iter_mut().find(|e| e.index == index) {
+                e.bare = None;
+            }
+            VERSION.fetch_add(1, Ordering::Relaxed);
+        }
+        BUSY.store(false, Ordering::SeqCst);
+        String::new()
+    });
+    match task {
+        Some(id) => tasks::release(id),
+        None => BUSY.store(false, Ordering::SeqCst),
+    }
+}
+
+// เบราว์เซอร์เต็มตัวที่ติดตั้งอยู่ (ไว้เปิดไฟล์ .html)
+pub fn browser() -> Option<u16> {
+    ["brave-browser", "chromium"].iter().find_map(|id| find(id))
 }
 
 fn read(file: &str) -> Option<Entry> {
@@ -113,8 +154,9 @@ fn read(file: &str) -> Option<Entry> {
         return None;
     }
     let picture = get("Icon").and_then(icon);
+    let bare = get("Icon").filter(|_| picture.is_none()).map(String::from);
     let index = art::adopt(&name, picture, &command)?;
-    Some(Entry { id: String::from(file.strip_suffix(".desktop")?), class: String::from(get("StartupWMClass").unwrap_or("")), name, index })
+    Some(Entry { id: String::from(file.strip_suffix(".desktop")?), class: String::from(get("StartupWMClass").unwrap_or("")), name, index, bare })
 }
 
 // คำสั่งใน Exec มีช่องให้ใส่ชื่อไฟล์ (%U %f ...): เปิดเปล่า ๆ จึงตัดออก

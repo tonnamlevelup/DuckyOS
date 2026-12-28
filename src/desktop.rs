@@ -1821,9 +1821,16 @@ impl Desktop {
 
     // โปรแกรมในห้อง Debian ที่เลือกจากเมนู (ไม่มี Terminal): เตรียมทุกอย่างในงานของมันเอง
     fn launch_linux(&mut self, index: u16) {
+        self.launch_linux_with(index, "");
+    }
+
+    // more ต่อท้ายคำสั่งใน bash: ต้องเป็นข้อความที่ปลอดภัยอยู่แล้ว (ดู page_url)
+    fn launch_linux_with(&mut self, index: u16, more: &str) {
         let Some(command) = art::program_command(index) else { return };
+        let command = alloc::format!("{} {}", command, more);
+        let slow = crate::debian::slow_3d(&command);
         let home = self.home.clone();
-        let started = crate::tasks::spawn(art::program_name(index), true, move || match crate::debian::enter(command, &home) {
+        let started = crate::tasks::spawn(art::program_name(index), true, move || match crate::debian::enter(&command, &home) {
             Ok((elf, path, args, cwd, root)) => {
                 let mut cred = crate::tasks::cred();
                 cred.root = root; // เห็น /debian เป็น / ตั้งแต่คำสั่งแรก
@@ -1835,7 +1842,11 @@ impl Desktop {
         match started {
             Some(pid) => {
                 self.launched.push((pid, AppKind::Linux(index)));
-                self.show_toast(alloc::format!("Opening {}...", art::program_name(index)));
+                self.show_toast(if slow {
+                    String::from("For faster 3D on web pages type: sudo apt install libegl1 libgles2")
+                } else {
+                    alloc::format!("Opening {}...", art::program_name(index))
+                });
             }
             None => self.show_toast(String::from("Too many tasks running")),
         }
@@ -2007,10 +2018,13 @@ impl Desktop {
         self.open_window(AppKind::Files, &title, App::Files(f), files::PIXEL_WIDTH, files::PIXEL_HEIGHT);
     }
 
-    // เปิดไฟล์ด้วยแอปที่เหมาะ: หน้าเว็บ → NetSurf, ที่เหลือ → Text Editor
+    // เปิดไฟล์ด้วยแอปที่เหมาะ: หน้าเว็บ → Brave/Chromium ถ้าลงไว้ (มี WebGL) ไม่มีก็ NetSurf, ที่เหลือ → Text Editor
     fn open_path(&mut self, path: &str) {
         if path.ends_with(".html") || path.ends_with(".htm") {
-            self.open_browser(Some(file_url(path)));
+            match crate::linux_apps::browser().filter(|_| crate::fs::is_shared(path)) {
+                Some(index) => self.launch_linux_with(index, &page_url(path)),
+                None => self.open_browser(Some(file_url(path))),
+            }
         } else if crate::image::is_image_name(path) {
             let v = Viewer::open(path);
             let title = v.title();
@@ -4382,6 +4396,14 @@ impl Desktop {
         } else {
             self.mark(area);
         }
+        self.serve_request(request, request_cred);
+        self.files_action(action);
+        self.task_action(task_action);
+        self.run_in_terminal(run);
+    }
+
+    // สิ่งที่คำสั่งใน Terminal ขอให้ desktop ทำ
+    fn serve_request(&mut self, request: Option<Request>, request_cred: crate::users::Cred) {
         match request {
             Some(Request::Edit(name)) => {
                 let _as = crate::tasks::AsUser::new(request_cred); // Editor จำไว้ว่าเปิดในนามใคร
@@ -4398,9 +4420,23 @@ impl Desktop {
             Some(Request::Files(dir)) => self.open_files(&dir),
             None => {}
         }
-        self.files_action(action);
-        self.task_action(task_action);
-        self.run_in_terminal(run);
+    }
+
+    // คำสั่งท้ายบรรทัดแบบ "โหลดไฟล์; files ." เริ่มตอนคำสั่งก่อนหน้าจบ ไม่ใช่ตอนกดแป้น จึงต้องมาดูเองด้วย
+    fn sync_terminals(&mut self) {
+        for slot in 0..self.windows.len() {
+            let Some(Some(Window { app: App::Terminal(t), .. })) = self.windows.get_mut(slot) else { continue };
+            let (request, cred, close) = (t.request.take(), t.request_cred, t.wants_close);
+            if core::mem::take(&mut t.files_changed) {
+                self.mark(self.work());
+            }
+            if close {
+                self.close(slot);
+            }
+            if request.is_some() {
+                self.serve_request(request, cred);
+            }
+        }
     }
 
     // รันไฟล์จาก Text Editor: (ไฟล์, คำสั่ง) ใช้ Terminal ที่ว่างอยู่ก่อน ไม่มีค่อยเปิดใหม่
@@ -4607,11 +4643,15 @@ impl Desktop {
             crate::blur::forget();
         }
         self.reap_apps();
+        if self.login.is_none() {
+            self.sync_terminals();
+        }
         if self.login.is_some() && crate::pic::ticks() >= self.sync_due {
             // อ่านชื่อกับไอคอนของโปรแกรม Linux รอไว้ตั้งแต่หน้าล็อกอิน: เข้ามาแล้ว Dock ครบเลย ไม่ใช่โผล่ทีหลัง
             self.sync_due = crate::pic::ticks() + 100;
             crate::linux_apps::refresh();
         }
+        crate::linux_apps::look_again();
         if crate::linux_apps::version() != self.linux_version {
             self.linux_version = crate::linux_apps::version();
             self.linux_apps = crate::linux_apps::list();
@@ -7653,6 +7693,19 @@ fn push_wheel(u: &UserWin, x: i32, y: i32, lines: i32) {
 }
 
 // path ในเครื่อง → ที่อยู่แบบ file:// (ตัวที่มีความหมายใน URL ต้องเข้ารหัส)
+// ที่อยู่ของไฟล์สำหรับใส่ในคำสั่งของ bash: ชื่อไฟล์มาจากใครก็ได้ ตัวที่ไม่ใช่ตัวอักษร ตัวเลข หรือ / . _ - กลายเป็น %XX ทั้งหมด
+fn page_url(path: &str) -> String {
+    let mut out = String::from("file:///");
+    for b in path.trim_start_matches('/').bytes() {
+        if b.is_ascii_alphanumeric() || b"/._-".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&alloc::format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
 fn file_url(path: &str) -> String {
     let path = path.replace('%', "%25").replace('#', "%23").replace('?', "%3F").replace(' ', "%20");
     alloc::format!("file:///{}", path)
