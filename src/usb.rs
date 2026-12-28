@@ -80,11 +80,12 @@ pub fn delay_us(us: u32) {
 static BOOT_US: AtomicU64 = AtomicU64::new(0);
 
 // นาฬิกาที่เดินทั้งก่อนและหลัง timer เริ่ม หน่วยเดียวกับ pic::ticks (1/100 วินาที)
-fn now() -> u64 {
+// นับทีละ 10 ms เดินตั้งแต่ก่อน timer เริ่ม
+pub fn now() -> u64 {
     crate::pic::ticks() + BOOT_US.load(Ordering::Relaxed) / 10_000
 }
 
-fn booting() -> bool {
+pub fn booting() -> bool {
     crate::pic::ticks() == 0
 }
 
@@ -308,6 +309,8 @@ pub struct Xhci {
     ports: Vec<Port>,
     step: &'static str, // กำลังทำขั้นไหนของการเปิดอุปกรณ์ และตัวควบคุมตอบอะไรครั้งล่าสุด (0 = ไม่ตอบ): ไว้บอกเมื่อทำไม่สำเร็จ
     code: u32,
+    refused: bool,         // คำสั่งไดรฟ์ล่าสุดไปถึงกันดี แต่ไดรฟ์ตอบว่าทำไม่ได้
+    slow: bool,            // กำลังอ่าน/เขียนเนื้อไฟล์: รอไดรฟ์นานกว่าปกติ
     missing: u32,          // คำสั่งไดรฟ์ล่าสุด: ข้อมูลมาขาดไปกี่ไบต์
     other_size: Vec<bool>, // ไดรฟ์ที่รูนี้บอกขนาด sector ผิด ให้ใช้อีกขนาด
     was_reset: bool, // รูที่กำลังเปิดเพิ่งถูกรีเซ็ต
@@ -493,6 +496,8 @@ impl Xhci {
             ports: alloc::vec![Port::default(); max_ports + 1],
             step: "",
             code: 0,
+            refused: false,
+            slow: false,
             missing: 0,
             other_size: alloc::vec![false; max_ports + 1],
             was_reset: false,
@@ -1293,12 +1298,17 @@ impl Xhci {
 
     // ส่งคำสั่ง SCSI หนึ่งคำสั่ง ข้อมูลอยู่ใน buffer ของอุปกรณ์ (length ไบต์) write = ส่งออกไปที่ไดรฟ์
     fn scsi(&mut self, device: &mut Device, command: &[u8], length: usize, write: bool) -> Option<()> {
-        (self.scsi_status(device, command, length, write)? == 0).then_some(())
+        self.refused = false;
+        let status = self.scsi_status(device, command, length, write)?;
+        self.refused = status != 0;
+        (status == 0).then_some(())
     }
 
     // แบบบอกสถานะที่ไดรฟ์ตอบ (0 = สำเร็จ, 1 = ทำไม่ได้ ถามเหตุผลได้) None = ส่งไม่ถึงกัน
     fn scsi_status(&mut self, device: &mut Device, command: &[u8], length: usize, write: bool) -> Option<u8> {
         let slot = device.slot;
+        // ไดรฟ์ราคาถูกหยุดจัดของในชิปได้หลายวินาทีกลางการเขียน (Linux รอ 30) รอไม่พอ = ตัดไดรฟ์ดี ๆ ทิ้ง
+        let (short, long) = if self.slow { (15_000, 15_000) } else { (2000, 5000) };
         let Kind::Storage { in_dci, out_dci, out_ring, tag, .. } = &mut device.kind else { return None };
         let (in_dci, out_dci) = (*in_dci, *out_dci);
         *tag = tag.wrapping_add(1);
@@ -1315,7 +1325,7 @@ impl Xhci {
         let address = envelope.0.as_ptr() as u64;
         out_ring.push([address as u32, (address >> 32) as u32, 31, (1 << 10) | (1 << 5)]);
         self.ring_doorbell(slot, out_dci);
-        let (code, _) = self.wait_transfer(slot, out_dci, 2000)?;
+        let (code, _) = self.wait_transfer(slot, out_dci, short)?;
         if code != 1 {
             return None;
         }
@@ -1325,7 +1335,7 @@ impl Xhci {
             let (ring, dci) = if write { (out_ring, out_dci) } else { (in_ring, in_dci) };
             ring.push([data as u32, (data >> 32) as u32, length as u32, (1 << 10) | (1 << 5) | (1 << 2)]);
             self.ring_doorbell(slot, dci);
-            let (code, missing) = self.wait_transfer(slot, dci, 5000)?;
+            let (code, missing) = self.wait_transfer(slot, dci, long)?;
             self.missing = missing;
             if code != 1 && code != 13 {
                 return None;
@@ -1336,7 +1346,7 @@ impl Xhci {
         envelope.0[..16].fill(0);
         in_ring.push([address as u32, (address >> 32) as u32, 13, (1 << 10) | (1 << 5) | (1 << 2)]);
         self.ring_doorbell(slot, in_dci);
-        let (code, _) = self.wait_transfer(slot, in_dci, 2000)?;
+        let (code, _) = self.wait_transfer(slot, in_dci, short)?;
         if (code != 1 && code != 13) || &envelope.0[0..4] != b"USBS" || envelope.0[12] > 1 {
             return None;
         }
@@ -1349,7 +1359,13 @@ impl Xhci {
         let mut device = self.devices.swap_remove(index);
         let unit = if let Kind::Storage { unit, .. } = device.kind { unit } else { 1 };
         let count = (data.len() / 512) as u64;
-        let result = if lba % unit == 0 && count % unit == 0 {
+        (self.slow, self.refused, self.code) = (true, false, 0);
+        if write && trouble("crawl") {
+            delay_ms(40);
+        }
+        let result = if trouble("fails") && lba + count > crate::usb_storage::REAL {
+            None
+        } else if lba % unit == 0 && count % unit == 0 {
             self.storage_whole(&mut device, unit, lba, data, write)
         } else {
             let first = lba / unit * unit;
@@ -1366,9 +1382,19 @@ impl Xhci {
                 }
             })
         };
+        self.slow = false;
         if result.is_none() {
-            serial_println!("usb: port {} drive {} failed at sector {} ({} sectors), answer {}", device.place, if write { "write" } else { "read" }, lba, count, self.code);
-            device.broken = true;
+            let answer = if self.refused { String::from("the drive refused") } else { alloc::format!("answer {}", self.code) };
+            serial_println!("usb: port {} drive {} failed at sector {} ({} sectors), {}", device.place, if write { "write" } else { "read" }, lba, count, answer);
+            if self.refused {
+                // คุยกันรู้เรื่องอยู่ แค่ที่ตรงนี้ใช้ไม่ได้: ถามเหตุผลทิ้งไว้ (ไม่ถาม = บางตัวค้างสถานะ) ไม่ต้องเริ่มคุยใหม่
+                let _ = self.scsi(&mut device, &[0x03, 0, 0, 0, 18, 0], 18, false);
+                if let Kind::Storage { buffer, .. } = &device.kind {
+                    serial_println!("usb: the drive says: sense {:x} {:x} {:x}", buffer.0[2] & 0xF, buffer.0[12], buffer.0[13]);
+                }
+            } else {
+                device.broken = true;
+            }
         }
         self.devices.push(device);
         result
@@ -1411,7 +1437,9 @@ impl Xhci {
         let index = self.devices.iter().position(|d| d.drive == drive && !d.broken)?;
         let mut device = self.devices.swap_remove(index);
         if let Kind::Storage { caches: true, .. } = device.kind {
+            self.slow = true;
             let done = self.scsi(&mut device, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, false).is_some();
+            self.slow = false;
             if let (false, Kind::Storage { caches, .. }) = (done, &mut device.kind) {
                 *caches = false;
             }
@@ -1600,8 +1628,9 @@ fn most_tries() -> u8 {
 // build ทดสอบ (env MYOS_USB_TROUBLE=1) แล้วเลือกปัญหาตอนเปิด QEMU: -fw_cfg name=opt/usb,string=KIND
 // KIND = slow (ทุกอย่างโผล่ช้า 1.5 วินาที), late (12 วินาที), never (ไม่โผล่เลยจนเข้า desktop),
 // big (ไดรฟ์ตอบความจุแบบเก่าว่าใหญ่เกิน พร้อมขนาด sector ผิด), liar (big และตอบแบบ (16) ไม่ได้),
+// fails (มีที่จริง 40 GB เขียน/อ่านเกินนั้นสายหลุด), wrap (เกินแล้ววนไปทับต้นไดรฟ์), lost (เกินแล้วหายเงียบ), crawl (เขียนช้าทุกครั้ง),
 // stuck (ไดรฟ์ไม่ตอบจนกว่ารูจะถูกรีเซ็ต), notready (ไดรฟ์บอกว่ายังไม่พร้อมอยู่ 9 วินาที)
-fn trouble(kind: &str) -> bool {
+pub fn trouble(kind: &str) -> bool {
     static CHOSEN: SpinLock<Option<Vec<u8>>> = SpinLock::new(None);
     option_env!("MYOS_USB_TROUBLE").is_some() && CHOSEN.lock().get_or_insert_with(|| fw_cfg(b"opt/usb")) == kind.as_bytes()
 }

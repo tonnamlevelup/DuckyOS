@@ -733,7 +733,14 @@ fn open_part(mut part: Part, own: bool, may_format: bool, place: &str) -> Option
         stretch(&mut part);
     }
     let sectors = usable(part.sectors);
-    match Volume::format(part, sectors, now(), new_uuid(), None) {
+    let mut made = Volume::format(part.clone(), sectors, now(), new_uuid(), None);
+    if let Err(e) = &made {
+        serial_println!("disk: {:?}, trying once more", e);
+        if revive(&part.disk) {
+            made = Volume::format(part, sectors, now(), new_uuid(), None);
+        }
+    }
+    match made {
         Ok(v) => {
             // ดิสก์ใหญ่: format สร้างแค่ส่วนต้นให้เปิดเครื่องได้เร็ว ที่เหลือ finish() ต่อให้เบื้องหลัง
             UNFINISHED.store(v.total_bytes() + (256 << 20) < sectors * SECTOR_SIZE as u64, Ordering::Relaxed);
@@ -752,6 +759,11 @@ static UNFINISHED: AtomicBool = AtomicBool::new(false);
 // งานเบื้องหลังหลังเปิดเครื่อง: ขยายระบบไฟล์ให้เต็มที่จองไว้ ทีละ 16 GB แล้วปล่อยดิสก์ให้คนอื่นใช้สลับกัน
 // ปิดเครื่องกลางทางได้: แต่ละก้าวเป็นระบบไฟล์ที่ครบแล้ว เปิดครั้งหน้าทำต่อ
 pub fn finish() -> String {
+    let news = grow_to_end();
+    SMALLER.lock().take().unwrap_or(news)
+}
+
+fn grow_to_end() -> String {
     const STEP: u64 = 16 << 30; // = 128 กลุ่ม พอดีหนึ่งหน้าของตารางกลุ่ม
     if !UNFINISHED.swap(false, Ordering::Relaxed) {
         return String::new();
@@ -781,6 +793,9 @@ pub fn finish() -> String {
     }
 }
 
+// ไดรฟ์ใช้ได้ไม่เท่าที่มันบอก: ข้อความให้ผู้ใช้เห็นหลังล็อกอิน (finish ส่งต่อ)
+static SMALLER: SpinLock<Option<String>> = SpinLock::new(None);
+
 fn stretch(part: &mut Part) {
     if last_partition(part, u64::MAX).is_none_or(|t| t.sectors <= part.sectors) {
         return;
@@ -788,17 +803,26 @@ fn stretch(part: &mut Part) {
     serial_println!("disk: is all of this drive real? {} GB, trying it out (once)", part.disk.sectors() >> 21);
     let real = match real_end(&part.disk, part.start + part.sectors, true) {
         Ok(real) => real,
-        Err(e) => return serial_println!("disk: {}", e.message()),
+        Err(e) => return serial_println!("disk: the drive stopped answering while it was checked: {}", e.message()),
     };
-    if real < part.disk.sectors() {
-        serial_println!("disk: only the first {} GB can be trusted, using those", real >> 21);
+    let (all, end) = (part.disk.sectors(), real.end);
+    if end < all {
+        serial_println!("disk: only the first {} GB can be trusted, using those", end >> 21);
+        *SMALLER.lock() = Some(if real.lies {
+            alloc::format!("This drive says it holds {} GB, but only {} GB of it work. DuckyOS uses those", all >> 21, (end >> 21).max(1))
+        } else {
+            alloc::format!("Using the first {} GB of the drive. Settings > Storage can add the rest", (end >> 21).max(1))
+        });
     } else {
         serial_println!("disk: every place tried is real");
     }
-    if let Some(table) = last_partition(part, real) {
+    if let Some(table) = last_partition(part, end) {
         match table.write(&part.disk) {
             Ok(()) => part.sectors = table.sectors,
-            Err(e) => serial_println!("disk: {}", e.message()),
+            Err(e) => {
+                serial_println!("disk: partition table: {}", e.message());
+                let _ = only_here(&part.disk, e); // ใช้พาร์ทิชันเล็กเดิมต่อ
+            }
         }
     }
 }
@@ -884,7 +908,7 @@ pub fn grow() -> Result<u64, &'static str> {
     let mut guard = VOLUME.lock();
     let v = guard.as_mut().ok_or("no disk")?;
     if v.dev.start != 0 {
-        let real = real_end(&v.dev.disk, v.dev.start + v.dev.sectors, false).map_err(|_| "could not check the rest of the drive")?;
+        let real = real_end(&v.dev.disk, v.dev.start + v.dev.sectors, false).map_err(|_| "could not check the rest of the drive")?.end;
         let table = last_partition(&v.dev, real).filter(|t| t.sectors > v.dev.sectors);
         if table.is_none() && real < v.dev.disk.sectors() {
             REACH.store(v.dev.sectors, Ordering::Relaxed); // เลิกเสนอให้ขยาย
@@ -944,7 +968,8 @@ fn last_partition(part: &Part, real: u64) -> Option<Table> {
     const EFI: [u8; 16] = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B];
     let disk = &part.disk;
     let unit = disk.unit();
-    let end = disk.sectors() / unit - 1; // จากตรงนี้จนจบฟังก์ชันนับเป็น sector จริงของดิสก์
+    // ตารางสำรองอยู่ท้ายส่วนที่ใช้ได้จริง ไม่ใช่ท้ายที่ไดรฟ์อ้าง (เขียนตรงนั้นไม่ลง)
+    let end = (disk.sectors().min(real) / unit).checked_sub(1)?; // จากตรงนี้จนจบฟังก์ชันนับเป็น sector จริงของดิสก์
     let list = 32 / unit; // ตารางพาร์ทิชันยาว 16 KB
     let (mut mbr, mut first, mut entries) = (alloc::vec![0u8; 512], alloc::vec![0u8; 512], alloc::vec![0u8; 128 * 128]);
     disk.read_sectors(0, &mut mbr).ok()?;
@@ -965,7 +990,7 @@ fn last_partition(part: &Part, real: u64) -> Option<Table> {
         }
     }
     let at = ours? * 128;
-    let last = end.min((real / unit).checked_sub(1)?).checked_sub(list + 1 + 2048 / unit)?; // ตารางสำรองอยู่ท้ายดิสก์ เว้นไว้อีก 1 MB
+    let last = end.checked_sub(list + 1 + 2048 / unit)?; // เว้นไว้อีก 1 MB
     if last <= u64_at(&entries, at + 40) {
         return None;
     }
@@ -1006,13 +1031,55 @@ impl Table {
 
 const PROBE: usize = 1 << 20; // จุดละ 1 MB
 
-// ใช้ได้จริงถึง sector ไหน (from = จบส่วนที่ใช้อยู่แล้ว, fresh = ยังไม่มีไฟล์ของใครบนไดรฟ์) Err = ไดรฟ์อ่าน/เขียนไม่ได้
-fn real_end(disk: &Disk, from: u64, fresh: bool) -> Result<u64, DiskError> {
+// ไดรฟ์ที่เพิ่งพลาดกลับมาคุยได้ไหม: สายที่หลุดต้องรีเซ็ตรูก่อน (ตอนบูตทำเอง หลังบูตงาน usb ทำให้)
+fn revive(disk: &Disk) -> bool {
+    let (start, mut block) = (crate::usb::now(), [0u8; 4096]);
+    loop {
+        if disk.read_sectors(0, &mut block).is_ok() {
+            return true;
+        }
+        if crate::usb::now() - start > 1500 {
+            return false;
+        }
+        if crate::usb::booting() {
+            if crate::usb::look_again().is_none() {
+                return false;
+            }
+        } else {
+            crate::tasks::sleep(20);
+        }
+    }
+}
+
+// พลาดที่จุดนี้: Ok = ไดรฟ์ยังอยู่ แค่ที่ตรงนั้นใช้ไม่ได้, Err = ไดรฟ์ไม่กลับมาแล้ว
+fn only_here(disk: &Disk, e: DiskError) -> Result<(), DiskError> {
+    if revive(disk) { Ok(()) } else { Err(e) }
+}
+
+struct Real {
+    end: u64,   // ใช้ได้ถึง sector นี้
+    lies: bool, // true = ไดรฟ์ไม่มีที่เท่าที่บอก (false แต่ end น้อยกว่า = หยุดตรวจก่อนครบ)
+}
+
+// ขั้นตรวจนานเป็นนาทีได้ จอต้องบอกว่าถึงไหน
+fn checking(done: u64, all: u64) {
+    let percent = (done * 100 / all.max(1)).min(100) as usize;
+    crate::bootlog::step(750 + percent * 3 / 2, &alloc::format!("Checking the drive: {}% (first start only, any key = stop here)", percent));
+}
+
+fn key_hit() -> bool {
+    crate::usb::booting() && (core::iter::from_fn(crate::ps2::poll).any(|d| matches!(d, crate::ps2::Data::Keyboard(code) if code < 0x80)) | crate::usb::key_pressed())
+}
+
+// ใช้ได้จริงถึง sector ไหน (from = จบส่วนที่ใช้อยู่แล้ว, fresh = ยังไม่มีไฟล์ของใครบนไดรฟ์) Err = ไดรฟ์ไม่ตอบแล้ว
+// จุดที่เขียนไม่ลง = ไม่มีที่ตรงนั้น ไม่ใช่ไดรฟ์เสีย (เคยเลิกใช้ทั้งไดรฟ์ ไฟล์จึงอยู่แค่ใน RAM: Dell 2026-12-28)
+fn real_end(disk: &Disk, from: u64, fresh: bool) -> Result<Real, DiskError> {
     let step = (PROBE / SECTOR_SIZE) as u64;
     let from = from.div_ceil(step) * step;
-    let claimed = disk.sectors() / step * step;
-    if claimed < from + 2 * step {
-        return Ok(disk.sectors());
+    let whole = Real { end: disk.sectors(), lies: false };
+    let all = disk.sectors() / step * step;
+    if all < from + 2 * step {
+        return Ok(whole);
     }
     // ช่วง [from, end) เก็บของได้จริงทั้งหมดไหม: ลองห่างขึ้นทีละเท่าตัว (ของปลอมส่วนใหญ่มีจริง 8-128 GB)
     // กระจายเท่า ๆ กันอีกส่วนหนึ่ง และจุดสุดท้ายของช่วงเสมอ
@@ -1028,20 +1095,27 @@ fn real_end(disk: &Disk, from: u64, fresh: bool) -> Result<u64, DiskError> {
         points.iter_mut().for_each(|p| *p = *p / step * step);
         points.sort_unstable();
         points.dedup();
-        probe(disk, &points)
+        probe(disk, &points, !fresh)
     };
-    let wraps = if fresh { wraps_at(disk, from)? } else { None };
-    if wraps.is_none() && holds(claimed, 24)? {
-        return Ok(disk.sectors());
+    let (wraps, reached, stopped) = if fresh { wraps_at(disk, from)? } else { (None, all, false) };
+    let claimed = all.min(reached / step * step);
+    if claimed < from + 2 * step {
+        return Ok(Real { end: from, lies: !stopped });
     }
-    serial_println!("disk: THE DRIVE LIES: it does not have the {} GB it says", claimed >> 21);
+    if fresh {
+        checking(95, 100);
+    }
+    if wraps.is_none() && holds(claimed, 24)? {
+        return Ok(if claimed == all { whole } else { Real { end: claimed, lies: !stopped } });
+    }
+    serial_println!("disk: THE DRIVE LIES: it does not have the {} GB it says", all >> 21);
     // ไดรฟ์ที่เขียนวน จุดไกลไปทับจุดใกล้ จึงดูจาก "จุดแรกที่ผิด" ไม่ได้: หาช่วงยาวสุดที่ทั้งช่วงเก็บของได้ (แบ่งครึ่ง)
     let (mut good, mut bad) = (from, claimed.min(wraps.map_or(claimed, |w| w / step * step)));
     if bad <= from + step {
-        return Ok(from);
+        return Ok(Real { end: from, lies: true });
     }
     if wraps.is_some() && holds(bad, 8)? {
-        return Ok(bad);
+        return Ok(Real { end: bad, lies: true });
     }
     while bad - good > (1 << 21).max((good - from) / 32) {
         let middle = (good + (bad - good) / 2) / step * step;
@@ -1050,19 +1124,21 @@ fn real_end(disk: &Disk, from: u64, fresh: bool) -> Result<u64, DiskError> {
         }
         if holds(middle, 8)? { good = middle } else { bad = middle }
     }
-    Ok(good)
+    Ok(Real { end: good, lies: true })
 }
 
 // ไดรฟ์ที่เขียนเกินแล้ววนกลับมาต้น: ที่จริงมีเท่าไร (None = ไม่วน) ใช้เฉพาะไดรฟ์ที่ตั้งแต่ from ไปยังไม่มีของใคร
+// คืน (ขนาดที่วน, ตรวจแล้วถึง sector ไหน, true = หยุดเพราะหมดเวลาหรือมีคนกดแป้น)
 // ปักหมุดทุก 2 MB ใน 16 GB แรก แล้วเขียนก้อนละ 2 MB ทุก ๆ 16 GB ไปจนสุดไดรฟ์ ทุก block จดที่อยู่ของตัวเองไว้
 // วนที่ขนาดไหนก็ตาม ต้องมีก้อนหนึ่งไปทับหมุดเสมอ หมุดนั้นบอกที่อยู่ของก้อนที่มาทับ ต่างกันเท่าไร = ขนาดจริง (หรือหลายเท่าของมัน)
-fn wraps_at(disk: &Disk, from: u64) -> Result<Option<u64>, DiskError> {
+// ไดรฟ์ช้า: ปักได้แค่ไหนใน 40 วินาที ก็เดินทีละเท่านั้น และหยุดที่ 2 นาที (เขียนจากใกล้ไปไกล หยุดตรงไหนก็รู้ว่าก่อนหน้านั้นไม่วน)
+fn wraps_at(disk: &Disk, from: u64) -> Result<(Option<u64>, u64, bool), DiskError> {
     const SPAN: u64 = 16 << 21;
     const GAP: u64 = 4096; // 2 MB
     let from = from.div_ceil(GAP) * GAP;
-    let end = disk.sectors() / GAP * GAP;
+    let mut end = disk.sectors() / GAP * GAP;
     if from > 256 << 11 || end < from + SPAN {
-        return Ok(None);
+        return Ok((None, disk.sectors(), false));
     }
     let mut seed = [0u8; 8];
     crate::random::fill(&mut seed);
@@ -1073,21 +1149,60 @@ fn wraps_at(disk: &Disk, from: u64) -> Result<Option<u64>, DiskError> {
     let mut start = alloc::vec![0u8; from as usize * SECTOR_SIZE]; // พาร์ทิชันบูตกับของเรา: ก้อนที่วนมาอาจทับ
     disk.read_sectors(0, &mut start)?;
     let mut small = alloc::vec![0u8; 4096];
+    let began = seconds(); // usb::now ก่อน timer เริ่มนับแค่เวลาที่รออุปกรณ์
+    let spent = || (seconds() + 86400 - began) % 86400;
+    let (mut span, mut stopped) = (SPAN, false);
+    while crate::ps2::poll().is_some() {} // แป้นที่กดไว้ก่อนหน้านี้ไม่นับ
+    crate::usb::key_pressed();
     for at in (from..from + SPAN).step_by(GAP as usize) {
+        if (at - from) % (GAP * 128) == 0 && at > from {
+            checking((at - from) * 40, SPAN * 100);
+            stopped = key_hit();
+            if stopped || spent() > 40 {
+                span = at - from;
+                break;
+            }
+        }
         sign(at, &mut small);
-        disk.write_sectors(at, &small)?;
+        if let Err(e) = disk.write_sectors(at, &small) {
+            only_here(disk, e)?;
+            (span, end) = (at - from, at);
+            break;
+        }
+    }
+    if stopped {
+        end = from + span;
     }
     let mut large = alloc::vec![0u8; GAP as usize * SECTOR_SIZE];
-    for at in (from + SPAN..end).step_by(SPAN as usize) {
+    let strides = if span == 0 { 0 } else { (end - from) / span };
+    for (n, at) in (1..strides).map(|n| (n, from + n * span)) {
+        if n % 4 == 1 {
+            checking(40 + 50 * n / strides, 100);
+            if key_hit() || spent() > 120 {
+                (stopped, end) = (true, (at - span).max(from + span)); // การวนที่ใหญ่กว่านี้ยังไม่มีก้อนไหนไปพิสูจน์
+                break;
+            }
+        }
         for (i, block) in large.chunks_mut(4096).enumerate() {
             sign(at + i as u64 * 8, block);
         }
-        disk.write_sectors(at, &large)?;
+        if let Err(e) = disk.write_sectors(at, &large) {
+            only_here(disk, e)?;
+            end = at;
+            break;
+        }
     }
     disk.flush()?;
     let mut size = 0u64;
-    for at in (from..from + SPAN).step_by(GAP as usize) {
-        disk.read_sectors(at, &mut small)?;
+    for at in (from..from + span).step_by(GAP as usize) {
+        if (at - from) % (GAP * 512) == 0 {
+            checking(90, 100);
+        }
+        if let Err(e) = disk.read_sectors(at, &mut small) {
+            only_here(disk, e)?;
+            end = end.min(at);
+            break;
+        }
         let who = u64_at(&small, 0);
         if small[8..16] == seed && who > at {
             // หารร่วมมาก: หมุดหนึ่งอาจถูกทับหลายรอบ
@@ -1098,13 +1213,22 @@ fn wraps_at(disk: &Disk, from: u64) -> Result<Option<u64>, DiskError> {
             size = a;
         }
     }
-    disk.write_sectors(0, &start)?;
-    disk.flush()?;
-    Ok(Some(size).filter(|&s| s > 0))
+    put_back(disk, &start)?;
+    serial_println!("disk: looked at {} GB in {} s{}", end >> 21, spent(), if stopped { ", stopped there" } else { "" });
+    Ok((Some(size).filter(|&s| s > 0), if end == disk.sectors() / GAP * GAP { disk.sectors() } else { end }, stopped))
 }
 
-// ทุกจุดอ่านกลับมาตรงไหม และต้นไดรฟ์ไม่ถูกทับ
-fn probe(disk: &Disk, points: &[u64]) -> Result<bool, DiskError> {
+// ต้นไดรฟ์ (ตารางพาร์ทิชันกับตัวบูต) ต้องกลับมาเหมือนเดิมเสมอ
+fn put_back(disk: &Disk, start: &[u8]) -> Result<(), DiskError> {
+    if let Err(e) = disk.write_sectors(0, start) {
+        only_here(disk, e)?;
+        disk.write_sectors(0, start)?;
+    }
+    disk.flush()
+}
+
+// ทุกจุดอ่านกลับมาตรงไหม และต้นไดรฟ์ไม่ถูกทับ careful = มีไฟล์อยู่แล้ว: อ่านของเดิมตรงไหนไม่ได้ก็ไม่เขียนอะไรเลย
+fn probe(disk: &Disk, points: &[u64], careful: bool) -> Result<bool, DiskError> {
     let mut seed = [0u8; 8];
     crate::random::fill(&mut seed);
     let seed = u64::from_le_bytes(seed);
@@ -1123,25 +1247,36 @@ fn probe(disk: &Disk, points: &[u64]) -> Result<bool, DiskError> {
     for &p in points {
         let mut old = alloc::vec![0u8; PROBE];
         // อ่านไม่ได้ = ที่ตรงนั้นใช้ไม่ได้อยู่แล้ว
-        if disk.read_sectors(p, &mut old).is_err() {
+        if let Err(e) = disk.read_sectors(p, &mut old) {
+            only_here(disk, e)?;
+            if careful {
+                return Ok(false);
+            }
             old.clear();
         }
         before.push(old);
     }
     let mut piece = alloc::vec![0u8; PROBE];
-    let mut result = Ok(());
+    let (mut right, mut wrote) = (true, 0);
+    let mut lost = Ok(()); // ไดรฟ์หายไปกลางทาง: ยังต้องพยายามคืนของเดิมก่อนออก
     for &p in points {
         paint(p, &mut piece);
-        result = result.and(disk.write_sectors(p, &piece));
+        wrote += 1;
+        if let Err(e) = disk.write_sectors(p, &piece) {
+            right = false;
+            lost = only_here(disk, e);
+            break;
+        }
     }
-    result = result.and(disk.flush());
-    let mut right = true;
+    let _ = disk.flush();
     let mut back = alloc::vec![0u8; PROBE];
-    if result.is_ok() {
+    if right {
         for &p in points {
             paint(p, &mut piece);
-            if disk.read_sectors(p, &mut back).is_err() || back != piece {
+            let read = disk.read_sectors(p, &mut back);
+            if read.is_err() || back != piece {
                 right = false;
+                lost = read.or_else(|e| only_here(disk, e));
                 break;
             }
         }
@@ -1149,14 +1284,16 @@ fn probe(disk: &Disk, points: &[u64]) -> Result<bool, DiskError> {
         let mut now = alloc::vec![0u8; head.len()];
         right &= disk.read_sectors(0, &mut now).is_ok() && now == head;
     }
-    for (&p, old) in points.iter().zip(&before).rev() {
-        if !old.is_empty() {
-            let _ = disk.write_sectors(p, old);
+    for (&p, old) in points.iter().zip(&before).take(wrote).rev() {
+        if !old.is_empty() && lost.is_ok() {
+            if let Err(e) = disk.write_sectors(p, old) {
+                lost = only_here(disk, e);
+            }
         }
     }
-    disk.write_sectors(0, &head)?;
-    disk.flush()?;
-    result.map(|_| right)
+    lost?;
+    put_back(disk, &head)?;
+    Ok(right)
 }
 
 // ---------- เข้ารหัสทั้งดิสก์ ----------

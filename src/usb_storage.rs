@@ -40,14 +40,16 @@ impl UsbDisk {
     }
 }
 
-// ไว้ทดสอบ storage::real_end: build ด้วย env MYOS_FAKE_DRIVE=wrap หรือ lost = ไดรฟ์ USB มีที่จริงแค่ 40 GB
-// wrap = เขียนเกินแล้ววนไปทับต้นไดรฟ์, lost = หายเงียบ ๆ (None)
+// ไว้ทดสอบ storage::real_end: ไดรฟ์ที่บอกความจุเกินจริง ของจริงมีแค่นี้ (เลือกแบบด้วย usb::trouble)
+pub const REAL: u64 = 40 << 21;
+
 fn pretend(lba: u64) -> Option<u64> {
-    const REAL: u64 = 40 << 21;
-    match option_env!("MYOS_FAKE_DRIVE") {
-        Some("wrap") => Some(lba % REAL),
-        Some(_) if lba >= REAL => None,
-        _ => Some(lba),
+    if crate::usb::trouble("wrap") {
+        Some(lba % REAL)
+    } else if crate::usb::trouble("lost") && lba >= REAL {
+        None
+    } else {
+        Some(lba)
     }
 }
 
