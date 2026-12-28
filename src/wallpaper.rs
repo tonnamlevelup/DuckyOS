@@ -25,14 +25,31 @@ pub struct Wallpaper {
 }
 
 // ตัวแรก = ค่าเริ่มต้น เป็นภาพ (art.rs) สีที่ให้ไว้ใช้ระหว่างรอถอดภาพ
-pub const WALLPAPERS: [Wallpaper; 6] = [
+pub const WALLPAPERS: [Wallpaper; 7] = [
     Wallpaper { name: "lake", top: Rgb(58, 92, 158), bottom: Rgb(46, 74, 122), stars: false },
     Wallpaper { name: "ocean", top: Rgb(28, 42, 74), bottom: Rgb(70, 110, 160), stars: false },
     Wallpaper { name: "sunset", top: Rgb(60, 30, 90), bottom: Rgb(235, 130, 80), stars: false },
     Wallpaper { name: "forest", top: Rgb(16, 40, 30), bottom: Rgb(70, 130, 80), stars: false },
     Wallpaper { name: "night", top: Rgb(4, 6, 18), bottom: Rgb(24, 32, 70), stars: true },
     Wallpaper { name: "graphite", top: Rgb(40, 40, 46), bottom: Rgb(90, 90, 100), stars: false },
+    Wallpaper { name: "ducky", top: Rgb(255, 227, 173), bottom: Rgb(255, 170, 84), stars: false }, // เป็นภาพเหมือนกัน
 ];
+const DUCKY: usize = 6;
+
+// พื้นหลังเริ่มต้นของหน้าตาที่ใช้อยู่
+pub fn usual() -> usize {
+    if crate::theme::duck() { DUCKY } else { 0 }
+}
+
+// พื้นหลังสีอ่อน (ตัวหนังสือบนนั้นต้องเข้ม)
+pub fn is_bright(index: usize) -> bool {
+    index == DUCKY
+}
+
+// แต่ละหน้าตาจำพื้นหลังของตัวเอง
+fn key() -> &'static str {
+    if crate::theme::duck() { "ducky=" } else { "wallpaper=" }
+}
 
 pub const CUSTOM: usize = WALLPAPERS.len(); // ลำดับของ "รูปของผู้ใช้เอง" (ต่อจากภาพที่มากับ OS)
 const SETTINGS_FILE: &str = "settings.cfg";
@@ -43,23 +60,29 @@ pub fn find(name: &str) -> Option<usize> {
     if name == "custom" { Some(CUSTOM) } else { WALLPAPERS.iter().position(|w| w.name == name) }
 }
 
-// อ่านค่าที่บันทึกไว้ ("wallpaper=night") ไม่มีไฟล์หรืออ่านไม่ออกใช้ตัวแรก
+// อ่านค่าที่บันทึกไว้ ("wallpaper=night") ไม่มีไฟล์หรืออ่านไม่ออกใช้ภาพของหน้าตานั้น
 pub fn load() -> usize {
     let path = crate::fs::join(&crate::users::home(), SETTINGS_FILE); // แต่ละคนมีพื้นหลังของตัวเอง
     let fs = FS.lock();
-    let Ok(data) = fs.read(&path) else { return 0 };
+    let Ok(data) = fs.read(&path) else { return usual() };
     let text = core::str::from_utf8(&data).unwrap_or("");
     WHOLE.store(text.lines().any(|line| line == "fit=whole"), Ordering::Relaxed);
     text.lines()
-        .filter_map(|line| line.strip_prefix("wallpaper=")) // strip_prefix = ตัดคำนำหน้าออก ถ้าไม่ได้ขึ้นต้นแบบนั้นได้ None
+        .filter_map(|line| line.strip_prefix(key())) // strip_prefix = ตัดคำนำหน้าออก ถ้าไม่ได้ขึ้นต้นแบบนั้นได้ None
         .find_map(|name| find(name.trim()))
-        .unwrap_or(0)
+        .unwrap_or(usual())
 }
 
 pub fn save(index: usize) {
     let name = WALLPAPERS.get(index).map_or("custom", |w| w.name);
-    let text = format!("wallpaper={}\nfit={}\n", name, if whole() { "whole" } else { "fill" });
     let path = crate::fs::join(&crate::users::home(), SETTINGS_FILE);
+    let mut text = format!("{}{}\nfit={}\n", key(), name, if whole() { "whole" } else { "fill" });
+    // บรรทัดของอีกหน้าตาหนึ่งต้องอยู่ต่อ
+    let old = FS.lock().read(&path).map(|d| d.to_vec()).unwrap_or_default();
+    for line in core::str::from_utf8(&old).unwrap_or("").lines().filter(|l| !l.starts_with(key()) && !l.starts_with("fit=")) {
+        text.push_str(line);
+        text.push('\n');
+    }
     let _ = FS.lock().write(&path, text.as_bytes(), false);
 }
 
@@ -248,7 +271,7 @@ pub fn preview(c: &mut Canvas, index: usize, r: Rect) {
         return;
     }
     let w = &WALLPAPERS[index % WALLPAPERS.len()];
-    if index == 0 && crate::art::draw_lake(c, r) {
+    if index == 0 && crate::art::draw_lake(c, r) || index == DUCKY && crate::art::draw_ducky(c, r) {
         return;
     }
     c.fill_gradient(r, w.top, w.bottom);
@@ -269,11 +292,11 @@ pub fn draw(c: &mut Canvas, index: usize, area: Rect) {
         if let Some(i) = image {
             return c.draw_image(area, i.width, i.height, &i.pixels);
         }
-        return draw(c, 0, area); // ยังเตรียมไม่เสร็จ
+        return draw(c, usual(), area); // ยังเตรียมไม่เสร็จ
     }
     let w = &WALLPAPERS[index % WALLPAPERS.len()];
     let (width, height) = (area.w, area.h);
-    if area.intersect(c.clip()).is_empty() || index == 0 && crate::art::draw_lake(c, area) {
+    if area.intersect(c.clip()).is_empty() || index == 0 && crate::art::draw_lake(c, area) || index == DUCKY && crate::art::draw_ducky(c, area) {
         return;
     }
     c.fill_gradient(area, w.top, w.bottom);

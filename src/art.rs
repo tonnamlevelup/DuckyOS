@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 const SIZES: [usize; 5] = [18, 28, 44, 56, 88]; // ตัวสุดท้ายเป็นต้นแบบของไอคอนที่กำลังขยายใน Dock
 const EACH: usize = (18 * 18 + 28 * 28 + 44 * 44 + 56 * 56 + 88 * 88) * 4;
-const COUNT: usize = Icon::Battery as usize + 1; // Battery = ตัวสุดท้ายใน enum
+const COUNT: usize = Icon::LineLock as usize + 1; // LineLock = ตัวสุดท้ายใน enum
 const FIRST: u32 = 0xE800; // ไอคอนภาพแทนด้วยตัวอักษรช่วงนี้ (ช่วง "ใช้ส่วนตัว" ของ Unicode) ส่งผ่าน (Rgb, char) เดิมได้เลย
 
 // ลำดับต้องตรงกับ tools/art/icons.html
@@ -30,6 +30,10 @@ pub enum Icon {
     // โลโก้ของ DuckyOS: บนแผ่นดำ, ตัวเปล่าสีขาว (พื้นมืด), ตัวเปล่าสีเข้ม (พื้นสว่าง)
     Logo, Duck, DuckInk,
     Wifi, Battery,
+    // ไอคอนเส้นของหน้าตา Ducky: ใช้แค่รูปร่าง สีบอกตอนวาด (draw_tinted)
+    LineWifi, LineNetwork, LineBluetooth, LineSound, LineDisplay, LineBattery, LinePalette, LineKeyboard, LineDisk, LineUser,
+    LineInfo, LineHome, LineDoc, LineDown, LinePicture, LineTrash, LineChip, LineRam, LineLaptop,
+    LineMusic, LineVideo, LineFolder, LineUsb, LineClock, LineLock,
 }
 
 impl Icon {
@@ -53,6 +57,40 @@ pub fn init() {
         Ok(data) if data.len() == COUNT * EACH => ICONS.store(Box::leak(data.into_boxed_slice()).as_mut_ptr(), Ordering::Release),
         _ => serial_println!("art: icons.bin does not match art.rs"),
     }
+    let file: &[u8] = include_bytes!("art/clock.bin");
+    let size = u32::from_le_bytes([file[0], file[1], file[2], file[3]]) as usize;
+    if let Ok(digits) = crate::image::inflate_zlib(&file[4..], size) {
+        *DIGITS.lock() = digits.leak();
+    }
+}
+
+// ตัวเลขใหญ่ของนาฬิกาหน้าล็อก: 0-9 แล้ว : แต่ละตัว = กว้าง สูง (u16) แล้วจุดละ 4 บิต
+static DIGITS: SpinLock<&'static [u8]> = SpinLock::new(&[]);
+pub const DIGIT_H: i32 = 100;
+
+fn digit(letter: char) -> Option<(i32, &'static [u8])> {
+    let which = if letter == ':' { 10 } else { letter.to_digit(10)? };
+    let mut rest: &'static [u8] = *DIGITS.lock();
+    for i in 0..11 {
+        let head = rest.get(..4)?;
+        let (w, h) = (u16::from_le_bytes([head[0], head[1]]) as usize, u16::from_le_bytes([head[2], head[3]]) as usize);
+        let size = (w * h).div_ceil(2);
+        if i == which {
+            return Some((w as i32, rest.get(4..4 + size)?));
+        }
+        rest = rest.get(4 + size..)?;
+    }
+    None
+}
+
+// เขียน "14:05" ตัวใหญ่ให้กลางอยู่ที่ x = middle
+pub fn draw_clock(c: &mut Canvas, middle: i32, y: i32, text: &str, color: Rgb) {
+    let wide: i32 = text.chars().filter_map(digit).map(|d| d.0).sum();
+    let mut x = middle - wide / 2;
+    for (w, dots) in text.chars().filter_map(digit) {
+        c.cover(x, y, w, DIGIT_H, dots, color);
+        x += w;
+    }
 }
 
 // วาดไอคอนกลางกรอบ size x size (ขนาดที่มีใกล้ที่สุดที่ไม่ล้น) คืน false = ตัวอักษรนี้ไม่ใช่ไอคอนภาพ
@@ -67,6 +105,19 @@ pub fn draw(c: &mut Canvas, x: i32, y: i32, size: i32, letter: char) -> bool {
     let inset = (size - side) / 2;
     c.draw_rgba(x + inset, y + inset, side, pixels);
     true
+}
+
+// รูปร่างของไอคอนด้วยสีเดียว (ไอคอนเส้น)
+pub fn draw_tinted(c: &mut Canvas, x: i32, y: i32, size: i32, icon: Icon, color: Rgb) {
+    if Rect::new(x, y, size, size).intersect(c.clip()).is_empty() {
+        return;
+    }
+    let which = SIZES.iter().rposition(|&s| s as i32 <= size).unwrap_or(0);
+    let Some(pixels) = picture(icon.look().1, which) else { return };
+    let ink = [color.2, color.1, color.0, 255];
+    let tinted: Vec<u8> = pixels.chunks_exact(4).flat_map(|p| ink.map(|v| (v as u32 * p[3] as u32 / 255) as u8)).collect();
+    let side = SIZES[which] as i32;
+    c.draw_rgba(x + (size - side) / 2, y + (size - side) / 2, side, &tinted);
 }
 
 // ขนาดไหนก็ได้ถึง 88: ย่อจากภาพใหญ่สุด (Dock ขยายไอคอนทีละพิกเซล)
@@ -281,17 +332,68 @@ pub fn take_changed() -> bool {
     CHANGED.load(Ordering::Relaxed) && CHANGED.swap(false, Ordering::AcqRel)
 }
 
-// เตรียมภาพให้พอดีจอ w x h ในงานเบื้องหลัง (ระหว่างนั้น wallpaper.rs วาดไล่สีแทน)
-pub fn load_lake(w: usize, h: usize) {
-    if lake().is_some_and(|i| (i.width, i.height) == (w, h)) || LOADING.swap(true, Ordering::AcqRel) {
-        return;
+static DUCKY: SpinLock<Option<Arc<Image>>> = SpinLock::new(None);
+
+// พื้นหลังของหน้าตา Ducky: ท้องฟ้าครีม พระอาทิตย์ เนินส้มสองลูก คำนวณเองทั้งภาพ (ไม่มีไฟล์)
+fn paint_ducky(w: usize, h: usize) -> Image {
+    const ONE: f32 = 256.0;
+    let (fw, fh) = (w as f32, h as f32);
+    // วงรี: (กลาง x, กลาง y, รัศมี x, รัศมี y, สี) เรียงจากหลังมาหน้า
+    let shapes = [
+        (0.88 * fw, 0.12 * fh, 0.166 * fw, 0.166 * fw, [255.0, 233.0, 184.0]),
+        (0.15 * fw, 1.30 * fh, 0.521 * fw, 0.469 * fh, [255.0, 183.0, 94.0]),
+        (0.70 * fw, 1.28 * fh, 0.521 * fw, 0.432 * fh, [255.0, 154.0, 60.0f32]),
+    ];
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let t = y as f32 / fh;
+        let sky = [255.0, 227.0 - 20.0 * t, 173.0 - 35.0 * t];
+        for x in 0..w {
+            let mut c: [f32; 3] = sky;
+            for &(cx, cy, rx, ry, color) in &shapes {
+                let (dx, dy) = ((x as f32 + 0.5 - cx) / rx, (y as f32 + 0.5 - cy) / ry);
+                // ใกล้ขอบ (d² - 1) / 2 คือระยะจากขอบเทียบกับรัศมี: ขอบจึงจางหนึ่งจุดพอดี ไม่ต้องถอดราก
+                let cover = (0.5 - (dx * dx + dy * dy - 1.0) * 0.5 * rx.min(ry)).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    for k in 0..3 {
+                        c[k] += (color[k] - c[k]) * cover;
+                    }
+                }
+            }
+            let v = c.map(|v| (v * ONE) as u32 >> 8);
+            pixels.push(v[0] << 16 | v[1] << 8 | v[2]);
+        }
     }
-    // ถอดภาพใช้ ~25 MB ชั่วคราว: เครื่อง RAM น้อยใช้พื้นหลังไล่สีไป
-    if crate::heap::free_bytes() < 72 << 20 {
-        LOADING.store(false, Ordering::Release);
+    Image { width: w, height: h, pixels }
+}
+
+pub fn draw_ducky(c: &mut Canvas, r: Rect) -> bool {
+    let Some(image) = DUCKY.lock().clone() else { return false };
+    c.draw_image(r, image.width, image.height, &image.pixels);
+    true
+}
+
+// เตรียมภาพให้พอดีจอ w x h ในงานเบื้องหลัง (ระหว่างนั้น wallpaper.rs วาดไล่สีแทน)
+pub fn load_pictures(w: usize, h: usize) {
+    let fits = |i: &Option<Arc<Image>>| i.as_ref().is_some_and(|i| (i.width, i.height) == (w, h));
+    // ถอดภาพทะเลสาบใช้ ~25 MB ชั่วคราว: เครื่อง RAM น้อยใช้พื้นหลังไล่สีไป
+    let free = crate::heap::free_bytes();
+    let (ducky, lake) = (!fits(&DUCKY.lock()) && free > 32 << 20, !fits(&lake()) && free > 80 << 20);
+    if !ducky && !lake || LOADING.swap(true, Ordering::AcqRel) {
         return;
     }
     let task = crate::tasks::spawn("wallpaper", false, move || {
+        if ducky {
+            let image = Arc::new(paint_ducky(w, h));
+            let old = DUCKY.lock().replace(image);
+            drop(old);
+            CHANGED.store(true, Ordering::Release);
+        }
+        if !lake {
+            LOADING.store(false, Ordering::Release);
+            CHANGED.store(true, Ordering::Release);
+            return String::new();
+        }
         match crate::image::decode(include_bytes!("art/lake.jpg")) {
             Ok(image) => {
                 let image = Arc::new(crate::image::fit(image, w, h, false));

@@ -114,7 +114,12 @@ const SMBIOS_GUID: Guid = Guid(0xeb9d_2d31, 0x2d88, 0x11d3, [0x9a, 0x16, 0x00, 0
 // เครื่องที่รู้แล้วว่า firmware ค้างใน ExitBootServices: ไปทางเลี่ยงให้เลย ไม่ต้องกด 2 (ดู docs/real-hardware.md)
 const HANGS: [&[u8]; 1] = [b"Latitude 7480"];
 
-fn firmware_hangs(st: *mut SystemTable) -> bool {
+fn firmware_hangs(table: &[u8]) -> bool {
+    HANGS.iter().any(|name| table.windows(name.len()).any(|w| w == *name))
+}
+
+// ตาราง SMBIOS ทั้งก้อน (ไม่มี = ว่าง)
+fn smbios_table(st: *mut SystemTable) -> &'static [u8] {
     let tables = unsafe { core::slice::from_raw_parts((*st).tables, (*st).table_entries) };
     let find = |guid: &Guid| tables.iter().find(|t| t.guid == *guid).map(|t| t.table);
     // หัวตารางบอกว่าเนื้ออยู่ไหน ยาวเท่าไร
@@ -124,14 +129,13 @@ fn firmware_hangs(st: *mut SystemTable) -> bool {
         } else if let Some(t) = find(&SMBIOS_GUID) {
             (read_unaligned(t.add(24) as *const u32) as u64, read_unaligned(t.add(22) as *const u16) as usize)
         } else {
-            return false;
+            return &[];
         }
     };
     if at == 0 {
-        return false;
+        return &[];
     }
-    let text = unsafe { core::slice::from_raw_parts(at as *const u8, length.min(1 << 16)) };
-    HANGS.iter().any(|name| text.windows(name.len()).any(|w| w == *name))
+    unsafe { core::slice::from_raw_parts(at as *const u8, length.min(1 << 16)) }
 }
 
 const LOADED_IMAGE_GUID: Guid = Guid(0x5b1b_31a1, 0x9562, 0x11d2, [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
@@ -235,7 +239,7 @@ fn print(st: *mut SystemTable, text: &str) {
 // ทางถอย: ถ้าเครื่องมีปัญหากับการใช้หลายคอร์ กด 1 ตอนบูตเพื่อใช้คอร์เดียว
 // แป้นที่กดในวินาทีแรก: 1 = คอร์เดียว, 0 = ไม่ใช้รุ่นที่อัปเดตไว้บนดิสก์
 fn boot_option(st: *mut SystemTable) -> Option<&'static [u8; 16]> {
-    print(st, "Press 1 now to use only one CPU core, 0 to start without updates,\n2 if it stops at \"Starting the kernel\".\n");
+    tell("Keys: 1 = one CPU core, 0 = without updates, 2 = if it stops here");
     let stall = boot_fn!(st, STALL, extern "efiapi" fn(usize) -> Status);
     let input = unsafe { (*st).console_in } as *mut TextInput;
     if input.is_null() {
@@ -245,16 +249,16 @@ fn boot_option(st: *mut SystemTable) -> Option<&'static [u8; 16]> {
         let mut key = [0u16; 2];
         if unsafe { ((*input).read_key)(input, &mut key) } == SUCCESS {
             if key[1] == '1' as u16 {
-                print(st, "Using one core.\n");
+                tell("Using one CPU core");
                 return Some(b"cores=1 log\0\0\0\0\0");
             }
             if key[1] == '2' as u16 {
-                print(st, "Taking over without waiting for the firmware.\n");
+                tell("Taking over without waiting for the firmware");
                 unsafe { SKIP = true };
                 return None;
             }
             if key[1] == '0' as u16 {
-                print(st, "Starting without updates.\n");
+                tell("Starting without updates");
                 return Some(b"original log\0\0\0\0");
             }
         }
@@ -334,10 +338,66 @@ fn segments() -> impl Iterator<Item = (u64, usize, usize, usize)> {
 
 #[no_mangle]
 extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
-    print(st, "DuckyOS - UEFI loader, test 10\n");
+    print(st, "DuckyOS - UEFI loader, test 11\n");
     // ปิด watchdog (firmware รีสตาร์ทเครื่องเองถ้าตัวบูตไม่ทำงานเสร็จใน 5 นาที)
     let watchdog = boot_fn!(st, SET_WATCHDOG_TIMER, extern "efiapi" fn(usize, u64, usize, *const u16) -> Status);
     watchdog(0, 0, 0, core::ptr::null());
+
+    // 1) จอ: หา GOP แล้วเลือกโหมด 1920x1080 (ถ้ามี) ไม่งั้นโหมดใหญ่สุดที่ไม่เกิน 1920x1200
+    let locate = boot_fn!(st, LOCATE_PROTOCOL, extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status);
+    let mut gop: *mut c_void = null_mut();
+    if locate(&GOP_GUID, null_mut(), &mut gop) != SUCCESS || gop.is_null() {
+        return fail(st, "no graphics output (GOP)");
+    }
+    let gop = gop as *mut Gop;
+    unsafe {
+        let mut best: Option<(u32, u32)> = None; // (โหมด, คะแนน)
+        for m in 0..(*(*gop).mode).max_mode {
+            let mut size = 0usize;
+            let mut info: *mut ModeInfo = null_mut();
+            if ((*gop).query_mode)(gop, m, &mut size, &mut info) != SUCCESS {
+                continue;
+            }
+            let (w, h, format) = ((*info).width, (*info).height, (*info).pixel_format);
+            if format > 2 || w > 1920 || h > 1200 || w < 800 {
+                continue;
+            }
+            let score = if w == 1920 && h == 1080 { u32::MAX } else { w * h };
+            if best.map_or(true, |(_, s)| score > s) {
+                best = Some((m, score));
+            }
+        }
+        if let Some((m, _)) = best {
+            if m != (*(*gop).mode).mode {
+                ((*gop).set_mode)(gop, m);
+            }
+        }
+    }
+    let (fb, width, height, stride, format, masks) = unsafe {
+        let mode = &*(*gop).mode;
+        let info = &*mode.info;
+        (mode.framebuffer_base, info.width, info.height, info.stride, info.pixel_format, info.masks)
+    };
+    if format > 2 || fb == 0 {
+        return fail(st, "screen mode has no framebuffer");
+    }
+    if fb + (stride as u64 * height as u64 * 4) > 1 << 32 {
+        return fail(st, "screen memory is above 4 GiB (not supported yet)");
+    }
+    // ตำแหน่งบิตของแต่ละสี (shift) ที่เคอร์เนลใช้ประกอบสีพิกเซล
+    let (red, green, blue) = match format {
+        0 => (0u8, 8u8, 16u8),
+        1 => (16, 8, 0),
+        _ => (masks[0].trailing_zeros() as u8, masks[1].trailing_zeros() as u8, masks[2].trailing_zeros() as u8),
+    };
+    // หน้าโหลด: เคอร์เนลวาดต่อจากหน้านี้ (จากนี้ไปหลังส่งเครื่องต่อ ไม่มีทางอื่นบอกคนดู)
+    unsafe {
+        SCREEN = Some(splash::Splash { base: fb as usize, stride: stride as usize, width: width as usize, height: height as usize, shift: (red, green, blue) });
+        if let Some(s) = SCREEN {
+            s.paint(0);
+            s.note(&font::FONT, 0, b"test 11".iter().copied());
+        }
+    }
 
     if &KERNEL[0..4] != b"\x7fELF" {
         return fail(st, "kernel.bin is not an ELF file");
@@ -348,7 +408,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     };
     let entry = u64_at(KERNEL, mark + 8);
 
-    // 1) ช่วงที่เคอร์เนลต้องอยู่ (ตาม linker.ld) + 64 KiB ต่อท้ายไว้วางข้อมูลบูต
+    // 2) ช่วงที่เคอร์เนลต้องอยู่ (ตาม linker.ld) + 64 KiB ต่อท้ายไว้วางข้อมูลบูต
     let low = segments().map(|s| s.0).min().unwrap_or(0) & !0xFFF;
     let high = segments().map(|s| s.0 + s.3 as u64).max().unwrap_or(0);
     let info_address = (high + 0xFFF) & !0xFFF;
@@ -400,67 +460,19 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     }
 
     // log = เคอร์เนลพิมพ์ทุกขั้นขึ้นจอจนกว่า desktop จะขึ้น (bootlog.rs)
-    if firmware_hangs(st) {
-        print(st, "This computer needs the way of key 2: used by itself.\n");
+    let about = smbios_table(st);
+    let mut model = [0u8; 80]; // "model:Latitude 7480" ลงแท็กชื่อตัวบูต (machine.rs ของเคอร์เนลอ่าน)
+    for (to, from) in model.iter_mut().zip(b"model:".iter().chain(smbios::product(about).unwrap_or(b""))) {
+        *to = *from;
+    }
+    if firmware_hangs(about) {
         unsafe { SKIP = true };
     }
     let option = boot_option(st).or(Some(b"log\0\0\0\0\0\0\0\0\0\0\0\0\0"));
     let rsdp = find_rsdp(st);
 
-    // 2) จอ: หา GOP แล้วเลือกโหมด 1920x1080 (ถ้ามี) ไม่งั้นโหมดใหญ่สุดที่ไม่เกิน 1920x1200
-    let locate = boot_fn!(st, LOCATE_PROTOCOL, extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status);
-    let mut gop: *mut c_void = null_mut();
-    if locate(&GOP_GUID, null_mut(), &mut gop) != SUCCESS || gop.is_null() {
-        return fail(st, "no graphics output (GOP)");
-    }
-    let gop = gop as *mut Gop;
-    unsafe {
-        let mut best: Option<(u32, u32)> = None; // (โหมด, คะแนน)
-        for m in 0..(*(*gop).mode).max_mode {
-            let mut size = 0usize;
-            let mut info: *mut ModeInfo = null_mut();
-            if ((*gop).query_mode)(gop, m, &mut size, &mut info) != SUCCESS {
-                continue;
-            }
-            let (w, h, format) = ((*info).width, (*info).height, (*info).pixel_format);
-            if format > 2 || w > 1920 || h > 1200 || w < 800 {
-                continue;
-            }
-            let score = if w == 1920 && h == 1080 { u32::MAX } else { w * h };
-            if best.map_or(true, |(_, s)| score > s) {
-                best = Some((m, score));
-            }
-        }
-        if let Some((m, _)) = best {
-            if m != (*(*gop).mode).mode {
-                ((*gop).set_mode)(gop, m);
-            }
-        }
-    }
-    let (fb, width, height, stride, format, masks) = unsafe {
-        let mode = &*(*gop).mode;
-        let info = &*mode.info;
-        (mode.framebuffer_base, info.width, info.height, info.stride, info.pixel_format, info.masks)
-    };
-    if format > 2 || fb == 0 {
-        return fail(st, "screen mode has no framebuffer");
-    }
-    if fb + (stride as u64 * height as u64 * 4) > 1 << 32 {
-        return fail(st, "screen memory is above 4 GiB (not supported yet)");
-    }
-    // ตำแหน่งบิตของแต่ละสี (shift) ที่เคอร์เนลใช้ประกอบสีพิกเซล
-    let (red, green, blue) = match format {
-        0 => (0u8, 8u8, 16u8),
-        1 => (16, 8, 0),
-        _ => (masks[0].trailing_zeros() as u8, masks[1].trailing_zeros() as u8, masks[2].trailing_zeros() as u8),
-    };
-    print(st, "Starting the kernel...\n");
-
-    // วาดลงจอตรง ๆ ได้ไหม (จากนี้ไปไม่มีทางอื่นบอกคนดู)
-    unsafe {
-        MARKS = (fb, stride as usize);
-        square(0);
-    }
+    tell("Starting the kernel");
+    unsafe { reached(0) };
 
     // 3) แผนที่หน่วยความจำ + ExitBootServices
     let get_map = boot_fn!(st, GET_MEMORY_MAP, extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> Status);
@@ -473,7 +485,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     if pool(2, capacity, &mut map) != SUCCESS {
         return fail(st, "cannot allocate the memory map");
     }
-    unsafe { square(1) };
+    unsafe { reached(1) };
     // จากนี้บอกคนดูด้วยการวาดเอง: หลังขอ ExitBootServices ครั้งแรก (แม้ไม่สำเร็จ) สเปกห้ามเรียกบริการอื่นนอกจากเรื่องหน่วยความจำ
     let skip = unsafe { SKIP };
     let mut exited = false;
@@ -512,7 +524,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     }
     // ---- ตั้งแต่ตรงนี้ firmware ไม่อยู่แล้ว: ห้ามเรียก print/บริการใด ๆ ----
 
-    unsafe { square(2) };
+    unsafe { reached(2) };
 
     // 4) เตรียมข้อมูลบูตแบบ multiboot2 ใน staging (ยังวางที่จริงไม่ได้ เพราะช่วงเคอร์เนลอาจยังเป็นของ firmware)
     unsafe {
@@ -570,6 +582,13 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
             }
             at += 24;
         }
+        // แท็ก 2: ชื่อตัวบูต = รุ่นของเครื่อง
+        put32(at, 2);
+        put32(at + 4, 8 + model.len() as u32);
+        for (i, b) in model.iter().enumerate() {
+            put8(at + 8 + i, *b);
+        }
+        at += 8 + model.len();
         // แท็ก 15 (หรือ 14 = รุ่นเก่า): สำเนา RSDP
         if let Some((table, length)) = rsdp {
             put32(at, if length == 36 { 15 } else { 14 });
@@ -663,16 +682,25 @@ struct Plan {
 
 static mut PLAN: Plan = Plan { entry: 0, info_address: 0, staging: 0, page_tables: 0, stack_top: 0, info_length: 0 };
 
-// firmware ไม่อยู่แล้ว พิมพ์ข้อความไม่ได้: วาดสี่เหลี่ยมขาวแทน กี่อัน = มาถึงขั้นไหน
-// 1 = วาดจอได้, 2 = กำลังขอให้ firmware ปล่อยเครื่อง, 3 = ปล่อยแล้ว, 4 = ใช้ตารางหน้าของเราแล้ว, 5 = ก๊อปเคอร์เนลเสร็จ (จากนี้เคอร์เนลพิมพ์เอง)
-static mut MARKS: (u64, usize) = (0, 0); // (หน่วยความจำจอ, พิกเซลต่อแถว)
+// จอที่หน้าโหลดอยู่ (None = ยังไม่รู้)
+static mut SCREEN: Option<splash::Splash> = None;
 
-unsafe fn square(n: usize) {
-    let (screen, stride) = MARKS;
-    for y in 64..80 {
-        for x in 0..16 {
-            core::ptr::write_volatile((screen as *mut u32).add(y * stride + n * 24 + x), 0x00FF_FFFF);
-        }
+#[path = "../../src/splash.rs"]
+mod splash;
+#[path = "../../src/smbios.rs"]
+mod smbios;
+
+// บอกคนดูใต้แถบความคืบหน้า
+fn tell(text: &str) {
+    if let Some(s) = unsafe { SCREEN } {
+        s.say(&font::FONT, text);
+    }
+}
+
+// ผ่านขั้นที่ n ของตัวบูตแล้ว (เคอร์เนลรับต่อที่ 120 จาก 1000)
+unsafe fn reached(n: usize) {
+    if let Some(s) = SCREEN {
+        s.progress(20 + n * 25);
     }
 }
 
@@ -683,22 +711,15 @@ static mut SKIP: bool = false;
 #[path = "../../src/font.rs"]
 mod font;
 
-// พิมพ์หนึ่งบรรทัด + เลขฐาน 16 ลงจอตรง ๆ ใต้แถวสี่เหลี่ยม
+// พิมพ์หนึ่งบรรทัด + เลขฐาน 16 ตัวเล็ก ๆ ด้านล่างของหน้าโหลด (ไว้ถ่ายรูปดูว่าหยุดตรงไหน)
 unsafe fn say(line: usize, text: &str, value: u64) {
-    let (screen, stride) = MARKS;
     let hex = (0..18).map(|i| match i {
         0 => b'0',
         1 => b'x',
         _ => b"0123456789ABCDEF"[(value >> ((17 - i) * 4) & 0xF) as usize],
     });
-    for (column, c) in text.bytes().chain(core::iter::once(b' ')).chain(hex).enumerate().take(100) {
-        for row in 0..16 {
-            let bits = font::FONT[c as usize * 16 + row];
-            for x in 0..8 {
-                let color = if bits & (0x80 >> x) != 0 { 0x00FF_FFFF } else { 0 };
-                core::ptr::write_volatile((screen as *mut u32).add((300 + line * 18 + row) * stride + column * 8 + x), color);
-            }
-        }
+    if let Some(s) = SCREEN {
+        s.note(&font::FONT, line + 1, text.bytes().chain(core::iter::once(b' ')).chain(hex));
     }
 }
 
@@ -733,12 +754,12 @@ unsafe fn stop_dma() {
 // รันบน stack และตารางหน้าของเรา: ก๊อปเคอร์เนล + ข้อมูลบูตเข้าที่ แล้วกระโดดไป _start64
 extern "sysv64" fn finish() -> ! {
     unsafe {
-        square(3);
+        reached(3);
         for (dest, offset, file_size, mem_size) in segments() {
             core::ptr::copy(KERNEL.as_ptr().add(offset), dest as *mut u8, file_size);
             core::ptr::write_bytes((dest as *mut u8).add(file_size), 0, mem_size - file_size); // .bss = ศูนย์
         }
-        square(4);
+        reached(4);
         core::ptr::copy(PLAN.staging as *const u8, PLAN.info_address as *mut u8, PLAN.info_length);
         core::arch::asm!("jmp {entry}", entry = in(reg) PLAN.entry, in("rdi") PLAN.info_address, options(noreturn));
     }

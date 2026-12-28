@@ -35,9 +35,9 @@ const LINE: Tone = crate::theme::LINE;
 const TEXT: Tone = crate::theme::TEXT;
 const DIM: Tone = crate::theme::DIM;
 const SELECT: Tone = crate::theme::SELECT;
-const ACCENT: Rgb = crate::theme::ACCENT;
+const ACCENT: crate::theme::Tone = crate::theme::ACCENT;
 const WHITE: Rgb = crate::theme::WHITE;
-const GRID: Tone = Tone(Rgb(44, 46, 52), Rgb(230, 231, 236)); // เส้นตารางในกราฟ
+const GRID: Tone = Tone(Rgb(44, 46, 52), Rgb(230, 231, 236)).duck(Rgb(62, 52, 44), Rgb(246, 234, 216)); // เส้นตารางในกราฟ
 const BLUE: Tone = Tone(Rgb(64, 156, 255), Rgb(20, 110, 230));
 const PURPLE: Tone = Tone(Rgb(196, 120, 255), Rgb(150, 70, 220));
 const GREEN: Tone = Tone(Rgb(108, 210, 96), Rgb(50, 150, 40));
@@ -435,7 +435,7 @@ impl TaskManager {
             let on = i == self.tab as usize;
             if on {
                 c.fill_rect(r, PAGE.now());
-                c.fill_rect(Rect::new(r.x, r.y, r.w, 2), ACCENT);
+                c.fill_rect(Rect::new(r.x, r.y, r.w, 2), ACCENT.now());
             }
             c.draw_text(r.x + (r.w - text_width(name)) / 2, r.y + 10, name, if on { TEXT.now() } else { DIM.now() });
         }
@@ -463,7 +463,7 @@ impl TaskManager {
             if sort == Some(self.sort) {
                 label.push_str(if self.descending { " v" } else { " ^" });
             }
-            c.draw_text(x + cx, head + 5, &label, if sort == Some(self.sort) { ACCENT } else { DIM.now() });
+            c.draw_text(x + cx, head + 5, &label, if sort == Some(self.sort) { ACCENT.now() } else { DIM.now() });
         }
         c.fill_rect(Rect::new(x, head + HEAD_H - 1, self.width, 1), LINE.now());
 
@@ -472,7 +472,7 @@ impl TaskManager {
         for (n, row) in rows.iter().skip(self.scroll).take(self.visible_rows()).enumerate() {
             let ry = y + table.y + n as i32 * ROW_H;
             let Some(id) = row.id else {
-                c.draw_text(x + 12, ry + 4, &row.name, ACCENT); // หัวกลุ่ม
+                c.draw_text(x + 12, ry + 4, &row.name, ACCENT.now()); // หัวกลุ่ม
                 continue;
             };
             if self.selected == Some(id) {
@@ -528,7 +528,7 @@ impl TaskManager {
         let b = self.end_button();
         let b = Rect::new(b.x + x, b.y + y, b.w, b.h);
         let on = self.can_end();
-        c.blend_round(b, 6, if on { ACCENT } else { BAR.now() }, 255);
+        c.blend_round(b, 6, if on { ACCENT.now() } else { BAR.now() }, 255);
         c.draw_text(b.x + (b.w - text_width("End task")) / 2, b.y + 6, "End task", if on { WHITE } else { crate::theme::FAINT.now() });
     }
 

@@ -24,13 +24,15 @@
 /* myos: the two themes of the OS (src/theme.rs); colours are 0xAABBGGRR.
  * myos_light is set once, before the window is made (main_myos.c) */
 extern int myos_light;
-#define FB_SCROLL_COLOUR (myos_light ? 0xFFACA2A0 : 0xFF706664)
-#define FB_FRAME_COLOUR (myos_light ? 0xFFF0ECEC : 0xFF312D2D)
-#define FB_FIELD_COLOUR (myos_light ? 0xFFFFFFFF : 0xFF1D1A1A)
-#define FB_TEXT_COLOUR (myos_light ? 0xFF201C1C : 0xFFEEE8E8)
-#define FB_OUTLINE_COLOUR (myos_light ? 0xFFCAC4C2 : 0xFF56504E)
-#define FB_SELECT_COLOUR (myos_light ? 0xFFFFD6B8 : 0xFF8A5028)
-#define FB_CARET_COLOUR (myos_light ? 0xFFDC6414 : 0xFFFFB478)
+extern int myos_duck; /* 1 = the Ducky look (cream and orange) */
+#define FB_LOOK(dark, light, duck_dark, duck_light) (myos_duck ? (myos_light ? (duck_light) : (duck_dark)) : (myos_light ? (light) : (dark)))
+#define FB_SCROLL_COLOUR FB_LOOK(0xFF706664, 0xFFACA2A0, 0xFF546270, 0xFFA0BACE)
+#define FB_FRAME_COLOUR FB_LOOK(0xFF312D2D, 0xFFF0ECEC, 0xFF13171C, 0xFFF0FAFF)
+#define FB_FIELD_COLOUR FB_LOOK(0xFF1D1A1A, 0xFFFFFFFF, 0xFF303B48, 0xFFD2ECFF)
+#define FB_TEXT_COLOUR FB_LOOK(0xFFEEE8E8, 0xFF201C1C, 0xFFE0ECF5, 0xFF1A2A3C)
+#define FB_OUTLINE_COLOUR FB_LOOK(0xFF56504E, 0xFFCAC4C2, 0xFF323C48, 0xFFCAE2F3)
+#define FB_SELECT_COLOUR FB_LOOK(0xFF8A5028, 0xFFFFD6B8, 0xFF164070, 0xFFAEDCFF)
+#define FB_CARET_COLOUR FB_LOOK(0xFFFFB478, 0xFFDC6414, 0xFF0A70F0, 0xFF0A70F0)
 #define FB_COLOUR_BLACK 0xFF000000
 #define FB_COLOUR_WHITE 0xFFFFFFFF
 

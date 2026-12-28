@@ -29,13 +29,13 @@ const CARD_MIN: i32 = 286;
 const CARD_H: i32 = 158;
 const ROW_H: i32 = 68; // แบบรายการ
 
-const PAGE: Tone = Tone(Rgb(13, 14, 18), Rgb(245, 245, 248));
-const CARD: Tone = Tone(Rgb(19, 21, 26), Rgb(255, 255, 255));
-const PANEL: Tone = Tone(Rgb(30, 33, 42), Rgb(230, 231, 238));
-const EDGE: Tone = Tone(Rgb(48, 52, 64), Rgb(206, 208, 218));
-const TEXT: Tone = Tone(Rgb(240, 241, 246), Rgb(26, 27, 34));
-const DIM: Tone = Tone(Rgb(150, 154, 168), Rgb(98, 102, 116));
-const ACCENT: Rgb = Rgb(104, 108, 250);
+const PAGE: Tone = Tone(Rgb(13, 14, 18), Rgb(245, 245, 248)).duck(Rgb(32, 26, 22), Rgb(255, 255, 255));
+const CARD: Tone = Tone(Rgb(19, 21, 26), Rgb(255, 255, 255)).duck(Rgb(46, 38, 32), Rgb(255, 248, 236));
+const PANEL: Tone = Tone(Rgb(30, 33, 42), Rgb(230, 231, 238)).duck(Rgb(60, 49, 40), Rgb(255, 234, 206));
+const EDGE: Tone = Tone(Rgb(48, 52, 64), Rgb(206, 208, 218)).duck(Rgb(80, 66, 54), Rgb(243, 226, 202));
+const TEXT: Tone = Tone(Rgb(240, 241, 246), Rgb(26, 27, 34)).duck(Rgb(245, 236, 224), Rgb(60, 42, 26));
+const DIM: Tone = Tone(Rgb(150, 154, 168), Rgb(98, 102, 116)).duck(Rgb(178, 158, 138), Rgb(140, 110, 80));
+const ACCENT: Tone = Tone(Rgb(104, 108, 250), Rgb(104, 108, 250)).duck(Rgb(240, 112, 10), Rgb(240, 112, 10));
 const BAD: Tone = Tone(Rgb(255, 130, 120), Rgb(200, 40, 30));
 
 // id ของรายการที่มาจากคลังของ Debian/ผู้ผลิต ขึ้นต้นด้วยคำนี้ (linux_apps::OFFERS)
@@ -456,7 +456,7 @@ impl Store {
         c.set_clip(saved);
 
         // แถบบน: ชื่อ + ช่องค้นหา
-        let a = c.draw_text_scaled(x + MARGIN, y + 10, "A", ACCENT, 2);
+        let a = c.draw_text_scaled(x + MARGIN, y + 10, "A", ACCENT.now(), 2);
         c.draw_text_scaled(x + MARGIN + a, y + 10, "PP STORE", TEXT.now(), 2);
         c.fill_rect(Rect::new(x, y + TOP_H - 1, self.width, 1), EDGE.now());
         let s = at(self.search_rect());
@@ -480,7 +480,7 @@ impl Store {
                     c.fill_rect(r, if on { PANEL.now() } else { CARD.now() });
                     c.stroke_rect(r, EDGE.now());
                     if on {
-                        c.fill_rect(Rect::new(r.x, r.bottom() - 2, r.w, 2), ACCENT);
+                        c.fill_rect(Rect::new(r.x, r.bottom() - 2, r.w, 2), ACCENT.now());
                     }
                     let name = TABS.iter().find(|t| t.0 == tab).map_or("", |t| t.1);
                     c.draw_text(r.x + 14, r.y + 7, name, if on { TEXT.now() } else { DIM.now() });
@@ -491,7 +491,7 @@ impl Store {
                     c.stroke_rect(r, EDGE.now());
                     // ลูกศรวน: กรอบเว้นมุม + หัวลูกศร
                     let (cx, cy) = (r.x + 10, r.y + 9);
-                    let color = if self.loading.is_some() { ACCENT } else { DIM.now() };
+                    let color = if self.loading.is_some() { ACCENT.now() } else { DIM.now() };
                     c.stroke_rect(Rect::new(cx, cy, 12, 12), color);
                     c.fill_rect(Rect::new(cx + 8, cy - 1, 5, 5), PANEL.now());
                     c.fill_rect(Rect::new(cx + 7, cy - 2, 2, 5), color);
@@ -565,7 +565,7 @@ impl Store {
 
 fn button(c: &mut Canvas, r: Rect, label: &str, filled: bool, busy: bool) {
     c.fill_rect(r, if busy { EDGE.now() } else if filled { PANEL.now() } else { PAGE.now() });
-    c.stroke_rect(r, if busy { ACCENT } else { EDGE.now() });
+    c.stroke_rect(r, if busy { ACCENT.now() } else { EDGE.now() });
     let label = crate::desktop::fit_text(label, r.w - 8);
     c.draw_text(r.x + (r.w - text_width(&label)) / 2, r.y + (r.h - 16) / 2, &label, if busy { DIM.now() } else { TEXT.now() });
 }

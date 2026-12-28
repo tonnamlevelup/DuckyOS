@@ -165,7 +165,7 @@ impl ui::App for Calendar {
             let color = if side != 0 {
                 FAINT.now()
             } else if this_month && day == t.day as i32 {
-                c.fill_circle(r.x + r.w / 2 - 1, r.y + r.h / 2 - 1, 16, ACCENT);
+                c.fill_circle(r.x + r.w / 2 - 1, r.y + r.h / 2 - 1, 16, ACCENT.now());
                 WHITE
             } else if i % 7 == 0 || i % 7 == 6 {
                 BAD.now()

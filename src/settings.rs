@@ -11,7 +11,7 @@ use crate::bluetooth;
 use crate::wifi;
 use crate::display;
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
-use crate::theme::Tone;
+use crate::theme::{duck, Tone};
 use crate::keyboard::{self, Key};
 use crate::netsettings::{self, NetSettings};
 use crate::spin::SpinLock;
@@ -24,10 +24,31 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-pub const PIXEL_WIDTH: i32 = 686;
-pub const PIXEL_HEIGHT: i32 = 580;
+// ขนาดเริ่มต้นของเนื้อหา (Ducky มีเมนูซ้ายจึงกว้างกว่า)
+pub fn size() -> (i32, i32) {
+    if duck() { (872, 620) } else { (686, 580) }
+}
 
-const SIDE_W: i32 = 70; // เนื้อหาของหน้าเริ่มที่ x นี้ (ซ้ายเป็นปุ่มย้อนกลับ)
+// เนื้อหาของหน้าเริ่มที่ x นี้ (แบบเดิม: ซ้ายเป็นปุ่มย้อนกลับ, Ducky: ซ้ายเป็นรายชื่อทุกหน้า)
+fn side_w() -> i32 {
+    if duck() { NAV_W } else { 70 }
+}
+
+const NAV_W: i32 = 220;
+// ลำดับในเมนูซ้ายของ Ducky (ช่องว่างคั่นหลังหน้าที่เป็น true)
+const NAV: [(Page, Icon, bool); 11] = [
+    (Page::Wifi, Icon::LineWifi, false),
+    (Page::Network, Icon::LineNetwork, false),
+    (Page::Bluetooth, Icon::LineBluetooth, true),
+    (Page::Sound, Icon::LineSound, false),
+    (Page::Display, Icon::LineDisplay, false),
+    (Page::Battery, Icon::LineBattery, true),
+    (Page::Personalization, Icon::LinePalette, false),
+    (Page::Language, Icon::LineKeyboard, false),
+    (Page::Storage, Icon::LineDisk, false),
+    (Page::Accounts, Icon::LineUser, false),
+    (Page::About, Icon::LineInfo, false),
+];
 const TOP_H: i32 = 52; // แถบค้นหาของหน้าแรก
 const TILE: i32 = 142;
 const TILE_GAP: i32 = 16;
@@ -38,7 +59,7 @@ const LINE: Tone = crate::theme::LINE;
 const TEXT: Tone = crate::theme::TEXT;
 const DIM: Tone = crate::theme::DIM;
 const SELECT: Tone = crate::theme::SELECT;
-const ACCENT: Rgb = crate::theme::ACCENT;
+const ACCENT: crate::theme::Tone = crate::theme::ACCENT;
 const BUTTON: Tone = crate::theme::BUTTON;
 const WHITE: Rgb = crate::theme::WHITE;
 const GOOD: Tone = crate::theme::GOOD;
@@ -96,6 +117,7 @@ fn matches(page: &(Page, &str, Icon, &str), word: &str) -> bool {
 pub enum Action {
     Wallpaper(usize),
     PickPicture, // เลือกรูปของตัวเองเป็นพื้นหลัง: พาไปที่ Files
+    Style(bool), // เปลี่ยนหน้าตาทั้งระบบ (true = Ducky)
     LookChanged, // สลับฟอนต์หรือธีม ต้องวาดใหม่ทั้งจอ
     LanguageChanged, // ป้ายภาษาบนแถบบนต้องวาดใหม่
     Motion(bool),    // เลือกแอนิเมชันใหม่ (true = ตอนปิด): เล่นให้ดู
@@ -153,7 +175,7 @@ pub struct Settings {
 impl Settings {
     pub fn new(page: Page) -> Settings {
         let mut s = Settings {
-            page,
+            page: if duck() && page == Page::Home { Page::About } else { page },
             network: NetSettings::new(),
             user: users::by_uid(tasks::cred().uid),
             is_admin: false,
@@ -176,8 +198,8 @@ impl Settings {
             wifi_top: 0,
             joining: None,
             up: 0,
-            width: PIXEL_WIDTH,
-            height: PIXEL_HEIGHT,
+            width: size().0,
+            height: size().1,
         };
         s.read_users();
         s.look_for_wifi();
@@ -189,16 +211,16 @@ impl Settings {
         self.users = users::all().into_iter().filter(|u| u.uid >= 1000).map(|u| {
             let admin = users::is_admin(&u);
             let (used, limit) = crate::fs::FS.lock().usage_of(u.uid);
-            let mut text = format!("{} in {} files", size(used.bytes as usize), used.files);
+            let mut text = format!("{} in {} files", size_of(used.bytes as usize), used.files);
             if limit.bytes > 0 {
-                text.push_str(&format!(", limit {}", size(limit.bytes as usize)));
+                text.push_str(&format!(", limit {}", size_of(limit.bytes as usize)));
             }
             (u, admin, text)
         }).collect();
     }
 
     pub fn show(&mut self, page: Page) {
-        self.page = page;
+        self.page = if duck() && page == Page::Home { Page::About } else { page }; // Ducky ไม่มีหน้าแรก: ทุกหน้าอยู่ในเมนูซ้ายแล้ว
         self.search.clear();
         self.picked = 0;
         self.hot = None;
@@ -216,6 +238,9 @@ impl Settings {
     }
 
     pub fn resize(&mut self, w: i32, h: i32) {
+        if duck() && self.page == Page::Home {
+            self.show(Page::About);
+        }
         self.width = w;
         self.height = h;
     }
@@ -313,7 +338,9 @@ impl Settings {
     // เมาส์อยู่ตรงไหนของแอป (None = ออกไปแล้ว) คืน true = ต้องวาดใหม่
     pub fn hover(&mut self, at: Option<(i32, i32)>) -> bool {
         let hot = at.and_then(|(x, y)| {
-            if self.page == Page::Home {
+            if duck() {
+                (0..NAV.len()).find(|&i| self.nav_rect(i).contains(x, y))
+            } else if self.page == Page::Home {
                 (0..self.found().len()).find(|&i| self.tile(i).contains(x, y))
             } else {
                 self.back_button().contains(x, y).then_some(BACK)
@@ -322,8 +349,26 @@ impl Settings {
         core::mem::replace(&mut self.hot, hot) != hot
     }
 
+    // แถวที่ i ของเมนูซ้าย
+    fn nav_rect(&self, i: usize) -> Rect {
+        let gaps = NAV[..i].iter().filter(|n| n.2).count() as i32;
+        Rect::new(6, 4 + i as i32 * 38 + gaps * 10, NAV_W - 18, 36)
+    }
+
+    // หน้า Network วาดตัวเองทั้งหน้า: มุมของมันอยู่ตรงไหน
+    fn network_at(&self) -> (i32, i32) {
+        if duck() { (NAV_W + 14, 12) } else { (side_w(), 0) }
+    }
+
     fn body(&self) -> Rect {
-        Rect::new(SIDE_W, 20, self.width - SIDE_W - 30, self.height - 40)
+        let left = side_w() + if duck() { 24 } else { 0 };
+        Rect::new(left, 20, self.width - left - if duck() { 24 } else { 30 }, self.height - 40)
+    }
+
+    // เลือกหน้าตา: มุมขวาบนของหน้า Personalization
+    fn style_rect(&self, i: usize) -> Rect {
+        let b = self.body();
+        Rect::new(b.right() - 224 + i as i32 * 112, b.y - 2, 108, 34)
     }
 
     fn paper_rect(&self, i: usize) -> Rect {
@@ -392,7 +437,7 @@ impl Settings {
         }
         let button = |c: &mut Canvas, r: Rect, on: bool, text: &str| {
             let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
-            c.blend_round(r, 6, if on { ACCENT } else { BUTTON.now() }, 255);
+            c.blend_round(r, 6, if on { ACCENT.now() } else { BUTTON.now() }, 255);
             c.draw_text(r.x + 12, r.y + 8, text, if on { Rgb(255, 255, 255) } else { TEXT.now() });
         };
         let modes = display::modes();
@@ -438,7 +483,7 @@ impl Settings {
         if let Some(code) = &s.passkey {
             // ต้องเห็นชัด: ผู้ใช้กำลังมองจอแล้วพิมพ์บนอีกเครื่อง
             let card = Rect::new(b.x, b.y + 104, b.w, 64);
-            c.blend_round(card, 8, ACCENT, 255);
+            c.blend_round(card, 8, ACCENT.now(), 255);
             c.draw_text(card.x + 16, card.y + 12, "Type this on the keyboard you are connecting,", WHITE);
             c.draw_text(card.x + 16, card.y + 34, "then press Enter on it", WHITE);
             c.draw_text_scaled(card.right() - 130, card.y + 16, code, WHITE, 2);
@@ -587,7 +632,7 @@ impl Settings {
         for i in 0..=s.outputs.len().min(4) {
             let r = at(self.output_rect(i));
             c.fill_circle(r.x + 8, r.y + 12, 6, LINE.now());
-            c.fill_circle(r.x + 8, r.y + 12, 4, if s.choice as usize == i { ACCENT } else { PAGE.now() });
+            c.fill_circle(r.x + 8, r.y + 12, 4, if s.choice as usize == i { ACCENT.now() } else { PAGE.now() });
             let text = match i.checked_sub(1).map(|i| &s.outputs[i]) {
                 None => match &s.wireless {
                     Some((name, on)) => format!("Automatic: {}, Bluetooth{}", name, if *on { "  (in use)" } else { "" }),
@@ -754,7 +799,7 @@ impl Settings {
         } else if i.percent <= crate::battery::LOW {
             BAD.now()
         } else {
-            ACCENT
+            ACCENT.now()
         };
         c.blend_round(Rect::new(r.right() + 1, r.y + 20, 7, 26), 3, BUTTON.now(), 255);
         c.blend_round(r, 12, BUTTON.now(), 255);
@@ -847,6 +892,12 @@ impl Settings {
     // ---------- เมาส์และแป้นพิมพ์ ----------
 
     pub fn click(&mut self, x: i32, y: i32, now: u64) -> Option<Action> {
+        if duck() {
+            if let Some(i) = (0..NAV.len()).find(|&i| self.nav_rect(i).contains(x, y)) {
+                self.show(NAV[i].0);
+                return None;
+            }
+        }
         if self.page == Page::Home {
             let found = self.found();
             if let Some(i) = (0..found.len()).find(|&i| self.tile(i).contains(x, y)) {
@@ -854,12 +905,12 @@ impl Settings {
             }
             return None;
         }
-        if self.back_button().contains(x, y) {
+        if !duck() && self.back_button().contains(x, y) {
             self.show(Page::Home);
             return None;
         }
         match self.page {
-            Page::Network => self.network.click(x - SIDE_W, y, now),
+            Page::Network => self.network.click(x - self.network_at().0, y - self.network_at().1, now),
             Page::Sound => self.click_sound(x, y),
             Page::About => {
                 if self.update_button(self.body()).contains(x, y) {
@@ -882,6 +933,9 @@ impl Settings {
             }
             Page::Wifi => self.click_wifi(x, y),
             Page::Personalization => {
+                if let Some(i) = (0..2).find(|&i| self.style_rect(i).contains(x, y)) {
+                    return Some(Action::Style(i == 0));
+                }
                 if let Some(i) = (0..=CUSTOM).find(|&i| self.paper_rect(i).contains(x, y)) {
                     // ช่องรูปของตัวเอง: ยังไม่มีรูป หรือใช้อยู่แล้ว (= อยากเปลี่ยน) ไปเลือกไฟล์
                     if i == CUSTOM && (self.wallpaper == CUSTOM || !wallpaper::has_copy()) {
@@ -961,7 +1015,7 @@ impl Settings {
         let mut out = Vec::new();
         let Some((state, spare, _)) = self.disk.filter(|_| self.is_admin) else { return out };
         if spare > 0 {
-            out.push((DiskButton::Grow, format!("Use {} more", size(spare as usize))));
+            out.push((DiskButton::Grow, format!("Use {} more", size_of(spare as usize))));
         }
         match state {
             Encrypted::No => out.push((DiskButton::Open(Kind::Encrypt), String::from("Encrypt this disk"))),
@@ -994,7 +1048,7 @@ impl Settings {
         match pressed.map(|(_, (b, _))| b) {
             Some(DiskButton::Grow) => {
                 self.message = Some((true, String::from("Working...")));
-                self.start(|| crate::storage::grow().map(|n| format!("The disk now has {}", size(n as usize))).map_err(String::from));
+                self.start(|| crate::storage::grow().map(|n| format!("The disk now has {}", size_of(n as usize))).map_err(String::from));
             }
             Some(DiskButton::Open(kind)) => {
                 let mut fields = alloc::vec![];
@@ -1016,6 +1070,9 @@ impl Settings {
     }
 
     fn update_button(&self, b: Rect) -> Rect {
+        if duck() {
+            return Rect::new(b.right() - 158 - 18, b.y + 86, 158, 30); // บนแผ่นส้ม
+        }
         Rect::new(b.right() - 158, b.y + 60, 158, 30)
     }
 
@@ -1140,6 +1197,12 @@ impl Settings {
             return;
         }
         match (self.page, key) {
+            (page, Key::Up | Key::Down) if duck() => {
+                let at = NAV.iter().position(|n| n.0 == page).unwrap_or(0);
+                let next = if key == Key::Up { at.saturating_sub(1) } else { (at + 1).min(NAV.len() - 1) };
+                self.show(NAV[next].0);
+            }
+            (_, Key::Escape) if duck() => {}
             (_, Key::Escape) => self.show(Page::Home),
             (Page::Language, Key::Char('\u{8}')) => {
                 self.sample.pop();
@@ -1207,17 +1270,14 @@ impl Settings {
             self.draw_home(c, x, y);
             return;
         }
-        c.fill_rect(Rect::new(x, y, SIDE_W - 14, self.height), SIDE.now());
-        let back = self.back_button();
-        let back = Rect::new(back.x + x, back.y + y, back.w, back.h);
-        c.blend_round(Rect::new(back.x - 7, back.y, back.w, back.h), 8, if self.hot == Some(BACK) { crate::theme::CARD_HOVER.now() } else { crate::theme::CARD.now() }, 255);
-        for i in 0..7 {
-            // ลูกศรย้อนกลับ
-            c.fill_rect(Rect::new(back.x + 8 + i, back.y + 16 - i, 2, 2), TEXT.now());
-            c.fill_rect(Rect::new(back.x + 8 + i, back.y + 16 + i, 2, 2), TEXT.now());
+        if duck() {
+            self.draw_nav(c, x, y);
+        } else {
+            self.draw_back(c, x, y);
         }
         if self.page == Page::Network {
-            self.network.draw(c, x + SIDE_W, y);
+            let at = self.network_at();
+            self.network.draw(c, x + at.0, y + at.1);
             return;
         }
         let b = self.body();
@@ -1237,7 +1297,94 @@ impl Settings {
             Page::Language => self.draw_language(c, x, y, b),
             Page::Storage => self.draw_storage(c, x, y, b),
             Page::Accounts => self.draw_accounts(c, x, y, b),
+            _ if duck() => self.draw_about_tiles(c, b),
             _ => self.draw_about(c, b),
+        }
+    }
+
+    // Ducky: เมนูซ้ายบนพื้นครีม แล้วแผ่นขาวมุมมนของหน้าที่เปิดอยู่
+    fn draw_nav(&self, c: &mut Canvas, x: i32, y: i32) {
+        c.fill_rect(Rect::new(x, y, self.width, self.height), SIDE.now());
+        c.blend_round(Rect::new(x + NAV_W, y, self.width - NAV_W, self.height), 14, PAGE.now(), 255);
+        for (i, (page, icon, _)) in NAV.iter().enumerate() {
+            let r = self.nav_rect(i);
+            let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
+            let here = *page == self.page;
+            if here || self.hot == Some(i) {
+                c.blend_round(r, 16, if here { ACCENT.now() } else { crate::theme::CARD_HOVER.now() }, 255);
+            }
+            let ink = if here { WHITE } else { TEXT.now() };
+            crate::art::draw_tinted(c, r.x + 14, r.y + 9, 18, *icon, ink);
+            let name = PAGES.iter().find(|p| p.0 == *page).map_or("", |p| p.1);
+            c.draw_text_bold(r.x + 44, r.y + 10, name, ink);
+        }
+    }
+
+    // Ducky: แผ่นส้มกับโลโก้ แล้วเรื่องของเครื่องเป็นแผ่นเล็ก ๆ
+    fn draw_about_tiles(&self, c: &mut Canvas, b: Rect) {
+        let hero = Rect::new(b.x, b.y + 42, b.w, 118);
+        // ไล่สีจากส้มเข้มไปส้มอ่อน แล้วตัดมุม
+        for i in 0..hero.w {
+            let part = |from: i32, to: i32| (from + (to - from) * i / hero.w) as u8;
+            c.fill_rect(Rect::new(hero.x + i, hero.y, 1, hero.h), Rgb(part(240, 250), part(112, 172), part(10, 68)));
+        }
+        c.cut_corners(hero, 18, PAGE.now());
+        let plate = Rect::new(hero.x + 16, hero.y + 13, 92, 92);
+        c.blend_round(plate, 20, Rgb(255, 250, 240), 255);
+        crate::art::draw_scaled(c, plate.x + 8, plate.y + 8, 76, Icon::DuckInk.look().1);
+        c.draw_text_scaled(plate.right() + 20, hero.y + 32, "DuckyOS", WHITE, 2);
+        c.draw_text(plate.right() + 20, hero.y + 62, &format!("Version {}", crate::update::VERSION), WHITE);
+        let r = self.update_button(b);
+        c.blend_round(r, 15, Rgb(255, 250, 240), 255);
+        let label = self.update_label().unwrap_or("Working...");
+        c.draw_text_bold(r.x + (r.w - crate::gfx::text_width_bold(label)) / 2, r.y + 7, label, Rgb(150, 70, 0));
+
+        let (sw, sh) = crate::framebuffer::screen_size();
+        let cores = tasks::cores();
+        let disk = crate::storage::info().map_or(String::from("Files are in RAM only"), |d| format!("{} used of {}", size_of(d.used), size_of(d.capacity)));
+        let up = self.up;
+        let tiles = [
+            (Icon::LineLaptop, "Device Name", String::from("duckyos")),
+            (Icon::LineLaptop, "Hardware Model", crate::machine::model()),
+            (Icon::LineChip, "Processor", format!("{} x {}", crate::machine::processor(), cores)),
+            (Icon::LineRam, "Memory", size_of(crate::heap::stats().size)),
+            (Icon::LineDisk, "Disk", disk),
+            (Icon::LineDisplay, "Graphics", crate::gpu::cards().first().map_or(String::from("unknown"), |c| c.summary())),
+            (Icon::LineDisplay, "Screen", format!("{} x {}", sw, sh)),
+            (Icon::LineClock, "Up time", format!("{}:{:02}:{:02}", up / 3600, up / 60 % 60, up % 60)),
+        ];
+        let w = (b.w - 12) / 2;
+        for (i, (icon, label, text)) in tiles.iter().enumerate() {
+            let r = Rect::new(b.x + i as i32 % 2 * (w + 12), hero.bottom() + 14 + i as i32 / 2 * 68, w, 58);
+            c.blend_round(r, 14, crate::theme::CARD.now(), 255);
+            crate::art::draw_tinted(c, r.x + 14, r.y + 15, 28, *icon, ACCENT.now());
+            c.draw_text(r.x + 56, r.y + 11, label, DIM.now());
+            c.draw_text_bold(r.x + 56, r.y + 30, &crate::desktop::fit_text(text, r.w - 74), TEXT.now());
+        }
+        let y = hero.bottom() + 14 + 4 * 68 + 8;
+        let color = if matches!(self.stage, crate::update::Stage::Failed(_)) { BAD.now() } else { TEXT.now() };
+        c.draw_text(b.x, y, &crate::desktop::fit_text(&crate::update::text(&self.stage), b.w), color);
+        match &self.stage {
+            crate::update::Stage::Found(info) => {
+                for (i, note) in info.notes.iter().take(4).enumerate() {
+                    c.draw_text(b.x + 12, y + 22 + i as i32 * 20, &format!("- {}", note), DIM.now());
+                }
+            }
+            _ => {
+                c.draw_text(b.x, y + 24, "Fonts: Inter, Noto Sans Thai (OFL). All licenses: type licenses in Terminal", DIM.now());
+            }
+        }
+    }
+
+    fn draw_back(&self, c: &mut Canvas, x: i32, y: i32) {
+        c.fill_rect(Rect::new(x, y, side_w() - 14, self.height), SIDE.now());
+        let back = self.back_button();
+        let back = Rect::new(back.x + x, back.y + y, back.w, back.h);
+        c.blend_round(Rect::new(back.x - 7, back.y, back.w, back.h), 8, if self.hot == Some(BACK) { crate::theme::CARD_HOVER.now() } else { crate::theme::CARD.now() }, 255);
+        for i in 0..7 {
+            // ลูกศรย้อนกลับ
+            c.fill_rect(Rect::new(back.x + 8 + i, back.y + 16 - i, 2, 2), TEXT.now());
+            c.fill_rect(Rect::new(back.x + 8 + i, back.y + 16 + i, 2, 2), TEXT.now());
         }
     }
 
@@ -1272,15 +1419,21 @@ impl Settings {
 
     fn draw_papers(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
         c.draw_text(b.x, b.y + 42, "Wallpaper (each user has their own)", DIM.now());
+        for (i, name) in ["Ducky", "Classic"].iter().enumerate() {
+            let r = self.style_rect(i);
+            radio(c, Rect::new(r.x + x, r.y + y, r.w, r.h), name, duck() == (i == 0));
+        }
+        let label = self.style_rect(0).x + x - text_width("Look") - 14;
+        c.draw_text(label, self.style_rect(0).y + y + 9, "Look", DIM.now());
         for (i, name) in WALLPAPERS.iter().map(|w| w.name).chain(["Your picture"]).enumerate() {
             let r = self.paper_rect(i);
             let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
             wallpaper::preview(c, i, r);
             if i == self.wallpaper {
-                c.stroke_rect(Rect::new(r.x - 3, r.y - 3, r.w + 6, r.h + 6), ACCENT);
-                c.stroke_rect(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4), ACCENT);
+                c.stroke_rect(Rect::new(r.x - 3, r.y - 3, r.w + 6, r.h + 6), ACCENT.now());
+                c.stroke_rect(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4), ACCENT.now());
             }
-            c.draw_text(r.x + 2, r.bottom() + 6, name, if i == self.wallpaper { ACCENT } else { TEXT.now() });
+            c.draw_text(r.x + 2, r.bottom() + 6, name, if i == self.wallpaper { ACCENT.now() } else { TEXT.now() });
         }
     }
 
@@ -1353,8 +1506,8 @@ impl Settings {
                 let bar = Rect::new(b.x, y + 24, b.w, 16);
                 c.fill_rect(bar, BUTTON.now());
                 let w = (bar.w as u64 * d.used as u64 / d.capacity.max(1) as u64) as i32;
-                c.fill_rect(Rect::new(bar.x, bar.y, w.clamp(2, bar.w), bar.h), ACCENT);
-                let text = format!("{} used of {}  ({}%)", size(d.used), size(d.capacity), d.used * 100 / d.capacity.max(1));
+                c.fill_rect(Rect::new(bar.x, bar.y, w.clamp(2, bar.w), bar.h), ACCENT.now());
+                let text = format!("{} used of {}  ({}%)", size_of(d.used), size_of(d.capacity), d.used * 100 / d.capacity.max(1));
                 c.draw_text(b.x, y + 46, &text, DIM.now());
                 if crate::storage::almost_full().is_some() {
                     // มีที่ให้บรรทัดเดียว (ปุ่มอยู่ติดข้างล่าง): เรื่องนี้สำคัญกว่าชนิดของระบบไฟล์
@@ -1404,7 +1557,7 @@ impl Settings {
         } else {
             for (i, (u, admin, used)) in self.users.iter().take(7).enumerate() {
                 let row = b.y + 48 + i as i32 * 36;
-                c.fill_circle(b.x + 14, row + 14, 13, Rgb(222, 99, 52));
+                c.fill_circle(b.x + 14, row + 14, 13, ACCENT.now());
                 c.draw_char(b.x + 10, row + 6, u.name.as_bytes().first().copied().unwrap_or(b'?').to_ascii_uppercase(), WHITE, None);
                 let you = self.user.as_ref().map_or(false, |me| me.uid == u.uid);
                 c.draw_text(b.x + 38, row, &format!("{}{}", u.name, if you { "  (you)" } else { "" }), TEXT.now());
@@ -1452,8 +1605,8 @@ impl Settings {
             if form.kind == Kind::AddAccount || wifi {
                 let r = at(self.tick_rect());
                 let square = Rect::new(r.x, r.y + 3, 16, 16);
-                c.fill_rect(square, if form.admin { ACCENT } else { crate::theme::FIELD.now() });
-                c.stroke_rect(square, ACCENT);
+                c.fill_rect(square, if form.admin { ACCENT.now() } else { crate::theme::FIELD.now() });
+                c.stroke_rect(square, ACCENT.now());
                 if form.admin {
                     c.draw_char(square.x + 4, square.y, b'x', WHITE, None);
                 }
@@ -1473,7 +1626,7 @@ impl Settings {
         let (sw, sh) = crate::framebuffer::screen_size();
         let lines = [
             ("Processor", format!("{} core{}, x86_64", tasks::cores(), if tasks::cores() == 1 { "" } else { "s" })),
-            ("Memory", format!("{} for the system and programs", size(heap.size))),
+            ("Memory", format!("{} for the system and programs", size_of(heap.size))),
             ("Screen", format!("{} x {}, 32-bit color", sw, sh)),
             ("Graphics", crate::gpu::cards().first().map_or(String::from("unknown"), |c| c.summary())),
             ("Network", String::from(crate::net::status().text())),
@@ -1503,7 +1656,7 @@ impl Settings {
     }
 }
 
-fn size(bytes: usize) -> String {
+fn size_of(bytes: usize) -> String {
     netsettings::size(bytes as u64)
 }
 
@@ -1533,13 +1686,13 @@ fn can_connect(kind: bluetooth::DeviceKind) -> bool {
 }
 
 fn button(c: &mut Canvas, r: Rect, label: &str, primary: bool) {
-    c.blend_round(r, 6, if primary { ACCENT } else { BUTTON.now() }, 255);
+    c.blend_round(r, if duck() { 14 } else { 6 }, if primary { ACCENT.now() } else { BUTTON.now() }, 255);
     c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + (r.h - 16) / 2, label, if primary { WHITE } else { TEXT.now() });
 }
 
 fn field(c: &mut Canvas, r: Rect, text: &str, focused: bool) {
     c.fill_rect(r, crate::theme::FIELD.now());
-    c.stroke_rect(r, if focused { ACCENT } else { LINE.now() });
+    c.stroke_rect(r, if focused { ACCENT.now() } else { LINE.now() });
     // ยาวเกินช่อง = แสดงแค่ท้าย ๆ
     let mut shown = text;
     while text_width(shown) > r.w - 18 {
@@ -1554,12 +1707,16 @@ fn field(c: &mut Canvas, r: Rect, text: &str, focused: bool) {
 }
 
 fn radio(c: &mut Canvas, r: Rect, label: &str, on: bool) {
-    if on {
+    if on && duck() {
+        c.blend_round(r, 14, SELECT.now(), 255);
+    } else if on {
         c.fill_rect(r, SELECT.now());
     }
     let (cx, cy) = (r.x + 16, r.y + r.h / 2);
-    c.fill_circle(cx, cy, 8, if on { ACCENT } else { DIM.now() });
-    c.fill_circle(cx, cy, if on { 3 } else { 6 }, if on { WHITE } else { PAGE.now() });
+    // วงกลมขอบเรียบ: สี่เหลี่ยมมุมมนที่รัศมีเท่าครึ่งด้าน
+    let ring = |c: &mut Canvas, r: i32, color: Rgb| c.blend_round(Rect::new(cx - r, cy - r, 2 * r, 2 * r), r, color, 255);
+    ring(c, 8, if on { ACCENT.now() } else { DIM.now() });
+    ring(c, if on { 3 } else { 6 }, if on { WHITE } else { PAGE.now() });
     c.draw_text(r.x + 34, r.y + (r.h - 16) / 2, label, TEXT.now());
 }
 

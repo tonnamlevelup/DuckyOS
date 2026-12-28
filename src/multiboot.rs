@@ -135,6 +135,19 @@ pub fn has_option(info_addr: usize, option: &str) -> bool {
     found
 }
 
+// แท็ก 2 = ชื่อของตัวบูต ("GRUB 2.12") ตัวบูต UEFI ของเราใส่ชื่อรุ่นของเครื่องมาแทน
+pub fn loader_name(info_addr: usize) -> alloc::string::String {
+    let mut name = alloc::string::String::new();
+    for_each_tag(info_addr, |kind, tag, size| {
+        if kind == 2 && size > 8 {
+            let text = unsafe { core::slice::from_raw_parts((tag + 8) as *const u8, size - 8) };
+            name = alloc::string::String::from_utf8_lossy(text.split(|&b| b == 0).next().unwrap_or(&[])).into_owned();
+        }
+        kind == 2
+    });
+    name
+}
+
 // ไล่ดูแท็กจนเจอแท็ก framebuffer
 pub fn find_framebuffer(info_addr: usize) -> Option<FramebufferInfo> {
     let mut found = None;

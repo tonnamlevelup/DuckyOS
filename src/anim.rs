@@ -9,7 +9,7 @@
 // ภาพเบลอตามการเคลื่อนไหว (motion blur): กล้องถ่ายของที่วิ่งเร็วจะเห็นเป็นทางยาว เพราะเปิดรับแสงอยู่ช่วงหนึ่ง
 // เราทำแบบเดียวกันโดยวางภาพหลายใบตามตำแหน่งในช่วงนั้น ให้น้ำหนักเท่ากันทุกใบ
 
-use crate::gfx::{Canvas, Rect, ROUND};
+use crate::gfx::{Canvas, Rect, round};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -189,11 +189,11 @@ impl Place {
 
 // มุมโค้งของหน้าต่าง: แถวที่ห่างขอบบน (หรือล่าง) edge จุด เนื้อเริ่มห่างจากขอบข้างกี่จุด
 fn inset(edge: i32) -> i32 {
-    let up = ROUND - edge;
+    let up = round() - edge;
     if up <= 0 {
         return 0;
     }
-    (0..ROUND).find(|dx| (ROUND - dx) * (ROUND - dx) + up * up <= ROUND * ROUND + ROUND).unwrap_or(ROUND)
+    (0..round()).find(|dx| (round() - dx) * (round() - dx) + up * up <= round() * round() + round()).unwrap_or(round())
 }
 
 fn draw_funnel(c: &mut Canvas, f: &Funnel, (w, h): (usize, usize), pixels: &[u32], alpha: u32) {
@@ -298,7 +298,12 @@ impl Anim {
             Motion::Off => return None,
             Motion::Fly => (Path::Fly { rect, out }, if out { 230 } else { 270 }),
             // ไอคอนอยู่เหนือหรือชิดขอบบนของหน้าต่าง: ไม่มีที่ให้ไหล
-            Motion::Genie if spot.y + spot.h / 2 > rect.y + 80 => (Path::Genie { rect, spot, out }, 330),
+            Motion::Genie if spot.y + spot.h / 2 > rect.y + 80 && !crate::theme::duck() => (Path::Genie { rect, spot, out }, 330),
+            // Dock อยู่ด้านข้าง: ย่อเข้าไปในไอคอนตรง ๆ
+            Motion::Genie if crate::theme::duck() => {
+                let (from, to) = if out { ((rect, 256), (spot, 90)) } else { ((spot, 90), (rect, 256)) };
+                (Path::Straight { from, to }, 240)
+            }
             _ => {
                 let small = Rect::new(rect.x + rect.w / 20, rect.y + rect.h / 20, rect.w - rect.w / 10, rect.h - rect.h / 10);
                 let (from, to) = if out { ((rect, 256), (small, 0)) } else { ((small, 0), (rect, 256)) };

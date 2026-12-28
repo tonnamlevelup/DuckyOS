@@ -25,7 +25,7 @@ pub const PIXEL_HEIGHT: i32 = DISPLAY_H + 5 * BUTTON_H + 6 * GAP;
 const DIGIT: Tone = BUTTON;
 const OPERATOR: Tone = CARD;
 const CLEAR: Tone = Tone(Rgb(176, 62, 56), Rgb(214, 74, 66));
-const EQUALS: Tone = Tone(ACCENT, ACCENT);
+const EQUALS: Tone = ACCENT;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Action {

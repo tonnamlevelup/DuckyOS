@@ -64,6 +64,38 @@ def netsurf():
     print("NetSurf icons:", len(os.listdir(folder)))
 
 
+def splash():
+    """The start picture: size, palette, then runs (length, colour). The digits: widths, then 4 bits per dot, zlib."""
+    digits = b""
+    for line in run("splash.html"):
+        if line.startswith("SPLASH"):
+            _, w, h, data = line.split()
+            w, h, data = int(w), int(h), base64.b64decode(data)
+            back = data[:3]
+            soft = [tuple(back) if max(abs(a - b) for a, b in zip(data[i:i + 3], back)) < 6 else tuple(min(255, (v + 8) // 16 * 16) for v in data[i:i + 3]) for i in range(0, len(data), 3)]
+            palette = sorted(set(soft))
+            assert len(palette) <= 255, len(palette)
+            out = struct.pack("<HHH", w, h, len(palette)) + b"".join(bytes(c) for c in palette)
+            i = 0
+            while i < len(soft):
+                n = 1
+                while n < 255 and i + n < len(soft) and soft[i + n] == soft[i]:
+                    n += 1
+                out += bytes((n, palette.index(soft[i])))
+                i += n
+            with open(os.path.join(ROOT, "src", "art", "splash.bin"), "wb") as f:
+                f.write(out)
+            print("splash.bin", len(out), "bytes,", len(palette), "colours")
+        elif line.startswith("DIGIT"):
+            _, w, h, data = line.split()
+            dots = [v // 17 for v in base64.b64decode(data)]
+            dots += [0] * (len(dots) % 2)
+            digits += struct.pack("<HH", int(w), int(h)) + bytes(a | b << 4 for a, b in zip(dots[::2], dots[1::2]))
+    with open(os.path.join(ROOT, "src", "art", "clock.bin"), "wb") as f:
+        f.write(struct.pack("<I", len(digits)) + zlib.compress(digits, 9))
+    print("clock.bin", len(digits), "bytes before zlib")
+
+
 def letters_of(name):
     """The characters a TrueType font has (its cmap table, formats 4 and 12)."""
     d = open(os.path.join(ROOT, "third_party", "fonts", name), "rb").read()
@@ -121,7 +153,7 @@ def fonts(page="fonts.html", count=3, target=os.path.join("src", "font_smooth.bi
 
 
 if __name__ == "__main__":
-    wanted = sys.argv[1:] or ["icons", "lake", "netsurf", "fonts"]
+    wanted = sys.argv[1:] or ["icons", "lake", "netsurf", "fonts", "splash"]
     if "netsurf" in wanted:
         netsurf()
     if "fonts" in wanted:
@@ -131,3 +163,5 @@ if __name__ == "__main__":
         icons()
     if "lake" in wanted:
         lake()
+    if "splash" in wanted:
+        splash()

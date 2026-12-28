@@ -26,15 +26,15 @@ const MAX_FILE: usize = 1 << 20; // ไม่ให้บันทึกไฟ�
 pub const PIXEL_WIDTH: i32 = ((GUTTER + VIEW_COLS) * GLYPH_WIDTH) as i32 + 2 * PADDING;
 pub const PIXEL_HEIGHT: i32 = (VIEW_ROWS * GLYPH_HEIGHT) as i32 + 2 * PADDING + STATUS_HEIGHT;
 
-const PAGE: Tone = Tone(Rgb(30, 30, 33), Rgb(255, 255, 255));
+const PAGE: Tone = Tone(Rgb(30, 30, 33), Rgb(255, 255, 255)).duck(Rgb(34, 28, 24), Rgb(255, 255, 255));
 const TEXT: Tone = crate::theme::TEXT;
 const GUTTER_BG: Tone = crate::theme::PAGE;
-const GUTTER_TEXT: Tone = Tone(Rgb(110, 112, 124), Rgb(150, 152, 162));
-const CURRENT_LINE: Tone = Tone(Rgb(42, 44, 52), Rgb(238, 242, 250));
-const CURSOR: Tone = Tone(Rgb(120, 180, 255), Rgb(20, 100, 220));
+const GUTTER_TEXT: Tone = Tone(Rgb(110, 112, 124), Rgb(150, 152, 162)).duck(Rgb(140, 120, 100), Rgb(190, 166, 138));
+const CURRENT_LINE: Tone = Tone(Rgb(42, 44, 52), Rgb(238, 242, 250)).duck(Rgb(52, 43, 36), Rgb(255, 246, 232));
+const CURSOR: Tone = Tone(Rgb(120, 180, 255), Rgb(20, 100, 220)).duck(Rgb(255, 160, 80), Rgb(240, 112, 10));
 const STATUS_BG: Tone = crate::theme::BAR;
-const STATUS_TEXT: Tone = Tone(Rgb(235, 235, 240), Rgb(36, 36, 40));
-const STATUS_DIM: Tone = Tone(Rgb(160, 160, 170), Rgb(100, 102, 112));
+const STATUS_TEXT: Tone = Tone(Rgb(235, 235, 240), Rgb(36, 36, 40)).duck(Rgb(245, 236, 224), Rgb(60, 42, 26));
+const STATUS_DIM: Tone = Tone(Rgb(160, 160, 170), Rgb(100, 102, 112)).duck(Rgb(178, 158, 138), Rgb(140, 110, 80));
 const SELECTION: Tone = crate::theme::SELECT;
 const MATCH: Tone = Tone(Rgb(96, 80, 22), Rgb(255, 232, 140)); // ทุกที่ที่ค้นเจอ
 const FIND_HEIGHT: i32 = 28; // แถบค้นหาหนึ่งแถว
@@ -959,7 +959,7 @@ impl Editor {
         let mut right = x + self.width - 8;
         if let Some((r, _)) = self.buttons().into_iter().find(|b| b.1 == Press::Run) {
             let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
-            c.blend_round(r, 5, crate::theme::ACCENT, 255);
+            c.blend_round(r, 5, crate::theme::ACCENT.now(), 255);
             c.draw_text(r.x + (r.w - crate::gfx::text_width("Run")) / 2, r.y + 1, "Run", crate::gfx::Rgb(255, 255, 255));
             right = r.x - 12;
         }

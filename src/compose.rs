@@ -16,7 +16,7 @@
 
 use crate::anim::Place;
 use crate::framebuffer::Screen;
-use crate::gfx::{Canvas, PixelFormat, Rect, Rgb, ROUND};
+use crate::gfx::{Canvas, PixelFormat, Rect, Rgb, round};
 use crate::h264::Picture;
 use crate::spin::SpinLock;
 use crate::virgl::{self, List, Look, Pen, Quad, Texture, Warp};
@@ -642,7 +642,7 @@ impl Composer {
                     Place::Flat(rect) => (rect, Warp::None),
                 };
                 let mut q = Quad::new(rect);
-                (q.radius, q.alpha, q.warp) = (ROUND as f32, alpha, view);
+                (q.radius, q.alpha, q.warp) = (round() as f32, alpha, view);
                 pen.draw(list, Look::Window, size, &[q]);
             }
             Item::ShotShadow { place, alpha } => {
@@ -653,7 +653,7 @@ impl Composer {
                 let (blur, down) = (34, 14); // เท่ากับเงาของหน้าต่างที่ใช้อยู่
                 let r = blur + down;
                 let mut q = Quad::new(Rect::new(rect.x - r, rect.y - r, rect.w + 2 * r, rect.h + 2 * r));
-                (q.shape, q.radius, q.alpha, q.warp) = (rect, ROUND as f32, 0.46 * alpha, view);
+                (q.shape, q.radius, q.alpha, q.warp) = (rect, round() as f32, 0.46 * alpha, view);
                 q.extra = [blur as f32, down as f32, 0.0, 0.0];
                 pen.draw(list, Look::Shadow, size, &[q]);
             }

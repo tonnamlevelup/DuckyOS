@@ -185,12 +185,23 @@ impl Rect {
 }
 
 // 'a = lifetime: Canvas ยืมก้อนพิกเซลมา จึงมีอายุได้ไม่เกินเจ้าของก้อนนั้น
-pub const ROUND: i32 = 10; // รัศมีมุมหน้าต่าง
-pub type Corners = [u32; (ROUND * ROUND * 4) as usize];
+const ROUND_MOST: i32 = 20;
+static ROUND: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(10);
+pub type Corners = [u32; (ROUND_MOST * ROUND_MOST * 4) as usize];
+
+// รัศมีมุมหน้าต่าง (แต่ละหน้าตาโค้งไม่เท่ากัน) เปลี่ยนได้เฉพาะตอนไม่มีใครกำลังวาด
+pub fn round() -> i32 {
+    ROUND.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_round(radius: i32) {
+    ROUND.store(radius.clamp(1, ROUND_MOST), core::sync::atomic::Ordering::Relaxed);
+}
 
 pub fn corners(r: Rect) -> [Rect; 4] {
-    let (x, y) = (r.right() - ROUND, r.bottom() - ROUND);
-    [(r.x, r.y), (x, r.y), (r.x, y), (x, y)].map(|(x, y)| Rect::new(x, y, ROUND, ROUND))
+    let round = round();
+    let (x, y) = (r.right() - round, r.bottom() - round);
+    [(r.x, r.y), (x, r.y), (r.x, y), (x, y)].map(|(x, y)| Rect::new(x, y, round, round))
 }
 
 // จุดที่ห่างจากมุม (dx, dy) ของมุมทั้งสี่
@@ -598,15 +609,15 @@ impl<'a> Canvas<'a> {
     // มุมโค้งของหน้าต่าง: เก็บภาพข้างใต้ตรงมุมไว้ก่อนวาด แล้วเอากลับมาผสมหลังวาดเสร็จ
     // (แอปวาดเป็นสี่เหลี่ยมเต็มได้เหมือนเดิม ไม่ต้องรู้เรื่องมุม)
     pub fn grab_corners(&self, r: Rect) -> Corners {
-        let mut saved = [0; (ROUND * ROUND * 4) as usize];
+        let (mut saved, round) = ([0; (ROUND_MOST * ROUND_MOST * 4) as usize], round());
         if !self.touches_corners(r) {
             return saved;
         }
-        for dy in 0..ROUND {
-            for dx in 0..ROUND {
+        for dy in 0..round {
+            for dx in 0..round {
                 for (k, (px, py)) in corner_points(r, dx, dy).into_iter().enumerate() {
                     if self.clip.contains(px, py) {
-                        saved[((dy * ROUND + dx) * 4) as usize + k] = self.pixels[self.at(px, py)];
+                        saved[((dy * round + dx) * 4) as usize + k] = self.pixels[self.at(px, py)];
                     }
                 }
             }
@@ -618,16 +629,32 @@ impl<'a> Canvas<'a> {
         if !self.touches_corners(r) {
             return;
         }
-        for dy in 0..ROUND {
-            for dx in 0..ROUND {
-                let cover = corner_cover(ROUND, dx, dy);
+        let round = round();
+        for dy in 0..round {
+            for dx in 0..round {
+                let cover = corner_cover(round, dx, dy);
                 if cover >= 256 {
                     continue;
                 }
                 for (k, (px, py)) in corner_points(r, dx, dy).into_iter().enumerate() {
                     if self.clip.contains(px, py) {
-                        let under = self.format.decode(saved[((dy * ROUND + dx) * 4) as usize + k]);
+                        let under = self.format.decode(saved[((dy * round + dx) * 4) as usize + k]);
                         self.blend_rect(Rect::new(px, py, 1, 1), under, (256 - cover).min(255));
+                    }
+                }
+            }
+        }
+    }
+
+    // ทาสี color ทับนอกวงโค้งของมุมทั้งสี่: ของสี่เหลี่ยมที่วาดไว้แล้วบนพื้นสีนี้กลายเป็นมุมโค้ง
+    pub fn cut_corners(&mut self, r: Rect, radius: i32, color: Rgb) {
+        let radius = radius.min(r.w / 2).min(r.h / 2).max(0);
+        for dy in 0..radius {
+            for dx in 0..radius {
+                let cover = corner_cover(radius, dx, dy);
+                if cover < 256 {
+                    for (px, py) in corner_points(r, dx, dy) {
+                        self.blend_rect(Rect::new(px, py, 1, 1), color, (256 - cover).min(255));
                     }
                 }
             }

@@ -25,7 +25,9 @@ pub fn update() -> bool {
     let on = size > 0 && !data().is_empty();
     // ธีม: OS รุ่นเก่าไม่รู้จักเลขนี้ (คืน -1) = มืดเหมือนเดิม
     let light = rt::syscall(THEME, 0, 0, 0, 0) == 1;
-    let changed = on != crate::smooth::on() || light != crate::theme::light();
+    let duck = rt::syscall(THEME, 1, 0, 0, 0) == 2; // OS รุ่นเก่าไม่เคยตอบ 2
+    let changed = on != crate::smooth::on() || light != crate::theme::light() || duck != crate::theme::duck();
+    crate::theme::set_duck(duck);
     crate::theme::set(light);
     crate::smooth::set(on);
     changed

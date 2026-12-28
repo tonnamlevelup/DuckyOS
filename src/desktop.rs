@@ -44,7 +44,6 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 // แถบเมนูบาง ๆ ด้านบน + Dock ลอยด้านล่าง (แบบ Mac)
-const BAR_H: i32 = 28; // แถบเมนูบนสุดของจอ
 const DOCK_H: i32 = 62;
 const DOCK_GAP: i32 = 8; // Dock ลอยห่างจากขอบล่าง
 const DOCK_SPACE: i32 = DOCK_H + DOCK_GAP + 6; // ความสูงที่หน้าต่างขยายเต็มจอต้องเว้นไว้
@@ -59,8 +58,29 @@ const DOCK_HELD: i32 = 52; // ไอคอนแอปที่กำลัง�
 const DOCK_PULL: i32 = 46; // ลากขึ้นเหนือ Dock เกินเท่านี้ = เอาออก
 const DOCK_GLIDE: i32 = 14; // ไอคอนเลื่อนหลีกทางกัน: จาก 256 ถึง 0 ลดทีละเท่านี้ต่อ tick (~0.18 วินาที)
 const FLIGHT_STEP: i32 = 18; // ไอคอนที่ปล่อยแล้วบินไปที่ของมัน (~0.14 วินาที)
-const TITLE_HEIGHT: i32 = 32;
-const BORDER: i32 = 1;
+
+use crate::theme::duck;
+
+// ---------- ขนาดที่ต่างกันตามหน้าตา (Ducky / แบบเดิม) ----------
+
+// แถบบนสุดของจอ: แบบเดิม = แถบเต็มความกว้าง, Ducky = เม็ดยาสองเม็ดลอยอยู่ในช่วงนี้
+fn bar_h() -> i32 {
+    if duck() { 52 } else { 28 }
+}
+
+fn title_h() -> i32 {
+    if duck() { 44 } else { 32 }
+}
+
+// ขอบซ้าย/ขวา/ล่างของหน้าต่าง: Ducky เป็นกรอบครีมล้อมเนื้อหา
+fn border() -> i32 {
+    if duck() { 8 } else { 1 }
+}
+
+const INNER_ROUND: i32 = 14; // มุมของเนื้อหาในกรอบแบบ Ducky
+const SIDE_GAP: i32 = 12; // Dock ด้านซ้ายห่างจากขอบจอ
+const TIP_ROOM: i32 = 230; // ที่ว่างข้าง Dock ซ้ายสำหรับป้ายชื่อ
+
 const CAPTION_W: i32 = 20; // ปุ่มกลมแดง เหลือง เขียว มุมซ้ายบนแบบ macOS ห่างกันปุ่มละ 20 พิกเซล
 const GRAB: i32 = 5; // ระยะจากขอบหน้าต่างที่จับลากปรับขนาดได้
 const MIN_W: i32 = 300; // หน้าต่างเล็กสุดที่ปรับได้
@@ -68,16 +88,16 @@ const MIN_H: i32 = 180;
 const MENU_ITEM_HEIGHT: i32 = 30;
 
 // ---------- สี (หน้าต่างสว่าง taskbar เข้มโปร่งแสง แบบ Windows 11) ----------
-const TASKBAR: Tone = Tone(Rgb(24, 32, 52), Rgb(236, 238, 244));
-const TASKBAR_TEXT: Tone = Tone(Rgb(240, 240, 244), Rgb(24, 24, 28));
-const TASKBAR_DIM: Tone = Tone(Rgb(160, 162, 170), Rgb(96, 98, 108));
-const PANEL: Tone = Tone(Rgb(36, 38, 44), Rgb(250, 250, 252)); // เมนู Start, เมนูเน็ต, Alt+Tab, แจ้งเตือน
-const PANEL_EDGE: Tone = Tone(Rgb(70, 72, 82), Rgb(200, 202, 210));
+const TASKBAR: Tone = Tone(Rgb(24, 32, 52), Rgb(236, 238, 244)).duck(Rgb(28, 23, 19), Rgb(255, 250, 240));
+const TASKBAR_TEXT: Tone = Tone(Rgb(240, 240, 244), Rgb(24, 24, 28)).duck(Rgb(245, 236, 224), Rgb(60, 42, 26));
+const TASKBAR_DIM: Tone = Tone(Rgb(160, 162, 170), Rgb(96, 98, 108)).duck(Rgb(178, 158, 138), Rgb(140, 110, 80));
+const PANEL: Tone = Tone(Rgb(36, 38, 44), Rgb(250, 250, 252)).duck(Rgb(40, 33, 28), Rgb(255, 250, 240)); // เมนู Start, เมนูเน็ต, Alt+Tab, แจ้งเตือน
+const PANEL_EDGE: Tone = Tone(Rgb(70, 72, 82), Rgb(200, 202, 210)).duck(Rgb(80, 66, 54), Rgb(240, 220, 192));
 const HOVER_DARK: Tone = crate::theme::HOVER; // ไฮไลต์ตรงที่ชี้ (ผสมแบบโปร่งแสง: ขาวบนพื้นเข้ม ดำบนพื้นสว่าง)
-const TITLE_ACTIVE: Tone = Tone(Rgb(40, 40, 44), Rgb(232, 232, 236));
-const TITLE_INACTIVE: Tone = Tone(Rgb(48, 48, 52), Rgb(243, 243, 246));
-const TITLE_TEXT_ACTIVE: Tone = Tone(Rgb(238, 238, 244), Rgb(36, 36, 40));
-const TITLE_TEXT_INACTIVE: Tone = Tone(Rgb(140, 140, 148), Rgb(150, 150, 158));
+const TITLE_ACTIVE: Tone = Tone(Rgb(40, 40, 44), Rgb(232, 232, 236)).duck(Rgb(28, 23, 19), Rgb(255, 250, 240));
+const TITLE_INACTIVE: Tone = Tone(Rgb(48, 48, 52), Rgb(243, 243, 246)).duck(Rgb(34, 28, 24), Rgb(250, 242, 229));
+const TITLE_TEXT_ACTIVE: Tone = Tone(Rgb(238, 238, 244), Rgb(36, 36, 40)).duck(Rgb(245, 236, 224), Rgb(60, 42, 26));
+const TITLE_TEXT_INACTIVE: Tone = Tone(Rgb(140, 140, 148), Rgb(150, 150, 158)).duck(Rgb(140, 124, 108), Rgb(170, 148, 124));
 const BORDER_ACTIVE: Tone = Tone(Rgb(82, 82, 90), Rgb(170, 172, 180));
 const BORDER_INACTIVE: Tone = Tone(Rgb(66, 66, 72), Rgb(198, 200, 206));
 const LIGHTS: [(Caption, Rgb); 3] =
@@ -86,7 +106,7 @@ const LIGHT_OFF: Tone = Tone(Rgb(92, 92, 100), Rgb(200, 200, 206)); // หน้
 const WHITE: Rgb = Rgb(255, 255, 255);
 const BLACK: Rgb = Rgb(0, 0, 0);
 const PAGE_TEXT: Rgb = Rgb(30, 30, 36);
-const ACCENT: Rgb = crate::theme::ACCENT; // สีน้ำเงินหลัก
+const ACCENT: crate::theme::Tone = crate::theme::ACCENT; // สีน้ำเงินหลัก
 
 // แอปที่เปิดในหน้าต่างได้ แต่ละแอปพกสถานะของตัวเองไปด้วย
 // Files { selected } = แบบ enum ที่มีชื่อ field (เหมือน struct เล็ก ๆ อยู่ข้างใน)
@@ -291,14 +311,14 @@ impl Window {
 
     // (ขอบซ้าย/ขวา/ล่าง, แถบชื่อ)
     fn frame(&self) -> (i32, i32) {
-        if self.style == usergfx::Style::Framed { (BORDER, TITLE_HEIGHT) } else { (0, 0) }
+        if self.style == usergfx::Style::Framed { (border(), title_h()) } else { (0, 0) }
     }
 
     fn title_bar(&self) -> Rect {
         if self.style != usergfx::Style::Framed {
             return NO_RECT;
         }
-        Rect::new(self.rect.x, self.rect.y, self.rect.w, TITLE_HEIGHT)
+        Rect::new(self.rect.x, self.rect.y, self.rect.w, title_h())
     }
 
     fn caption_button(&self, which: Caption) -> Rect {
@@ -310,13 +330,22 @@ impl Window {
             Caption::Minimize => 1,
             Caption::Maximize => 2,
         };
+        if duck() {
+            // สามปุ่มมุมมนชิดขวา: ย่อ ขยาย ปิด
+            let from_right = match which {
+                Caption::Close => 0,
+                Caption::Maximize => 1,
+                Caption::Minimize => 2,
+            };
+            return Rect::new(self.rect.right() - border() - 28 - 4 - from_right * 34, self.rect.y + 9, 28, 28);
+        }
         // กรอบที่กดได้ใหญ่กว่าวงกลม (12 พิกเซล) จะได้กดง่าย
-        Rect::new(self.rect.x + 8 + CAPTION_W * i, self.rect.y + BORDER, CAPTION_W, TITLE_HEIGHT - BORDER)
+        Rect::new(self.rect.x + 8 + CAPTION_W * i, self.rect.y + border(), CAPTION_W, title_h() - border())
     }
 
     // กรอบรวมของสามปุ่ม: ชี้ปุ่มไหนก็ขึ้นสัญลักษณ์ครบทั้งสามแบบ macOS
     fn lights(&self) -> Rect {
-        self.caption_button(Caption::Close).union(self.caption_button(Caption::Maximize))
+        self.caption_button(Caption::Close).union(self.caption_button(Caption::Maximize)).union(self.caption_button(Caption::Minimize))
     }
 
     fn content(&self) -> Rect {
@@ -806,7 +835,9 @@ impl Desktop {
         // ตั้งแต่นี้ desktop ไม่ใช่ root แล้ว: เป็น "ไม่มีใคร" จนกว่าจะล็อกอิน
         crate::tasks::set_cred(users::Cred::NOBODY);
         self.login = Some(Login::new());
-        art::load_lake(width, height);
+        crate::theme_choice::start();
+        self.wallpaper = wallpaper::usual();
+        art::load_pictures(width, height);
         self.mark_all();
     }
 
@@ -860,10 +891,10 @@ impl Desktop {
         self.user = user.name;
         self.home = user.home;
         wallpaper::forget(); // รูปของคนก่อน
+        crate::theme_choice::load(); // ก่อนพื้นหลัง: แต่ละหน้าตามีพื้นหลังของตัวเอง
         self.wallpaper = wallpaper::load();
         self.prepare_wallpaper();
         crate::letters::load();
-        crate::theme_choice::load();
         crate::anim::load();
         crate::autolock::load();
         audio::load_settings();
@@ -964,7 +995,7 @@ impl Desktop {
         self.login = Some(login);
         self.user.clear();
         self.home.clear();
-        self.wallpaper = 0;
+        self.wallpaper = wallpaper::usual();
         wallpaper::forget();
         crate::smooth::set(true);
         self.wobbles.clear();
@@ -1057,16 +1088,53 @@ impl Desktop {
 
     // พื้นที่ทำงาน = ใต้แถบเมนู เหนือ Dock (หน้าต่างที่ขยายเต็มจอใช้กรอบนี้)
     fn work(&self) -> Rect {
-        Rect::new(0, BAR_H, self.width, self.height - BAR_H - DOCK_SPACE)
+        if duck() {
+            let left = SIDE_GAP + self.dock_size().2 + 8;
+            return Rect::new(left, bar_h(), self.width - left, self.height - bar_h());
+        }
+        Rect::new(0, bar_h(), self.width, self.height - bar_h() - DOCK_SPACE)
+    }
+
+    // (ไอคอนใน Dock, ระยะจากตัวหนึ่งถึงตัวถัดไป, ความหนาของแผ่น) จอเตี้ยใช้ไอคอนเล็กลง จะได้ใส่ได้หลายตัว
+    fn dock_size(&self) -> (i32, i32, i32) {
+        match (duck(), self.height >= 900) {
+            (false, _) => (DOCK_ICON, DOCK_STEP, DOCK_H),
+            (true, true) => (56, 66, 74),
+            (true, false) => (44, 53, 60),
+        }
+    }
+
+    // กรอบที่กดได้ของไอคอนใน Dock → กรอบของตัวไอคอนเอง
+    fn dock_square(&self, r: Rect) -> Rect {
+        if duck() {
+            Rect::new(SIDE_GAP + (self.dock_size().2 - r.h) / 2, r.y, r.h, r.h)
+        } else {
+            Rect::new(r.x, self.dock_rect().y + DOCK_PAD + DOCK_ICON - r.w, r.w, r.w)
+        }
+    }
+
+    // เม็ดยาสองเม็ดบนสุดของหน้าตา Ducky: ซ้าย = โลโก้กับเมนู, ขวา = สถานะ
+    fn pills(&self) -> [Rect; 2] {
+        let mut out = [NO_RECT; 2];
+        for (r, target) in self.taskbar_targets() {
+            if r.y == 0 {
+                let side = !matches!(target, Target::Logo | Target::Menu(_)) as usize;
+                out[side] = out[side].union(Rect::new(r.x - 6, 9, r.w + 12, 34));
+            }
+        }
+        out
     }
 
     // แถบล่าง: ปุ่มเมนู | แอป | สถานะ เวลา ถังขยะ
     fn menu_bar(&self) -> Rect {
-        Rect::new(0, 0, self.width, BAR_H)
+        Rect::new(0, 0, self.width, bar_h())
     }
 
     // ใส่ได้กี่แอป (เต็มความกว้างจอแล้วพอ)
     fn dock_room(&self) -> usize {
+        if duck() {
+            return ((self.height - 2 * SIDE_GAP - 12 - DOCK_SPLIT) / self.dock_size().1 - 2).max(1) as usize;
+        }
         ((self.width - 40) / DOCK_STEP - 3).max(1) as usize
     }
 
@@ -1118,6 +1186,11 @@ impl Desktop {
         let (x, y) = (self.pointer_x, self.pointer_y);
         let rest = self.dock_rest(count as i32 + 3);
         let above = if from_menu { 8 } else { DOCK_PULL }; // เมนูแอปลอยอยู่ติด Dock
+        if duck() {
+            let inside = x < rest.right() + above && y >= rest.y - 40 && y < rest.bottom();
+            let step = self.dock_size().1;
+            return inside.then(|| ((y - rest.y - 6 - step) / step).clamp(0, pins as i32) as usize);
+        }
         if y < rest.y - above || x < rest.x - 40 || x >= rest.right() + 40 {
             return None;
         }
@@ -1188,6 +1261,9 @@ impl Desktop {
 
     // แผ่นของ Dock ตอนไม่มีเมาส์: กลางจอ กว้างตามจำนวนไอคอน (เมนูแอป + แอป + ถังขยะ)
     fn dock_rest(&self, count: i32) -> Rect {
+        if duck() {
+            return Rect::new(SIDE_GAP, SIDE_GAP, self.dock_size().2, self.height - 2 * SIDE_GAP); // ชิดซ้าย เต็มความสูง
+        }
         let w = count * DOCK_STEP + DOCK_SPLIT + 8;
         Rect::new(((self.width - w) / 2).max(4), self.height - DOCK_GAP - DOCK_H, w, DOCK_H)
     }
@@ -1199,7 +1275,12 @@ impl Desktop {
         let count = self.dock_items().len() as i32 + 2;
         let rest = self.dock_rest(count);
         let (mut icons, mut grown, mut left) = (Vec::with_capacity(count as usize), 0, 0);
-        for i in 0..count {
+        if duck() {
+            // แนวตั้ง: เลขที่คืนคือ y ไอคอนไม่ขยายตามเมาส์ (แผ่นอยู่กับที่ ถังขยะชิดล่าง)
+            let (size, step, _) = self.dock_size();
+            icons.extend((0..count).map(|i| (self.dock_slot(i, count) + (step - size) / 2, size)));
+        }
+        for i in 0..if duck() { 0 } else { count } {
             let start = rest.x + 4 + i * DOCK_STEP + if i == count - 1 { DOCK_SPLIT } else { 0 };
             let far = (self.dock_x - start - DOCK_STEP / 2).abs();
             // ใกล้ = 256 ไกล = 0 แล้วทำให้โค้งนุ่ม (smoothstep: 3t² - 2t³)
@@ -1230,11 +1311,19 @@ impl Desktop {
                     (*x, *size) = (*x + small / 2, *size - small);
                 }
             }
-            let right = plate.right() + part(self.dock_shift.right);
-            plate.x += part(self.dock_shift.left);
-            plate.w = right - plate.x;
+            if !duck() {
+                let right = plate.right() + part(self.dock_shift.right);
+                plate.x += part(self.dock_shift.left);
+                plate.w = right - plate.x;
+            }
         }
         (plate, icons)
+    }
+
+    // Dock แนวตั้ง: ช่องที่ i จาก count เริ่มที่ y เท่าไร (ช่องสุดท้าย = ถังขยะ ชิดล่าง)
+    fn dock_slot(&self, i: i32, count: i32) -> i32 {
+        let step = self.dock_size().1;
+        if i == count - 1 { self.height - SIDE_GAP - 6 - step } else { SIDE_GAP + 6 + i * step }
     }
 
     // ระยะที่ยังเหลือต้องเลื่อน จาก 256: เร็วตอนแรกแล้วค่อย ๆ หยุด
@@ -1246,7 +1335,7 @@ impl Desktop {
     fn dock_places(&self) -> DockPlaces {
         let items = self.dock_items();
         let rest = self.dock_rest(items.len() as i32 + 2);
-        let at = |i: usize| rest.x + 4 + i as i32 * DOCK_STEP;
+        let at = |i: usize| if duck() { self.dock_slot(i as i32, items.len() as i32 + 2) } else { rest.x + 4 + i as i32 * DOCK_STEP };
         DockPlaces {
             left: rest.x,
             right: rest.right(),
@@ -1297,7 +1386,7 @@ impl Desktop {
     // กรอบของไอคอนแอปนี้ใน Dock (target_rect ยาวลงไปถึงขอบจอ)
     fn dock_icon_rect(&self, kind: AppKind) -> Option<Rect> {
         let r = self.target_rect(Target::Dock(kind));
-        (!r.is_empty()).then(|| Rect::new(r.x, self.dock_rect().y + DOCK_PAD + DOCK_ICON - r.w, r.w, r.w))
+        (!r.is_empty()).then(|| self.dock_square(r))
     }
 
     fn fly(&mut self, kind: AppKind, from: Rect, to: Landing) {
@@ -1402,6 +1491,9 @@ impl Desktop {
 
     // เมาส์ขยับหรือเวลาเดิน: Dock ควรขยายไหม (ticks = ผ่านมากี่ tick, 0 = แค่เมาส์ขยับ)
     fn update_dock(&mut self, ticks: i32) {
+        if duck() {
+            return;
+        }
         let rest = self.dock_rest(self.dock_items().len() as i32 + 2);
         let (x, y) = (self.pointer_x, self.pointer_y);
         let top = rest.y - if self.dock_zoom > 0 { DOCK_GROW - DOCK_PAD } else { 0 };
@@ -1427,6 +1519,9 @@ impl Desktop {
     // ส่วนที่ต้องวาดใหม่ตอน Dock ขยาย: แผ่น + ไอคอนที่โผล่พ้นขึ้นไป + ป้ายชื่อ
     fn dock_paint(&self) -> Rect {
         let bar = self.dock_rect();
+        if duck() {
+            return self.dock_area();
+        }
         let y = bar.y - 56;
         Rect::new(bar.x - 70, y, bar.w + 140, self.height - y)
     }
@@ -1438,6 +1533,9 @@ impl Desktop {
     // ส่วนล่างของจอที่ต้องวาดใหม่เมื่อ Dock เปลี่ยน (รวมเงาและป้ายชื่อที่ลอยอยู่ข้างบน)
     // กว้างเต็มจอ เพราะ Dock ที่เพิ่งแคบลงทิ้งรอยเดิมไว้ข้าง ๆ
     fn dock_area(&self) -> Rect {
+        if duck() {
+            return Rect::new(0, bar_h(), SIDE_GAP + self.dock_size().2 + TIP_ROOM, self.height - bar_h()).union(Rect::new(0, 0, SIDE_GAP + self.dock_size().2 + 6, self.height));
+        }
         let y = self.dock_rect().y - 56;
         Rect::new(0, y, self.width, self.height - y)
     }
@@ -1445,8 +1543,11 @@ impl Desktop {
     // คลิก/ชี้ตรงนี้ = แถบเมนูหรือ Dock (ไม่ใช่หน้าต่าง) ใต้ Dock จนสุดขอบจอก็นับ
     fn on_bars(&self, x: i32, y: i32) -> bool {
         let dock = self.dock_rect();
+        if duck() {
+            return self.menu_bar().contains(x, y) || Rect::new(0, dock.y, dock.right(), dock.h).contains(x, y);
+        }
         self.menu_bar().contains(x, y) || Rect::new(dock.x, dock.y, dock.w, self.height - dock.y).contains(x, y)
-            || (self.dock_zoom > 0 && y >= BAR_H && self.taskbar_targets().iter().any(|(r, _)| r.contains(x, y))) // ไอคอนที่ขยายพ้นแผ่น
+            || (self.dock_zoom > 0 && y >= bar_h() && self.taskbar_targets().iter().any(|(r, _)| r.contains(x, y))) // ไอคอนที่ขยายพ้นแผ่น
     }
 
     // บอก scheduler ว่าผู้ใช้กำลังใช้โปรแกรมไหน (เรียกทุกรอบ จึงล็อกตารางงานเฉพาะตอนเปลี่ยน)
@@ -1713,7 +1814,7 @@ impl Desktop {
                 self.bring_to_front(slot);
                 self.mark_all();
             }
-            None => self.open_window(AppKind::Settings, "Settings", App::Settings(Settings::new(page)), settings::PIXEL_WIDTH, settings::PIXEL_HEIGHT),
+            None => self.open_window(AppKind::Settings, "Settings", App::Settings(Settings::new(page)), settings::size().0, settings::size().1),
         }
     }
 
@@ -1741,6 +1842,7 @@ impl Desktop {
         match action {
             Some(settings::Action::Wallpaper(i)) => self.set_wallpaper(i),
             Some(settings::Action::LookChanged) => self.mark_all(),
+            Some(settings::Action::Style(duck)) => self.choose_style(duck),
             Some(settings::Action::PickPicture) => self.pick_picture(),
             Some(settings::Action::Motion(closing)) => self.show_motion(closing),
             Some(settings::Action::Wobble) => {
@@ -1755,6 +1857,39 @@ impl Desktop {
             Some(settings::Action::LanguageChanged) => self.mark_sheet(self.target_rect(Target::Language)),
             None => {}
         }
+    }
+
+    // เปลี่ยนหน้าตาทั้งระบบ: กรอบหน้าต่างหนาไม่เท่ากัน Dock ย้ายที่ เนื้อในหน้าต่างต้องใหญ่เท่าเดิม
+    fn choose_style(&mut self, on: bool) {
+        if on == duck() {
+            return;
+        }
+        self.stop_wobbles();
+        self.end_anim();
+        (self.dock_zoom, self.dock_glide, self.flight, self.drag, self.hot) = (0, 0, None, None, None);
+        let old = (2 * border(), border() + title_h());
+        crate::theme_choice::choose_style(on);
+        let new = (2 * border(), border() + title_h());
+        self.wallpaper = wallpaper::load();
+        for win in self.windows.iter_mut().flatten() {
+            if win.style == usergfx::Style::Framed {
+                let grown = |r: Rect| Rect::new(r.x, r.y, r.w - old.0 + new.0, r.h - old.1 + new.1);
+                win.normal_rect = grown(win.normal_rect);
+                win.rect = grown(win.rect); // เนื้อเท่าเดิม แอปไม่ต้องรู้ (screen_resized จัดเข้าที่ให้อีกที)
+            }
+            if let App::Settings(s) = &mut win.app {
+                s.wallpaper_is(self.wallpaper);
+                let (w, h) = settings::size();
+                win.rect = Rect::new(win.rect.x, win.rect.y, w + new.0, h + new.1);
+                s.resize(w, h);
+                win.placement = Placement::Normal;
+            }
+        }
+        self.screen_resized(crate::display::Layout {
+            main: (self.width as usize, self.height as usize),
+            second: self.second.map(|r| (r.w as usize, r.h as usize)),
+        });
+        self.mark_windows();
     }
 
     // เพิ่งรู้ว่าวิดีโอขนาดเท่าไร: หน้าต่างพอดีกับภาพ ไม่มีขอบดำ
@@ -2002,7 +2137,7 @@ impl Desktop {
             if self.bar_menu.is_some() {
                 self.close_menu();
             }
-            self.mark_sheet(Rect::new(0, 0, self.width / 2, BAR_H));
+            self.mark_sheet(Rect::new(0, 0, self.width / 2, bar_h()));
         }
         if renamed {
             self.mark_sheet(self.dock_area());
@@ -2161,13 +2296,13 @@ impl Desktop {
     }
 
     fn open_styled(&mut self, kind: AppKind, title: &str, app: App, content_w: i32, content_h: i32, style: usergfx::Style, owner: Option<usergfx::Owner>) {
-        let (side, top) = if style == usergfx::Style::Framed { (BORDER, TITLE_HEIGHT) } else { (0, 0) };
+        let (side, top) = if style == usergfx::Style::Framed { (border(), title_h()) } else { (0, 0) };
         let w = content_w + 2 * side;
         let h = content_h + top + side;
         // วางกลางพื้นที่ทำงาน แล้วเหลื่อมบานถัดไปลงขวาทีละ 30 พิกเซล
         let work = self.work();
         let step = (self.opened % 5) * 30 - 60;
-        let x = ((work.w - w) / 2 + step).clamp(0, (work.w - w).max(0));
+        let x = work.x + ((work.w - w) / 2 + step).clamp(0, (work.w - w).max(0));
         let y = work.y + ((work.h - h) / 2 + step).clamp(0, (work.h - h).max(0));
         let (mut x, mut y) = (x, y);
         let parent = owner.and_then(|o| self.windows.iter().flatten().find(|w| matches!(&w.app, App::User(u) if u.id == o.id))).map(|w| w.rect);
@@ -2321,6 +2456,9 @@ impl Desktop {
     // ที่ที่หน้าต่างย่อลงไป: ไอคอนของแอปบนแถบล่าง
     fn dock_spot(&self, kind: AppKind) -> Rect {
         let r = self.target_rect(Target::Dock(kind));
+        if duck() {
+            return if r.is_empty() { Rect::new(SIDE_GAP, self.height / 2, 48, 48) } else { self.dock_square(r) };
+        }
         // กรอบของไอคอนยาวลงไปถึงขอบจอ ตัวไอคอนเองเป็นสี่เหลี่ยมจัตุรัส
         if r.is_empty() { Rect::new(self.width / 2 - 24, self.dock_rect().y, 48, DOCK_H) } else { Rect::new(r.x, r.y, r.w, r.w.min(r.h)) }
     }
@@ -2499,7 +2637,7 @@ impl Desktop {
     // ภาพต้องพอดีจอตอนนี้ (พร้อมอยู่แล้ว = ไม่ทำอะไร)
     fn prepare_wallpaper(&mut self) {
         let size = (self.width as usize, self.height as usize);
-        art::load_lake(size.0, size.1);
+        art::load_pictures(size.0, size.1);
         if self.wallpaper == wallpaper::CUSTOM { wallpaper::prepare(size) } else { wallpaper::rest() }
     }
 
@@ -2664,6 +2802,9 @@ impl Desktop {
             return self.icon_at(x, y).map(|i| self.icon_rect(i));
         };
         let win = self.windows[slot].as_ref()?; // ? = ถ้าเป็น None ก็คืน None ออกจากฟังก์ชันเลย
+        if duck() {
+            return [Caption::Close, Caption::Maximize, Caption::Minimize].into_iter().map(|b| win.caption_button(b)).find(|r| r.contains(x, y));
+        }
         Some(win.lights()).filter(|r| r.contains(x, y))
     }
 
@@ -2715,7 +2856,7 @@ impl Desktop {
                 } else {
                     // ไม่ให้ลากจนแถบชื่อหลุดจอ จะได้ลากกลับมาได้เสมอ
                     let x = (px - offset_x).clamp(-(win.rect.w - 80), width - 80);
-                    let y = (py - offset_y).clamp(work.y, work.bottom() - TITLE_HEIGHT);
+                    let y = (py - offset_y).clamp(work.y, work.bottom() - title_h());
                     if x != win.rect.x || y != win.rect.y {
                         let (id, from) = (win.id, win.rect);
                         win.set_rect(Rect::new(x, y, win.rect.w, win.rect.h));
@@ -2856,7 +2997,7 @@ impl Desktop {
 
     fn stop_wobbles(&mut self) {
         for w in core::mem::take(&mut self.wobbles) {
-            self.mark_moved(shadow_area(w.bend().bounds()));
+            self.mark_moved(w.bend().reach());
         }
     }
 
@@ -2870,14 +3011,14 @@ impl Desktop {
         }
         let mut area = NO_RECT;
         for mut w in core::mem::take(&mut self.wobbles) {
-            area = area.union(shadow_area(w.bend().bounds()));
+            area = area.union(w.bend().reach());
             let slot = self.windows.iter().position(|win| matches!(win, Some(win) if win.id == w.id && !win.minimized && win.placement == Placement::Normal));
             let Some((slot, rect)) = slot.and_then(|s| Some((s, self.windows[s].as_ref()?.rect))) else { continue };
             area = area.union(shadow_area(rect));
             if !w.step(rect) {
                 continue; // นิ่งแล้ว: กลับไปวาดแบบปกติ
             }
-            area = area.union(shadow_area(w.bend().bounds()));
+            area = area.union(w.bend().reach());
             // CPU วาดเอง: บิดจากภาพถ่าย ถ่ายใหม่ 10 ครั้งต่อวินาทีเผื่อเนื้อข้างในเปลี่ยน (การ์ดจอมีภาพสดอยู่แล้ว)
             let now = crate::pic::ticks();
             if !self.layered && (w.picture.is_empty() || now >= w.taken + 10) {
@@ -3247,14 +3388,14 @@ impl Desktop {
     fn open_bar_menu(&mut self, which: usize) {
         let target = if which == LOGO_MENU { Target::Logo } else { Target::Menu(which) };
         let items = self.bar_items(which);
-        self.open_menu(self.target_rect(target).x, BAR_H + 2, items);
+        self.open_menu(self.target_rect(target).x, bar_h() + 2, items);
         self.bar_menu = Some(which);
-        self.mark_sheet(Rect::new(0, 0, self.width / 2, BAR_H));
+        self.mark_sheet(Rect::new(0, 0, self.width / 2, bar_h()));
     }
 
     // เมนูจากแถบบนเปิดอยู่ แล้วเมาส์เลื่อนไปหัวข้ออื่น = เปลี่ยนเมนูตามโดยไม่ต้องคลิก
     fn follow_bar(&mut self) {
-        if self.menu.is_none() || self.bar_menu.is_none() || self.pointer_y >= BAR_H {
+        if self.menu.is_none() || self.bar_menu.is_none() || self.pointer_y >= bar_h() {
             return;
         }
         let (x, y) = (self.pointer_x, self.pointer_y);
@@ -3526,10 +3667,11 @@ impl Desktop {
     // เมนูที่ลอยเหนือ Dock (รู้ความสูงของเมนูก่อน แล้วค่อยวาง)
     fn open_menu_above_dock(&mut self, x: i32, items: Vec<MenuItem>) {
         self.open_menu(x, 0, items);
-        let y = (self.dock_rect().y - 8 - self.menu_rect().h).max(0);
+        let (dock, h) = (self.dock_rect(), self.menu_rect().h);
+        let at = if duck() { (dock.right() + 8, (self.pointer_y - 20).min(self.height - h - 8).max(0)) } else { (x, (dock.y - 8 - h).max(0)) };
         self.mark_sheet(shadowed(self.menu_rect()));
         if let Some(m) = &mut self.menu {
-            m.y = y;
+            (m.x, m.y) = at;
         }
         self.mark_sheet(shadowed(self.menu_rect()));
     }
@@ -3570,7 +3712,7 @@ impl Desktop {
                 }
                 items.push(separator());
                 items.push(item("Battery settings", "", MenuCmd::Page(Page::Battery), true));
-                self.open_menu(self.target_rect(Target::Battery).x, BAR_H + 2, items);
+                self.open_menu(self.target_rect(Target::Battery).x, bar_h() + 2, items);
             }
             Target::Clock => self.open_app("calendar"),
             Target::Downloads => {
@@ -3586,7 +3728,7 @@ impl Desktop {
                     items.push(separator());
                 }
                 items.push(item("Open Downloads folder", "", MenuCmd::OpenDownloads, true));
-                self.open_menu(self.target_rect(Target::Downloads).x, BAR_H + 2, items);
+                self.open_menu(self.target_rect(Target::Downloads).x, bar_h() + 2, items);
             }
             Target::Trash => self.open_trash(),
         }
@@ -3727,7 +3869,7 @@ impl Desktop {
                     items.push(item("Quit", "", MenuCmd::Quit(kind), true));
                 }
                 self.open_menu_above_dock(x, items);
-            } else if y < BAR_H {
+            } else if y < bar_h() {
                 self.open_bar_menu(LOGO_MENU);
             }
             return;
@@ -4298,7 +4440,7 @@ impl Desktop {
         let battery = crate::battery::info();
         if battery != self.battery {
             if battery.is_some() != self.battery.is_some() {
-                self.mark_sheet(Rect::new(self.width / 2, 0, self.width - self.width / 2, BAR_H));
+                self.mark_sheet(Rect::new(self.width / 2, 0, self.width - self.width / 2, bar_h()));
             }
             self.battery = battery;
             self.mark_sheet(self.target_rect(Target::Battery));
@@ -4341,6 +4483,9 @@ impl Desktop {
         let shown = self.clock.map(|c| (c.minute, c.hour, c.day));
         if shown != Some((now.minute, now.hour, now.day)) {
             self.mark_sheet(self.target_rect(Target::Clock));
+            if self.login.is_some() {
+                self.mark(Rect::new(0, 0, self.width, self.height / 2)); // นาฬิกาตัวใหญ่ของหน้าล็อก
+            }
         }
         self.clock = Some(now);
     }
@@ -4546,7 +4691,7 @@ impl Desktop {
                 items.push(if win.see_through() { Item::Float { id, rect } } else { Item::Window { id, rect, radius: 6 } });
                 continue;
             }
-            let radius = if win.placement == Placement::Normal { crate::gfx::ROUND } else { 0 };
+            let radius = if win.placement == Placement::Normal { crate::gfx::round() } else { 0 };
             let bend = self.wobble_of(win).map(|w| w.bend());
             if bend.is_some() {
                 items.push(Item::Bend(bend));
@@ -4589,7 +4734,7 @@ impl Desktop {
         }
         let mut over = Vec::new();
         if let Some(Drag::Band { rect, .. }) = self.drag {
-            over.push(Item::Flat { rect, radius: 2, color: ACCENT, alpha: 0.28 });
+            over.push(Item::Flat { rect, radius: 2, color: ACCENT.now(), alpha: 0.28 });
         }
 
         let sheet = core::mem::replace(&mut self.sheet_dirty, NO_RECT);
@@ -4654,7 +4799,10 @@ impl Desktop {
 
     // แผ่นที่เป็นกระจก: (กรอบ, รัศมีมุม)
     fn glass(&self) -> Vec<(Rect, i32)> {
-        let mut out = vec![(self.menu_bar(), 0), (self.dock_rect(), 18)];
+        let mut out = if duck() { vec![(self.dock_rect(), 24)] } else { vec![(self.menu_bar(), 0), (self.dock_rect(), 18)] };
+        if duck() {
+            out.extend(self.pills().map(|r| (r, 17)));
+        }
         let panels = [
             (self.start_open, self.start_rect()),
             (self.net_menu_open, self.net_menu_rect()),
@@ -4762,7 +4910,7 @@ impl Desktop {
     fn draw_base(&self, c: &mut Canvas) {
         self.draw_wallpaper(c);
         match &self.login {
-            Some(login) => login.draw(c, self.width, self.height),
+            Some(login) => login.draw(c, self.width, self.height, self.clock),
             None => self.draw_icons(c),
         }
     }
@@ -4815,7 +4963,7 @@ impl Desktop {
         // กรอบเลือกไอคอน: ฟ้าโปร่ง + ขอบ
         if let Some(Drag::Band { rect, .. }) = self.drag {
             if !rect.is_empty() {
-                c.blend_rect(rect, ACCENT, 50);
+                c.blend_rect(rect, ACCENT.now(), 50);
                 c.stroke_rect(rect, Rgb(120, 180, 240));
             }
         }
@@ -4847,7 +4995,7 @@ impl Desktop {
         // ไอคอนที่กำลังลาก วาดทับทุกอย่างตามเมาส์
         if let Some(Drag::Icon { index, ghost, .. }) = self.drag {
             if let Some(icon) = self.icons.get(index).filter(|_| !ghost.is_empty()) {
-                draw_desktop_icon(c, ghost, icon, true, false, None);
+                draw_desktop_icon(c, ghost, icon, true, false, None, false);
             }
         }
         // แถวจากแอป Files ที่กำลังลาก: ป้ายไอคอน + ชื่อ
@@ -4908,15 +5056,17 @@ impl Desktop {
     fn taskbar_targets(&self) -> Vec<(Rect, Target)> {
         let mut out = Vec::new();
         // แถบเมนู: โลโก้ชิดซ้าย จากขวาไปซ้าย = วันเวลา, เน็ต, เสียง, ภาษา
-        out.push((Rect::new(8, 0, 36, BAR_H), Target::Logo));
-        let mut x = 46;
+        // (Ducky: เริ่มหลัง Dock ที่อยู่ซ้าย และเว้นขอบขวาให้เม็ดยา)
+        let (left, right) = if duck() { (SIDE_GAP + self.dock_size().2 + 18, 18) } else { (8, 8) };
+        out.push((Rect::new(left, 0, 36, bar_h()), Target::Logo));
+        let mut x = left + 38;
         for (i, title) in self.bar_titles().into_iter().enumerate() {
             let w = if i == 0 { crate::gfx::text_width_bold(&title) } else { text_width(&title) } + 16;
-            out.push((Rect::new(x, 0, w, BAR_H), Target::Menu(i)));
+            out.push((Rect::new(x, 0, w, bar_h()), Target::Menu(i)));
             x += w;
         }
-        let clock = Rect::new(self.width - 8 - 136, 0, 136, BAR_H);
-        let small = |right: i32, w: i32| Rect::new(right - 2 - w, 0, w, BAR_H);
+        let clock = Rect::new(self.width - right - 136, 0, 136, bar_h());
+        let small = |right: i32, w: i32| Rect::new(right - 2 - w, 0, w, bar_h());
         let battery = small(clock.x, 76);
         let net = small(if self.battery.is_some() { battery.x } else { clock.x }, 36);
         let sound = small(net.x, 36);
@@ -4932,6 +5082,9 @@ impl Desktop {
         let (dock, icons) = self.dock_layout();
         let at = |i: usize| {
             let (x, size) = icons[i];
+            if duck() {
+                return Rect::new(0, x, dock.right(), size); // กดได้ตั้งแต่ขอบซ้ายสุดของจอ
+            }
             let y = dock.y + (DOCK_PAD + DOCK_ICON - size).min(0);
             Rect::new(x, y, size, self.height - y)
         };
@@ -4950,7 +5103,9 @@ impl Desktop {
 
     // พื้นที่ที่ต้องวาดใหม่เมื่อไฮไลต์เปลี่ยน: ไอคอนใน Dock มีป้ายชื่อลอยอยู่ข้างบน ต้องรวมไปด้วย
     fn hot_area(&self, r: Rect) -> Rect {
-        if r.bottom() == self.height { // มีแต่ไอคอนใน Dock ที่กรอบยาวถึงขอบล่างของจอ
+        if duck() && r.x == 0 && r.y > 0 && r.w == SIDE_GAP + self.dock_size().2 {
+            Rect::new(0, r.y - 6, r.w + TIP_ROOM, r.h + 12)
+        } else if !duck() && r.bottom() == self.height { // มีแต่ไอคอนใน Dock ที่กรอบยาวถึงขอบล่างของจอ
             Rect::new(r.x - 90, r.y - 34, r.w + 180, r.h + 34)
         } else {
             r
@@ -4984,7 +5139,16 @@ impl Desktop {
         if !see_top && !see_dock {
             return;
         }
-        if see_top {
+        if duck() {
+            // แผ่นทึบมีเงานุ่ม (การ์ดจอทำเงาให้เองเมื่อเป็นคนประกอบฉาก)
+            let plates = self.pills().map(|r| (r, 17));
+            for (r, round) in plates.into_iter().filter(|_| see_top).chain([(bar, 24)].into_iter().filter(|_| see_dock)) {
+                if !self.layered {
+                    c.blend_round(Rect::new(r.x - 2, r.y + 1, r.w + 4, r.h + 4), round + 2, Rgb(110, 60, 0), 34);
+                }
+                c.blend_round(r, round, TASKBAR.now(), 255);
+            }
+        } else if see_top {
             // กระจกบาง ๆ (ธีมสว่างทึบกว่า ตัวหนังสือเข้มจะได้อ่านออกบนภาพมืด)
             let alpha = match (self.layered, crate::theme::light()) {
                 (false, true) => 214,
@@ -4994,7 +5158,7 @@ impl Desktop {
             };
             c.blend_rect(top, TASKBAR.now(), alpha);
         }
-        if see_dock {
+        if see_dock && !duck() {
             // แผ่นกระจกลอย: เงา ขอบสว่าง แล้วเนื้อกระจก
             if !self.layered {
                 c.blend_round(Rect::new(bar.x - 3, bar.y, bar.w + 6, bar.h + 5), 20, BLACK, 46);
@@ -5007,8 +5171,24 @@ impl Desktop {
                 continue;
             }
             let hover = self.hot == Some(r);
+            let square = if r.y == 0 { r } else { self.dock_square(r) };
+            let r = if duck() && r.y == 0 { Rect::new(r.x, 12, r.w, 28) } else { r }; // เนื้อของเม็ดยา
             // ไอคอนใหญ่ที่เมาส์ชี้อยู่ยกขึ้น + ป้ายชื่อลอยข้างบน
             let icon = |c: &mut Canvas, look: (Rgb, char), lifted: bool, name: &str| {
+                if duck() {
+                    let (x, y, size) = (square.x + if lifted { 4 } else { 0 }, square.y, square.w);
+                    if size == self.dock_size().0 || !art::draw_scaled(c, x, y, size, look.1) {
+                        draw_icon(c, x, y, size, look);
+                    }
+                    if hover && !self.start_open {
+                        let w = text_width(name) + 24;
+                        let tip = Rect::new(bar.right() + 10, y + (size - 30) / 2, w.min(TIP_ROOM - 14), 30);
+                        // สีเข้มทั้งสองธีม: ลอยอยู่บนหน้าต่างสีขาวก็ยังเห็น
+                        c.blend_round(tip, 15, Rgb(60, 42, 26), 255);
+                        c.draw_text(tip.x + 12, tip.y + 7, &fit_text(name, tip.w - 20), Rgb(255, 250, 240));
+                    }
+                    return;
+                }
                 // ขยายอยู่แล้วไม่ต้องยกอีก (ยก = ทางสำรองของเครื่องที่ช้า)
                 let y = bar.y + DOCK_PAD + DOCK_ICON - r.w - if lifted && self.dock_zoom == 0 { 5 } else { 0 };
                 if r.w == DOCK_ICON || !art::draw_scaled(c, r.x, y, r.w, look.1) {
@@ -5020,7 +5200,7 @@ impl Desktop {
             };
             let glow = |c: &mut Canvas, on: bool| {
                 if on {
-                    c.blend_round(Rect::new(r.x, r.y + 3, r.w, r.h - 6), 6, HOVER_DARK.now(), 40);
+                    c.blend_round(Rect::new(r.x, r.y + 3, r.w, r.h - 6), if duck() { 11 } else { 6 }, HOVER_DARK.now(), 40);
                 }
             };
             match target {
@@ -5029,9 +5209,9 @@ impl Desktop {
                     let titles = self.bar_titles();
                     let Some(title) = titles.get(i) else { continue }; // โปรแกรมเพิ่งเปลี่ยนเมนู รอบหน้าวาดใหม่
                     if i == 0 {
-                        c.draw_text_bold(r.x + 8, 6, title, TASKBAR_TEXT.now());
+                        c.draw_text_bold(r.x + 8, r.y + 6, title, TASKBAR_TEXT.now());
                     } else {
-                        c.draw_text(r.x + 8, 6, title, TASKBAR_TEXT.now());
+                        c.draw_text(r.x + 8, r.y + 6, title, TASKBAR_TEXT.now());
                     }
                 }
                 Target::Logo => {
@@ -5046,7 +5226,12 @@ impl Desktop {
                     if !self.flight.as_ref().is_some_and(|f| f.kind == kind && f.to == Landing::Dock) {
                         icon(c, kind.icon(), hover, kind.name());
                     }
-                    if self.windows.iter().flatten().any(|w| w.kind == kind) {
+                    if duck() && self.windows.iter().flatten().any(|w| w.kind == kind) {
+                        // แถบส้มที่ขอบแผ่น = เปิดอยู่ (ยาวกว่า = กำลังใช้)
+                        let used = self.active_window().and_then(|s| self.windows[s].as_ref()).is_some_and(|w| w.kind == kind);
+                        let h = if used { 28 } else { 14 };
+                        c.blend_round(Rect::new(bar.x + 1, square.y + (square.h - h) / 2, 4, h), 2, ACCENT.now(), 255);
+                    } else if self.windows.iter().flatten().any(|w| w.kind == kind) {
                         // จุดใต้ไอคอน = เปิดอยู่
                         c.blend_round(Rect::new(r.x + r.w / 2 - 2, bar.bottom() - 7, 4, 4), 2, TASKBAR_TEXT.now(), 230);
                     }
@@ -5054,7 +5239,9 @@ impl Desktop {
                 Target::Trash => {
                     // ลากของมาวาง = ทิ้ง (ยกขึ้นตอนลากมาชี้)
                     let over = self.drag_carries_files() && self.over_trash(self.pointer_x, self.pointer_y);
-                    if over {
+                    if over && duck() {
+                        c.blend_round(Rect::new(square.x - 4, square.y - 4, square.w + 8, square.h + 8), 14, ACCENT.now(), 70);
+                    } else if over {
                         c.blend_round(Rect::new(r.x - 2, bar.y + 4, r.w + 4, bar.h - 8), 8, WHITE, 60);
                     }
                     icon(c, if self.trash_full { Icon::TrashFull } else { Icon::Trash }.look(), hover || over, "Trash");
@@ -5103,7 +5290,7 @@ impl Desktop {
                 }
             }
         }
-        if see_dock {
+        if see_dock && !duck() {
             let trash = self.target_rect(Target::Trash);
             c.blend_rect(Rect::new(trash.x - (DOCK_SPLIT + DOCK_STEP - DOCK_ICON) / 2, bar.y + 12, 1, bar.h - 24), HOVER_DARK.now(), if crate::theme::light() { 40 } else { 90 });
         }
@@ -5130,6 +5317,9 @@ impl Desktop {
     fn start_rect(&self) -> Rect {
         let (w, h) = (552, 480);
         let dock = self.dock_rect();
+        if duck() {
+            return Rect::new(dock.right() + 12, bar_h(), w, h); // ข้าง Dock ใต้เม็ดยาซ้าย
+        }
         Rect::new(((self.width - w) / 2).max(0), dock.y - 10 - h, w, h) // ลอยกลางจอเหนือ Dock
     }
 
@@ -5233,8 +5423,9 @@ impl Desktop {
         let m = self.start_rect();
         draw_panel(c, m);
         let s = Rect::new(m.x + 24, m.y + 18, m.w - 48, 34);
-        c.blend_round(s, 8, crate::theme::FIELD.now(), 255);
-        draw_magnifier(c, s.x + 12, s.y + 10, crate::theme::FIELD.now());
+        let (field, soft) = if duck() { (crate::theme::BUTTON.now(), 17) } else { (crate::theme::FIELD.now(), 8) };
+        c.blend_round(s, soft, field, 255);
+        draw_magnifier(c, s.x + 12, s.y + 10, field);
         let n = if self.start_search.is_empty() {
             c.draw_text(s.x + 38, s.y + 9, "Search apps, files and the web", TASKBAR_DIM.now());
             0
@@ -5285,8 +5476,13 @@ impl Desktop {
         }
         // แถบล่าง: ผู้ใช้
         let y = m.bottom() - 48;
-        c.blend_rect(Rect::new(m.x + 1, y, m.w - 2, 47), BLACK, if crate::theme::light() { 14 } else { 50 });
-        c.fill_circle(m.x + 40, y + 24, 13, Rgb(90, 96, 112));
+        if duck() {
+            c.fill_rect(Rect::new(m.x + 24, y, m.w - 48, 1), PANEL_EDGE.now());
+            c.blend_round(Rect::new(m.x + 27, y + 11, 26, 26), 13, ACCENT.now(), 255);
+        } else {
+            c.blend_rect(Rect::new(m.x + 1, y, m.w - 2, 47), BLACK, if crate::theme::light() { 14 } else { 50 });
+            c.fill_circle(m.x + 40, y + 24, 13, Rgb(90, 96, 112));
+        }
         c.draw_char(m.x + 36, y + 16, self.user.bytes().next().unwrap_or(b'?'), WHITE, None);
         c.draw_text(m.x + 62, y + 16, &self.user, TASKBAR_TEXT.now());
     }
@@ -5296,7 +5492,7 @@ impl Desktop {
     fn net_menu_rect(&self) -> Rect {
         let net = self.target_rect(Target::Net);
         let h = NET_MENU_ACTIONS_TOP + self.net_menu_labels().len() as i32 * MENU_ITEM_HEIGHT + 8;
-        Rect::new((net.right() - 270).max(0), BAR_H + 6, 270, h)
+        Rect::new((net.right() - 270).max(0), bar_h() + 6, 270, h)
     }
 
     fn net_menu_labels(&self) -> Vec<&'static str> {
@@ -5344,7 +5540,7 @@ impl Desktop {
 
     fn sound_menu_rect(&self) -> Rect {
         let icon = self.target_rect(Target::Sound);
-        Rect::new((icon.right() - 270).max(0), BAR_H + 6, 270, 146)
+        Rect::new((icon.right() - 270).max(0), bar_h() + 6, 270, 146)
     }
 
     fn volume_slider(&self) -> Rect {
@@ -5417,7 +5613,7 @@ impl Desktop {
 
     fn toast_rect(&self) -> Rect {
         let w = self.toast.as_ref().map(|(t, _)| text_width(t)).unwrap_or(0).max(text_width("Notification")) + 40;
-        Rect::new(self.width - w - 14, BAR_H + 10, w, 60) // แจ้งเตือนมุมขวาบนแบบ Mac
+        Rect::new(self.width - w - 14, bar_h() + 10, w, 60) // แจ้งเตือนมุมขวาบนแบบ Mac
     }
 
     // ---------- Alt+Tab ----------
@@ -5441,8 +5637,8 @@ impl Desktop {
             let item = Rect::new(r.x + 12 + (i - first) as i32 * 168, r.y + 12, 160, 126);
             if i == *selected {
                 c.blend_rect(item, HOVER_DARK.now(), 30);
-                c.stroke_rect(item, Rgb(76, 160, 255));
-                c.stroke_rect(Rect::new(item.x + 1, item.y + 1, item.w - 2, item.h - 2), Rgb(76, 160, 255));
+                c.stroke_rect(item, ACCENT.now());
+                c.stroke_rect(Rect::new(item.x + 1, item.y + 1, item.w - 2, item.h - 2), ACCENT.now());
             }
             draw_icon(c, item.x + 52, item.y + 18, 56, win.kind.icon());
             let label = fit_text(&win.title, item.w - 12);
@@ -6037,7 +6233,7 @@ impl Desktop {
             self.mark_sheet(shadowed(self.menu_rect()));
             self.menu = None;
             if self.bar_menu.take().is_some() {
-                self.mark_sheet(Rect::new(0, 0, self.width / 2, BAR_H));
+                self.mark_sheet(Rect::new(0, 0, self.width / 2, bar_h()));
             }
         }
     }
@@ -6228,9 +6424,10 @@ impl Desktop {
                 continue;
             }
             if it.enabled && (self.hot == Some(r) || (self.hot.is_none() && m.pick == Some(i))) {
-                c.blend_rect(r, ACCENT, 200); // รายการที่ชี้อยู่: แถบสีน้ำเงินแบบ Mac
+                c.blend_round(r, 7, ACCENT.now(), if duck() { 255 } else { 200 }); // รายการที่ชี้อยู่
             }
-            let color = if it.enabled { TASKBAR_TEXT.now() } else { TASKBAR_DIM.now() };
+            let lit = duck() && it.enabled && (self.hot == Some(r) || (self.hot.is_none() && m.pick == Some(i)));
+            let color = if lit { WHITE } else if it.enabled { TASKBAR_TEXT.now() } else { TASKBAR_DIM.now() };
             c.draw_text(r.x + 12, r.y + 6, &it.label, color);
             if !it.hint.is_empty() {
                 c.draw_text(r.right() - 10 - text_width(&it.hint), r.y + 6, &it.hint, TASKBAR_DIM.now());
@@ -6249,7 +6446,7 @@ impl Desktop {
             }
             // filter บน Option: เอาข้อความที่พิมพ์อยู่ถ้ากำลังเปลี่ยนชื่อไอคอนนี้
             let rename = self.renaming.as_ref().filter(|(j, _)| *j == i).map(|(_, t)| (t.as_str(), self.rename_fresh));
-            draw_desktop_icon(c, r, icon, self.icon_chosen(i), self.hot == Some(r), rename);
+            draw_desktop_icon(c, r, icon, self.icon_chosen(i), self.hot == Some(r), rename, wallpaper::is_bright(self.wallpaper));
         }
     }
 }
@@ -6260,7 +6457,7 @@ fn icon_paint_area(r: Rect) -> Rect {
 
 // วาดไอคอนไฟล์หนึ่งตัว: รูปกระดาษ + ชื่อสองบรรทัดใต้รูป
 // เลือกอยู่ = กรอบเทารอบรูป + ชื่อมีพื้นน้ำเงิน (แบบ Mac)
-fn draw_desktop_icon(c: &mut Canvas, r: Rect, icon: &DesktopIcon, selected: bool, hot: bool, rename: Option<(&str, bool)>) {
+fn draw_desktop_icon(c: &mut Canvas, r: Rect, icon: &DesktopIcon, selected: bool, hot: bool, rename: Option<(&str, bool)>, bright: bool) {
     let name = icon.name.as_str();
     let pic = Rect::new(r.x + (r.w - 48) / 2, r.y + 2, 48, 46);
     if selected {
@@ -6278,7 +6475,7 @@ fn draw_desktop_icon(c: &mut Canvas, r: Rect, icon: &DesktopIcon, selected: bool
         // กล่องพิมพ์ชื่อ: พื้นขาว ตัวดำ + เคอร์เซอร์ ยาวเกินกล่องแสดงแค่ท้าย ๆ
         let b = Rect::new(r.x - 14, r.y + 50, r.w + 28, 20);
         c.fill_rect(b, WHITE);
-        c.stroke_rect(b, ACCENT);
+        c.stroke_rect(b, ACCENT.now());
         let mut shown = text;
         while text_width(shown) > b.w - 10 {
             let mut chars = shown.chars();
@@ -6287,7 +6484,7 @@ fn draw_desktop_icon(c: &mut Canvas, r: Rect, icon: &DesktopIcon, selected: bool
         }
         if fresh {
             // ทั้งชื่อถูกเลือก: พื้นสีฟ้า ตัวขาว (พิมพ์แล้วแทนทั้งหมด)
-            c.fill_rect(Rect::new(b.x + 3, b.y + 2, text_width(shown) + 2, 16), ACCENT);
+            c.fill_rect(Rect::new(b.x + 3, b.y + 2, text_width(shown) + 2, 16), ACCENT.now());
             c.draw_text(b.x + 4, b.y + 2, shown, WHITE);
         } else {
             c.draw_text(b.x + 4, b.y + 2, shown, PAGE_TEXT);
@@ -6299,7 +6496,10 @@ fn draw_desktop_icon(c: &mut Canvas, r: Rect, icon: &DesktopIcon, selected: bool
         let w = text_width(line);
         let (x, y) = (r.x + (r.w - w) / 2, r.y + 50 + n as i32 * 16);
         if selected {
-            c.fill_rect(Rect::new(x - 3, y, w + 6, 16), ACCENT);
+            c.fill_rect(Rect::new(x - 3, y, w + 6, 16), ACCENT.now());
+        } else if bright {
+            c.draw_text(x, y, line, Rgb(70, 44, 20)); // พื้นหลังครีมกับส้ม: ตัวเข้มอ่านง่ายกว่า
+            continue;
         } else {
             c.draw_text(x + 1, y + 1, line, BLACK); // เงาดำให้อ่านออกบนพื้นหลังทุกสี
         }
@@ -6413,7 +6613,7 @@ fn draw_speaker(c: &mut Canvas, x: i32, y: i32, sound: &audio::Info) {
 pub(crate) fn draw_slider(c: &mut Canvas, r: Rect, percent: u8, dim: bool) {
     let at = r.w * percent.min(100) as i32 / 100;
     c.fill_rect(r, Rgb(150, 154, 166));
-    c.fill_rect(Rect::new(r.x, r.y, at, r.h), if dim { Rgb(110, 114, 126) } else { ACCENT });
+    c.fill_rect(Rect::new(r.x, r.y, at, r.h), if dim { Rgb(110, 114, 126) } else { ACCENT.now() });
     c.fill_rect(Rect::new(r.x + at - 4, r.y - 5, 8, r.h + 10), BLACK);
     c.fill_rect(Rect::new(r.x + at - 3, r.y - 4, 6, r.h + 8), WHITE);
 }
@@ -6508,7 +6708,7 @@ fn shadow_area(r: Rect) -> Rect {
 // เงานุ่ม ๆ: ทาสีดำโปร่งแสงซ้อนกันหลายชั้น ตรงกลางเข้มกว่าขอบ (ต้องไม่เกิน shadow_area) strength 256 = เข้มเต็ม
 fn draw_shadow(c: &mut Canvas, r: Rect, strength: u32) {
     for (grow, down, alpha) in [(8, 6, 12), (6, 5, 14), (4, 4, 18), (2, 3, 24), (1, 1, 30)] {
-        c.blend_round(Rect::new(r.x - grow, r.y - grow + down, r.w + 2 * grow, r.h + 2 * grow), 10 + grow, BLACK, alpha * strength / 256);
+        c.blend_round(Rect::new(r.x - grow, r.y - grow + down, r.w + 2 * grow, r.h + 2 * grow), crate::gfx::round() + grow, BLACK, alpha * strength / 256);
     }
 }
 
@@ -6543,9 +6743,89 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>, p
         }
         return;
     }
+    if duck() {
+        draw_duck_frame(c, win, focused, hot);
+    } else {
+        draw_frame(c, win, focused, hot);
+    }
+
+    // เนื้อหาแอป: จำกัดการวาดไว้ในกรอบเนื้อหา (แอปวาดเกินกรอบก็ไม่ทับแถบชื่อ/หน้าต่างอื่น)
+    let content = win.content();
+    let saved = c.clip();
+    c.set_clip(saved.intersect(content));
+    if !c.clip().is_empty() {
+        match &win.app {
+            App::Terminal(t) => t.draw(c, content.x, content.y, focused),
+            App::Files(f) => f.draw(c, content),
+            App::Editor(e) => e.draw(c, content.x, content.y, focused),
+            App::Store(s) => s.draw(c, content.x, content.y),
+            App::TaskManager(t) => t.draw(c, content.x, content.y),
+            App::Settings(s) => s.draw(c, content.x, content.y),
+            App::Viewer(v) => v.draw(c, content.x, content.y),
+            App::Player(p) => p.draw(c, content.x, content.y),
+            App::Video(v) => v.draw(c, content.x, content.y),
+            App::User(u) => u.draw(c, content.x, content.y, plain),
+        }
+        if duck() {
+            c.cut_corners(content, INNER_ROUND, title_color(focused));
+        }
+    }
+    c.set_clip(saved);
+    if rounded {
+        c.round_corners(r, &under);
+    }
+}
+
+fn title_color(focused: bool) -> Rgb {
+    if focused { TITLE_ACTIVE.now() } else { TITLE_INACTIVE.now() }
+}
+
+// กรอบแบบ Ducky: แผ่นครีมทั้งบาน ชื่อตัวใหญ่ชิดซ้าย ปุ่มมุมมนชิดขวา
+fn draw_duck_frame(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
+    let r = win.rect;
+    c.fill_rect(r, title_color(focused));
+    let ink = if focused { TITLE_TEXT_ACTIVE.now() } else { TITLE_TEXT_INACTIVE.now() };
+    let room = win.lights().x - 12 - (r.x + 20);
+    if crate::gfx::text_width_big(&win.title) <= room {
+        c.draw_text_scaled(r.x + 20, r.y + 8, &win.title, ink, 2);
+    } else {
+        c.draw_text_bold(r.x + 20, r.y + 15, &fit_text(&win.title, room - 16), ink);
+    }
+    for which in [Caption::Minimize, Caption::Maximize, Caption::Close] {
+        let b = win.caption_button(which);
+        let disabled = which == Caption::Maximize && !win.resizable();
+        let hover = hot == Some(b) && !disabled;
+        let (back, mark) = match which {
+            Caption::Close if focused || hover => (ACCENT.now(), WHITE),
+            _ => (if hover { crate::theme::CARD_HOVER.now() } else { crate::theme::BUTTON.now() }, if disabled { crate::theme::FAINT.now() } else { ink }),
+        };
+        c.blend_round(b, 10, back, 255);
+        let (x, y) = (b.x + 9, b.y + 9); // สัญลักษณ์ในช่อง 10 x 10
+        match which {
+            Caption::Minimize => c.fill_rect(Rect::new(x, y + 5, 10, 2), mark),
+            Caption::Maximize => {
+                let full = win.placement == Placement::Maximized;
+                for i in 0..if full { 2 } else { 1 } {
+                    let s = Rect::new(x + i * 3, y + 3 * (full as i32 - i), if full { 8 } else { 10 }, if full { 8 } else { 10 });
+                    c.stroke_rect(s, mark);
+                }
+            }
+            Caption::Close => {
+                for i in 0..10 {
+                    c.fill_rect(Rect::new(x + i, y + i, if i < 9 { 2 } else { 1 }, 1), mark);
+                    c.fill_rect(Rect::new(x + 9 - i, y + i, if i > 0 { 2 } else { 1 }, 1), mark);
+                }
+            }
+        }
+    }
+}
+
+// กรอบแบบเดิม (แนว macOS)
+fn draw_frame(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
+    let r = win.rect;
     c.fill_rect(r, if focused { BORDER_ACTIVE.now() } else { BORDER_INACTIVE.now() });
-    let title_bg = if focused { TITLE_ACTIVE.now() } else { TITLE_INACTIVE.now() };
-    c.fill_rect(Rect::new(r.x + BORDER, r.y + BORDER, r.w - 2 * BORDER, TITLE_HEIGHT - BORDER), title_bg);
+    let title_bg = title_color(focused);
+    c.fill_rect(Rect::new(r.x + border(), r.y + border(), r.w - 2 * border(), title_h() - border()), title_bg);
 
     // ไอคอน + ชื่อ อยู่กลางแถบแบบ macOS (หน้าต่างแคบ = ขยับขวาพอไม่ให้ทับปุ่ม)
     let lights = win.lights();
@@ -6560,7 +6840,7 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>, p
     for (which, color) in LIGHTS {
         let b = win.caption_button(which);
         let disabled = which == Caption::Maximize && !win.resizable();
-        let (x, y) = (b.x + (b.w - 12) / 2, r.y + (TITLE_HEIGHT - 12) / 2);
+        let (x, y) = (b.x + (b.w - 12) / 2, r.y + (title_h() - 12) / 2);
         c.blend_round(Rect::new(x, y, 12, 12), 6, if (focused || hover) && !disabled { color } else { LIGHT_OFF.now() }, 255);
         if !hover || disabled {
             continue;
@@ -6589,29 +6869,6 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>, p
                 }
             }
         }
-    }
-
-    // เนื้อหาแอป: จำกัดการวาดไว้ในกรอบเนื้อหา (แอปวาดเกินกรอบก็ไม่ทับแถบชื่อ/หน้าต่างอื่น)
-    let content = win.content();
-    let saved = c.clip();
-    c.set_clip(saved.intersect(content));
-    if !c.clip().is_empty() {
-        match &win.app {
-            App::Terminal(t) => t.draw(c, content.x, content.y, focused),
-            App::Files(f) => f.draw(c, content),
-            App::Editor(e) => e.draw(c, content.x, content.y, focused),
-            App::Store(s) => s.draw(c, content.x, content.y),
-            App::TaskManager(t) => t.draw(c, content.x, content.y),
-            App::Settings(s) => s.draw(c, content.x, content.y),
-            App::Viewer(v) => v.draw(c, content.x, content.y),
-            App::Player(p) => p.draw(c, content.x, content.y),
-            App::Video(v) => v.draw(c, content.x, content.y),
-            App::User(u) => u.draw(c, content.x, content.y, plain),
-        }
-    }
-    c.set_clip(saved);
-    if rounded {
-        c.round_corners(r, &under);
     }
 }
 

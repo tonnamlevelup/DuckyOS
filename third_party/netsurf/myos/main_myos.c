@@ -28,6 +28,7 @@ struct resource { const char *path; const unsigned char *data; unsigned long siz
 
 int netsurf_main(int argc, char **argv);
 
+int myos_duck; /* 1 = the Ducky look */
 int myos_light; /* 1 = the user chose the light theme in Settings; read once at the start */
 
 /* The start page is written for the dark theme: these are its colours in the light one */
@@ -36,16 +37,22 @@ static const char *const page_colours[][2] = {
 	{ "#3e3e44", "#d0d1d8" }, { "#78b4ff", "#1464d2" }, { "#8a8b96", "#666872" },
 };
 
+static const char *const duck_colours[][2] = {
+	{ "#e8e8ee", "#3c2a1a" }, { "#252528", "#ffffff" }, { "#a8a9b4", "#8c6e50" }, { "#303034", "#fff6e8" },
+	{ "#3e3e44", "#f3e2ca" }, { "#78b4ff", "#d86000" }, { "#8a8b96", "#8c6e50" },
+};
+
 static char *light_page(const unsigned char *data, unsigned long size)
 {
+	const char *const (*page_now)[2] = myos_duck ? duck_colours : page_colours;
 	char *out = malloc(size);
 	if (out == NULL)
 		return NULL;
 	memcpy(out, data, size);
 	for (unsigned long i = 0; i + 7 <= size; i++)
 		for (size_t k = 0; out[i] == '#' && k < sizeof page_colours / sizeof page_colours[0]; k++)
-			if (memcmp(out + i, page_colours[k][0], 7) == 0) {
-				memcpy(out + i, page_colours[k][1], 7);
+			if (memcmp(out + i, page_now[k][0], 7) == 0) {
+				memcpy(out + i, page_now[k][1], 7);
 				break;
 			}
 	return out;
@@ -138,6 +145,7 @@ int main(int argc, char **argv)
 		}
 	}
 	myos_light = __syscall(SYS_THEME, 0, 0, 0, 0) == 1;
+	myos_duck = __syscall(SYS_THEME, 1, 0, 0, 0) == 2;
 	if (myos_light)
 		dark_icons();
 	install();

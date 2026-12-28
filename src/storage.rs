@@ -805,6 +805,7 @@ fn stretch(part: &mut Part) {
 
 // None = อ่านไม่ได้ (ไม่แน่ใจ = ไม่แตะ)
 fn looks_empty(part: &Part) -> Option<bool> {
+    crate::bootlog::step(900, "Getting the drive ready (first start only)");
     let mut piece = [0u8; 8 * SECTOR_SIZE];
     let end = part.sectors.checked_sub(8)?;
     for i in 0..=68 {

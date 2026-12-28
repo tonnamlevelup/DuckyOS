@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub const PIXEL_WIDTH: i32 = 640;
 pub const PIXEL_HEIGHT: i32 = 480;
 const BAR: i32 = 26;
-const BACKGROUND: Tone = Tone(Rgb(26, 26, 29), Rgb(236, 236, 240));
+const BACKGROUND: Tone = Tone(Rgb(26, 26, 29), Rgb(236, 236, 240)).duck(Rgb(24, 20, 16), Rgb(255, 246, 232));
 const BAR_BG: Tone = crate::theme::BAR;
 const TEXT: Tone = crate::theme::TEXT;
 const DIM: Tone = crate::theme::DIM;

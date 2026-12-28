@@ -119,6 +119,9 @@ mod audio;
 mod avx;
 mod bluetooth;
 mod bootlog;
+mod machine;
+mod smbios;
+mod splash;
 mod iwl;
 mod wifi;
 mod wifi_fake;
@@ -177,6 +180,7 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
         storage::EXPECTED.store(multiboot::has_option(multiboot_info, "log"), core::sync::atomic::Ordering::Relaxed); // ตัวบูต UEFI ส่ง log เสมอ
     }
     serial_println!("Hello from DuckyOS!");
+    bootlog::step(150, "Waking up");
 
     // เปิด heap ก่อนอย่างอื่น เพราะระบบไฟล์และ desktop ใช้ Vec/String
     if magic != multiboot::BOOTLOADER_MAGIC || !heap::init(multiboot_info) {
@@ -204,11 +208,14 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     serial_println!("programs: pak {} bytes", programs::pak_size());
     wifi::init(multiboot_info);
 
+    machine::init(multiboot_info);
+    bootlog::step(450, "Looking for USB devices");
     // USB: คีย์บอร์ด/เมาส์/แฟลชไดรฟ์ (ต้องก่อนเปิดดิสก์ เพราะไฟล์อาจเก็บอยู่ในแฟลชไดรฟ์)
     usb::init();
 
     takeover::init(multiboot_info);
     serial_println!("disks: looking for one");
+    bootlog::step(750, "Opening your files");
     fs::open_disk();
     // มีรุ่นใหม่กว่าที่โหลดไว้ = ส่งเครื่องต่อให้มัน (เลือก "original version" ในเมนูบูตเพื่อข้าม)
     if !storage::is_locked() && !multiboot::has_option(multiboot_info, "original") {
@@ -222,6 +229,7 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     let disks = disk::DISKS.lock().clone();
     fat::scan(&disks);
     serial_println!("disks: done");
+    bootlog::step(950, "Almost ready");
 
     gdt::guard_boot_stacks();
     vm::init_cpu();
@@ -561,6 +569,7 @@ fn panic(info: &PanicInfo) -> ! {
     // ปิด interrupt ก่อน ไม่ให้ timer/คีย์บอร์ดเข้ามาขัดระหว่างแสดงข้อความ
     // panic ในงานเบื้องหลัง: ปิดแค่งานนั้น (ฟังก์ชันนี้ไม่กลับมาถ้าเป็นงานแบบนั้น)
     // พิมพ์ก่อนเสมอ: งานที่ถูกปิดแบบนี้อาจถือกุญแจค้างไว้ แล้วคนอื่นค้างตามโดยไม่รู้ว่าเพราะอะไร
+    bootlog::alarm();
     serial_println!("panic: {}, called from:", info);
     let rsp: u64;
     unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };

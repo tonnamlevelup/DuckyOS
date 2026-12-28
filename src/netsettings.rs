@@ -28,7 +28,7 @@ const GREEN: Tone = crate::theme::GOOD;
 const ORANGE: Tone = Tone(Rgb(255, 166, 77), Rgb(180, 90, 0));
 const RED: Tone = crate::theme::BAD;
 const BUTTON: Tone = crate::theme::BUTTON;
-const BUTTON_ON: Rgb = crate::theme::ACCENT;
+const BUTTON_ON: Tone = crate::theme::ACCENT;
 
 // ปุ่มทั้งหมด (ตำแหน่งนับจากมุมแอป) ใช้ทั้งวาดและตรวจคลิก ต้องตรงกัน
 #[derive(Clone, Copy, PartialEq)]
@@ -255,7 +255,7 @@ impl NetSettings {
             };
             let lit = selected || self.pressed.map(|(b, _)| b) == Some(button);
             let r = Rect::new(x + r.x, y + r.y, r.w, r.h);
-            c.blend_round(r, 6, if lit { BUTTON_ON } else { BUTTON.now() }, 255);
+            c.blend_round(r, 6, if lit { BUTTON_ON.now() } else { BUTTON.now() }, 255);
             c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + (r.h - 16) / 2, label, if lit { crate::theme::WHITE } else { TEXT.now() });
         }
 

@@ -9,13 +9,18 @@
 use crate::art::Icon;
 use crate::fs::{self, Entry, FS};
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
-use crate::theme::Tone;
+use crate::theme::{duck, Tone};
 use crate::keyboard::Key;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub const PIXEL_WIDTH: i32 = 600;
-pub const PIXEL_HEIGHT: i32 = 380;
+// แถบเครื่องมือเริ่มที่ x นี้ (Ducky: อยู่ในแผ่นขาว ไม่คร่อมเมนูซ้าย)
+fn bar_x() -> i32 {
+    if duck() { SIDEBAR_W + 4 } else { 0 }
+}
+
+pub const PIXEL_WIDTH: i32 = 680;
+pub const PIXEL_HEIGHT: i32 = 400;
 
 const TOOLBAR_H: i32 = 40;
 const SIDEBAR_W: i32 = 150;
@@ -32,7 +37,7 @@ const LINE: Tone = crate::theme::LINE;
 const TEXT: Tone = crate::theme::TEXT;
 const DIM: Tone = crate::theme::DIM;
 const SELECT: Tone = crate::theme::SELECT;
-const ACCENT: Rgb = crate::theme::ACCENT;
+const ACCENT: crate::theme::Tone = crate::theme::ACCENT;
 
 // สิ่งที่แอปขอให้ desktop ทำ
 pub enum Action {
@@ -173,11 +178,11 @@ impl Files {
     }
 
     fn back_button(&self) -> Rect {
-        Rect::new(8, 6, 28, 28)
+        Rect::new(8 + bar_x(), 6, 28, 28)
     }
 
     fn up_button(&self) -> Rect {
-        Rect::new(40, 6, 28, 28)
+        Rect::new(40 + bar_x(), 6, 28, 28)
     }
 
     fn new_folder_button(&self) -> Rect {
@@ -190,6 +195,9 @@ impl Files {
     }
 
     fn place_rect(&self, k: usize) -> Rect {
+        if duck() {
+            return Rect::new(6, 4 + k as i32 * 34, SIDEBAR_W - 16, 32);
+        }
         Rect::new(4, TOOLBAR_H + 28 + k as i32 * PLACE_H, SIDEBAR_W - 8, PLACE_H)
     }
 
@@ -606,18 +614,25 @@ impl Files {
         c.fill_rect(area, PAGE.now());
 
         // แถบเครื่องมือ: < ^ path ... + Folder
-        c.fill_rect(Rect::new(ox, oy, area.w, TOOLBAR_H), BAR.now());
-        c.fill_rect(Rect::new(ox, oy + TOOLBAR_H - 1, area.w, 1), LINE.now());
+        if duck() {
+            // พื้นครีม (เมนูซ้าย) แล้วแผ่นขาวมุมมน
+            c.fill_rect(area, SIDE.now());
+            c.blend_round(Rect::new(ox + SIDEBAR_W, oy, area.w - SIDEBAR_W, area.h), 14, PAGE.now(), 255);
+        } else {
+            c.fill_rect(Rect::new(ox, oy, area.w, TOOLBAR_H), BAR.now());
+            c.fill_rect(Rect::new(ox, oy + TOOLBAR_H - 1, area.w, 1), LINE.now());
+        }
+        let soft = if duck() { 10 } else { 5 };
         for (b, label, enabled) in [
             (self.back_button(), "<", !self.back.is_empty()),
             (self.up_button(), "^", !self.dir.is_empty()),
         ] {
             let b = r(b);
-            c.blend_round(b, 5, if enabled { crate::theme::BUTTON.now() } else { BAR.now() }, 255);
+            c.blend_round(b, soft, if enabled { crate::theme::BUTTON.now() } else { BAR.now() }, 255);
             c.draw_text(b.x + 10, b.y + 6, label, if enabled { TEXT.now() } else { crate::theme::FAINT.now() });
         }
         let nf = r(self.new_folder_button());
-        c.blend_round(nf, 5, crate::theme::BUTTON.now(), 255);
+        c.blend_round(nf, soft, crate::theme::BUTTON.now(), 255);
         c.draw_text(nf.x + (nf.w - crate::gfx::text_width("+ Folder")) / 2, nf.y + 6, "+ Folder", TEXT.now());
         // path แบบ breadcrumb: / docs / work
         let inside_home = self.dir.strip_prefix(self.home.as_str()).filter(|rest| !self.home.is_empty() && (rest.is_empty() || rest.starts_with('/')));
@@ -626,23 +641,48 @@ impl Files {
             crumbs.push_str(" / ");
             crumbs.push_str(if part == fs::TRASH { "Trash" } else { part });
         }
-        let room = nf.x - (ox + 80) - 8;
-        c.draw_text(ox + 80, oy + 12, &crate::desktop::fit_text(&crumbs, room), TEXT.now());
+        let room = nf.x - (ox + 80 + bar_x()) - 8;
+        c.draw_text(ox + 80 + bar_x(), oy + 12, &crate::desktop::fit_text(&crumbs, room), TEXT.now());
 
         // sidebar
-        c.fill_rect(Rect::new(ox, oy + TOOLBAR_H, SIDEBAR_W, area.h - TOOLBAR_H), SIDE.now());
-        c.fill_rect(Rect::new(ox + SIDEBAR_W - 1, oy + TOOLBAR_H, 1, area.h - TOOLBAR_H), LINE.now());
-        c.draw_text(ox + 12, oy + TOOLBAR_H + 8, "Places", DIM.now());
+        if !duck() {
+            c.fill_rect(Rect::new(ox, oy + TOOLBAR_H, SIDEBAR_W, area.h - TOOLBAR_H), SIDE.now());
+            c.fill_rect(Rect::new(ox + SIDEBAR_W - 1, oy + TOOLBAR_H, 1, area.h - TOOLBAR_H), LINE.now());
+            c.draw_text(ox + 12, oy + TOOLBAR_H + 8, "Places", DIM.now());
+        }
         let drives = self.drives.len();
         let trash_row = drives + self.places.len() + 1;
         for k in 0..self.place_count() {
             let row = r(self.place_rect(k));
-            if row.bottom() > area.bottom() - STATUS_H {
+            if row.bottom() > area.bottom() - if duck() { 0 } else { STATUS_H } {
                 break;
             }
             let Some(path) = self.place_path(k) else { continue };
             // โฟลเดอร์ที่อยู่ (หรืออยู่ข้างใน) = ไฮไลต์
             let here = if path.is_empty() || k == 0 { self.dir == path } else { self.dir == path || self.dir.starts_with(&alloc::format!("{}/", path)) };
+            if duck() {
+                let ink = if here { crate::theme::WHITE } else { TEXT.now() };
+                if here {
+                    c.blend_round(row, 15, ACCENT.now(), 255);
+                }
+                let (icon, label) = match k {
+                    0 => (Icon::LineHome, String::from("Home")),
+                    _ if k == trash_row => (Icon::LineTrash, String::from("Trash")),
+                    _ if k == trash_row + 1 => (Icon::LineLaptop, String::from("Computer")),
+                    _ if k <= drives => (Icon::LineUsb, String::from(fs::base_name(&path))),
+                    _ => (match fs::base_name(&path) {
+                        "Downloads" => Icon::LineDown,
+                        "Pictures" => Icon::LinePicture,
+                        "Documents" => Icon::LineDoc,
+                        "Music" => Icon::LineMusic,
+                        "Videos" => Icon::LineVideo,
+                        _ => Icon::LineFolder,
+                    }, String::from(fs::base_name(&path))),
+                };
+                crate::art::draw_tinted(c, row.x + 11, row.y + 7, 18, icon, ink);
+                c.draw_text_bold(row.x + 38, row.y + 8, &crate::desktop::fit_text(&label, row.w - 50), ink);
+                continue;
+            }
             if here {
                 c.blend_round(Rect::new(row.x + 4, row.y, row.w - 8, row.h), 5, crate::theme::CARD_HOVER.now(), 255);
             }
@@ -650,7 +690,7 @@ impl Files {
                 draw_trash(c, row.x + 10, row.y + 3);
             } else if (1..=drives).contains(&k) {
                 // แท่ง USB: ตัวแท่งกับหัวเสียบ
-                c.blend_round(Rect::new(row.x + 8, row.y + 8, 11, 9), 2, crate::theme::ACCENT, 255);
+                c.blend_round(Rect::new(row.x + 8, row.y + 8, 11, 9), 2, crate::theme::ACCENT.now(), 255);
                 c.fill_rect(Rect::new(row.x + 19, row.y + 10, 5, 5), DIM.now());
             } else {
                 draw_folder(c, row.x + 8, row.y + 5, 16, k == 0);
@@ -685,7 +725,11 @@ impl Files {
             let e = &self.entries[i];
             let row = r(self.row_rect(i));
             if self.is_chosen(i) {
-                c.fill_rect(row, SELECT.now());
+                if duck() {
+                    c.blend_round(Rect::new(row.x + 6, row.y, row.w - 16, row.h), 8, SELECT.now(), 255);
+                } else {
+                    c.fill_rect(row, SELECT.now());
+                }
             }
             if e.is_dir {
                 draw_folder(c, row.x + 10, row.y + 5, 16, false);
@@ -701,9 +745,9 @@ impl Files {
                 Some((j, text)) if *j == i => {
                     let b = Rect::new(row.x + 30, row.y + 1, (row.w - name_room).max(80), ROW_H - 2);
                     c.fill_rect(b, crate::theme::FIELD.now());
-                    c.stroke_rect(b, ACCENT);
+                    c.stroke_rect(b, ACCENT.now());
                     if self.rename_fresh {
-                        c.fill_rect(Rect::new(b.x + 3, b.y + 2, text_width(text) + 2, 16), ACCENT);
+                        c.fill_rect(Rect::new(b.x + 3, b.y + 2, text_width(text) + 2, 16), ACCENT.now());
                         c.draw_text(b.x + 4, b.y + 2, text, TEXT.now());
                     } else {
                         c.draw_text(b.x + 4, b.y + 2, text, TEXT.now());

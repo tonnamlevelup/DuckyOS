@@ -984,6 +984,8 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             font.len() as i64
         }
         // theme() -> 0 = มืด, 1 = สว่าง (แอปวาดตัวเองให้เข้ากับระบบ)
+        // theme(1) -> 2 = หน้าตาแบบ Ducky (OS รุ่นก่อนไม่ดูช่องนี้ จึงไม่มีวันตอบ 2)
+        50 if a == 1 => if crate::theme::duck() { 2 } else { 0 },
         50 => crate::theme::light() as i64,
         51 => {
             let Some(text) = user_slice(b, c.min(4096)) else { return -EINVAL };

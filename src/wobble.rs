@@ -10,7 +10,7 @@
 //
 // ผิวโค้งส่งให้การ์ดจอเป็นตารางสี่เหลี่ยมเล็ก ๆ (virgl.rs) เครื่องที่ไม่มีการ์ด 3D ให้ CPU วาดตารางเดียวกันจากภาพถ่าย (draw)
 
-use crate::gfx::{Canvas, Rect, ROUND};
+use crate::gfx::{Canvas, Rect, round};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -64,6 +64,24 @@ impl Bend {
         let r = self.rect;
         let (x, y) = (r.x + least(|p| p.0), r.y + least(|p| p.1));
         Rect::new(x, y, r.right() + most(|p| p.0) - x, r.bottom() + most(|p| p.1) - y)
+    }
+
+    // ทุกจุดที่การวาดแตะ รวมเงา: เงาเลยขอบหน้าต่างออกไป ผิวตรงนั้นโค้งแรงกว่าในหน้าต่าง (bounds ครอบไม่ถึง)
+    pub fn reach(&self) -> Rect {
+        let b = self.bounds();
+        let (mut x0, mut y0, mut x1, mut y1) = (b.x as f32, b.y as f32, b.right() as f32, b.bottom() as f32);
+        for (grow, lower, _) in SHADOW {
+            let area = shade(self.rect, grow, lower);
+            let (across, down) = Bend::cells(area);
+            for j in 0..=down {
+                for i in (0..=across).filter(|&i| i == 0 || i == across || j == 0 || j == down) {
+                    let p = self.at((area.x + area.w * i / across) as f32, (area.y + area.h * j / down) as f32);
+                    (x0, y0, x1, y1) = (x0.min(p.0), y0.min(p.1), x1.max(p.0), y1.max(p.1));
+                }
+            }
+        }
+        let (x, y) = (x0 as i32 - 2, y0 as i32 - 2);
+        Rect::new(x, y, x1 as i32 + 2 - x, y1 as i32 + 2 - y)
     }
 
     // แบ่งเป็นช่องละราว 56 จุด: เล็กพอที่ตาไม่เห็นว่าเป็นเหลี่ยม
@@ -236,11 +254,18 @@ fn mesh(bend: &Bend, area: Rect, clip: Rect, mut paint: impl FnMut((i32, i32), (
     }
 }
 
+// ชั้นของเงา: ใหญ่กว่าหน้าต่างเท่าไร ต่ำลงเท่าไร เข้มแค่ไหน
+const SHADOW: [(i32, i32, u32); 5] = [(8, 6, 12), (6, 5, 14), (4, 4, 18), (2, 3, 24), (1, 1, 30)];
+
+fn shade(r: Rect, grow: i32, lower: i32) -> Rect {
+    Rect::new(r.x - grow, r.y - grow + lower, r.w + 2 * grow, r.h + 2 * grow)
+}
+
 // เงาที่โค้งตามหน้าต่าง: ดำจาง ๆ ซ้อนกันหลายชั้นแบบเดียวกับเงาปกติ วาดเฉพาะช่องริม (ตรงกลางถูกหน้าต่างบังอยู่แล้ว)
 pub fn shadow(c: &mut Canvas, bend: &Bend) {
     let r = bend.rect;
-    for (grow, lower, alpha) in [(8, 6, 12), (6, 5, 14), (4, 4, 18), (2, 3, 24), (1, 1, 30)] {
-        let area = Rect::new(r.x - grow, r.y - grow + lower, r.w + 2 * grow, r.h + 2 * grow);
+    for (grow, lower, alpha) in SHADOW {
+        let area = shade(r, grow, lower);
         let clip = c.clip();
         mesh(bend, area, clip, |(i, j), (across, down), t| {
             if i == 0 || j == 0 || i == across - 1 || j == down - 1 {
@@ -272,6 +297,6 @@ pub fn draw(c: &mut Canvas, bend: &Bend, picture: &[u32]) {
 
 // จุดนี้อยู่นอกมุมโค้งของหน้าต่างไหม
 fn cut(x: i32, y: i32, w: i32, h: i32) -> bool {
-    let (dx, dy) = (ROUND - x.min(w - 1 - x), ROUND - y.min(h - 1 - y));
-    dx > 0 && dy > 0 && dx * dx + dy * dy > ROUND * ROUND + ROUND
+    let (dx, dy) = (round() - x.min(w - 1 - x), round() - y.min(h - 1 - y));
+    dx > 0 && dy > 0 && dx * dx + dy * dy > round() * round() + round()
 }

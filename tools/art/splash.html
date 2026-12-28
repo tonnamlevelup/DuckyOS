@@ -1,0 +1,39 @@
+<!doctype html><meta charset="utf-8">
+<!-- The duck and the name shown while the computer starts, and the big digits of the lock screen.
+     tools/make_art.py splash turns them into src/art/splash.bin and src/art/clock.bin. -->
+<style>@font-face { font-family: Latin; src: url(../../third_party/fonts/Inter.ttf); font-weight: 100 900 }</style>
+<pre id="out"></pre>
+<script>
+(async () => {
+  await document.fonts.load('800 60px Latin'); await document.fonts.load('700 120px Latin');
+  const icons = await (await fetch('icons.html')).text();
+  const duck = new DOMParser().parseFromString(icons, 'text/html').querySelector('#duckink').innerHTML;
+  const image = new Image();
+  image.src = 'data:image/svg+xml;base64,' + btoa(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="880" height="880">${duck}</svg>`);
+  await image.decode();
+  const pack = bytes => { let s = ''; for (const v of bytes) s += String.fromCharCode(v); return btoa(s); };
+  // drawn 4 times too big, then averaged
+  const K = 4, W = 320, H = 290, big = document.createElement('canvas'); big.width = W * K; big.height = H * K;
+  let g = big.getContext('2d');
+  g.fillStyle = '#fff0d6'; g.fillRect(0, 0, W * K, H * K);
+  g.drawImage(image, (W - 220) / 2 * K, 0, 220 * K, 220 * K);
+  g.scale(K, K); g.fillStyle = '#3c2a1a'; g.font = '800 58px Latin'; g.letterSpacing = '-2px'; g.textAlign = 'center'; g.fillText('DuckyOS', W / 2, 268);
+  const d = g.getImageData(0, 0, W * K, H * K).data, rgb = new Uint8Array(W * H * 3);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) for (let k = 0; k < 3; k++) {
+    let s = 0; for (let j = 0; j < K; j++) for (let i = 0; i < K; i++) s += d[((y * K + j) * W * K + x * K + i) * 4 + k];
+    rgb[(y * W + x) * 3 + k] = Math.round(s / K / K);
+  }
+  let out = `SPLASH ${W} ${H} ${pack(rgb)}\n`;
+  const c = document.createElement('canvas'); c.width = 200; c.height = 100; g = c.getContext('2d', { willReadFrequently: true });
+  g.font = '700 124px Latin'; g.textAlign = 'center';
+  const wide = Math.ceil(g.measureText('0').width) + 2, colon = Math.ceil(g.measureText(':').width);
+  for (const t of '0123456789:') {
+    const w = t == ':' ? colon : wide;
+    g.clearRect(0, 0, 200, 100); g.fillStyle = '#fff'; g.fillText(t, w / 2, t == ':' ? 88 : 95);
+    const p = g.getImageData(0, 0, w, 100).data, a = new Uint8Array(w * 100);
+    for (let i = 0; i < a.length; i++) a[i] = p[i * 4 + 3];
+    out += `DIGIT ${w} 100 ${pack(a)}\n`;
+  }
+  document.getElementById('out').textContent = out + 'END\n';
+})();
+</script>
