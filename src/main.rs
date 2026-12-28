@@ -73,6 +73,8 @@ mod image;
 mod webp;
 mod webp_tables;
 mod http;
+mod intel_commands;
+mod intel_gpu;
 mod interrupts;
 mod keyboard;
 mod linux;

@@ -29,7 +29,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 // ---------- ข้อมูลที่ส่งให้ desktop ----------
 
@@ -282,6 +282,10 @@ struct Device {
     place: Place,
     speed: u8,
     broken: bool, // ท่อเสีย (สายหลวม สัญญาณรบกวน): ต้องเริ่มคุยใหม่ทั้งตัว
+    fault: u32,   // คีย์บอร์ด/เมาส์: รายงานล่าสุดมาเพี้ยน (เลขที่ตัวควบคุมตอบ) ท่อหยุดอยู่ รอ mend (0 = ปกติ)
+    faults: u32,  // เพี้ยนติดกันกี่ครั้งแล้ว
+    fault_at: u64,
+    bad: u32,     // เพี้ยนมาแล้วทั้งหมดกี่ครั้ง
     drive: u32,   // แฟลชไดรฟ์: เลขประจำตัวที่ disk.rs ใช้ (0 = ไม่ใช่)
     identity: Vec<u8>, // แฟลชไดรฟ์: ยี่ห้อ รุ่น หมายเลขเครื่อง (ใช้รู้ว่าเป็นอันเดิม)
     ep0: Ring,
@@ -303,6 +307,9 @@ pub struct Xhci {
     _scratch: Vec<Box<Context>>,
     devices: Vec<Device>,
     command_done: Option<[u32; 4]>,
+    command_at: u64, // ที่อยู่ของคำสั่งที่กำลังรอ: คำตอบของคำสั่งเก่าที่มาช้าต้องไม่ถูกนับเป็นของคำสั่งนี้
+    falls: Vec<(u8, u64)>, // รูไหนหลุดเองเมื่อไรบ้าง
+    why: &'static str,     // ทำไมถึงถอดอุปกรณ์ (ไว้บอกใน dmesg)
     transfers: Vec<[u32; 4]>, // event ของการส่งข้อมูลที่ยังไม่มีใครมารับ
     slot_ports: [u8; 256],    // ช่องอุปกรณ์ → รูเสียบ (0 = ไม่มี)
     opening: u8,              // ช่องที่กำลังเปิดใช้อยู่ (ทำไม่สำเร็จต้องคืน)
@@ -335,6 +342,10 @@ struct Lost {
 
 const SAME_DRIVE: u64 = 60 * crate::pic::TIMER_HZ;
 static NEXT_DRIVE: AtomicU32 = AtomicU32::new(1);
+static MEND: AtomicBool = AtomicBool::new(false); // มีท่อของคีย์บอร์ด/เมาส์หยุดอยู่ ให้งาน usb มาซ่อม
+const MOST_FAULTS: u32 = 30; // เพี้ยนติดกันเท่านี้ (ราวครึ่งวินาที) = ซ่อมท่อไม่พอ ต้องเริ่มใหม่ทั้งตัว
+static DEAF: AtomicU32 = AtomicU32::new(0);
+static NOISE: AtomicU32 = AtomicU32::new(0); // build ทดสอบ: นับรายงานของเมาส์/คีย์บอร์ด
 
 enum News {
     Drive(u32),
@@ -490,6 +501,9 @@ impl Xhci {
             _scratch: scratch,
             devices: Vec::new(),
             command_done: None,
+            command_at: 0,
+            falls: Vec::new(),
+            why: "",
             transfers: Vec::new(),
             slot_ports: [0; 256],
             opening: 0,
@@ -513,7 +527,8 @@ impl Xhci {
         while let Some(event) = self.events.pop() {
             any = true;
             match (event[3] >> 10) & 0x3F {
-                33 => self.command_done = Some(event),
+                33 if event[0] as u64 | (event[1] as u64) << 32 == self.command_at => self.command_done = Some(event),
+                33 => {} // ของคำสั่งที่เลิกรอไปแล้ว
                 32 => {
                     let slot = (event[3] >> 24) as u8;
                     let dci = ((event[3] >> 16) & 0x1F) as u8;
@@ -536,7 +551,10 @@ impl Xhci {
 
     fn command(&mut self, trb: [u32; 4]) -> Option<[u32; 4]> {
         self.command_done = None;
-        self.commands.push(trb);
+        self.command_at = self.commands.push(trb);
+        if trouble("deaf") && trb[3] >> 10 & 0x3F == 11 && DEAF.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.command_at = 1;
+        }
         self.ring_doorbell(0, 0);
         for _ in 0..200_000 {
             self.poll_events();
@@ -546,8 +564,24 @@ impl Xhci {
             }
             delay_us(5);
         }
+        self.drop_command();
         self.code = 0;
         None
+    }
+
+    // ตัวควบคุมยังทำคำสั่งนี้ไม่เสร็จ (รออุปกรณ์ที่ไม่ตอบ) มันทำทีละคำสั่ง: ไม่สั่งเลิก คำสั่งถัดไปของอุปกรณ์อื่นก็ค้างตามกันหมด
+    // (Dell 2026-12-28: SSD ตอบช้า เมาส์กับ Bluetooth จึงเปิดไม่ได้ไปด้วย)
+    fn drop_command(&mut self) {
+        let next = self.commands.address() + (self.commands.index * 16) as u64;
+        set_reg64(self.op + CRCR, next | self.commands.cycle as u64 | 1 << 2); // บิต 2 = เลิกคำสั่งที่ทำอยู่
+        for _ in 0..50_000 {
+            self.poll_events();
+            if reg(self.op + CRCR) & 1 << 3 == 0 {
+                return; // หยุดแล้ว เคาะครั้งหน้ามันทำต่อจากคำสั่งถัดไป
+            }
+            delay_us(20);
+        }
+        serial_println!("usb: the controller does not give up a command");
     }
 
     // รอการส่งข้อมูลที่ TRB ที่อยู่ trb_address เสร็จ คืน (completion code, จำนวนไบต์ที่ขาด)
@@ -680,6 +714,7 @@ impl Xhci {
             if connected && !changed && !broken {
                 return Some(());
             }
+            self.why = gone(connected, changed);
             self.detach_tree(slot, news);
         }
         let Kind::Hub { usb3, ports } = &mut hub.kind else { return None };
@@ -776,15 +811,28 @@ impl Xhci {
             }
             _ => {}
         }
-        serial_println!("usb: port {} is empty now", device.place);
+        serial_println!("usb: port {} {}", device.place, self.why);
         if !self.release_slot(device.slot) {
             core::mem::forget(device); // ตัวควบคุมไม่ตอบ: อาจยังเขียนหน่วยความจำก้อนนี้อยู่ ยอมเสียไปดีกว่าให้คนอื่นใช้
+        }
+    }
+
+    // รูเดิมหลุดเอง 4 ครั้งในครึ่งนาที: ไม่ใช่คนถอด เป็นไฟหรือสาย OS แก้ไม่ได้ ต้องบอกคน
+    fn fell(&mut self, port: u8) {
+        let now = now();
+        self.falls.retain(|f| now - f.1 < 3000);
+        self.falls.push((port, now));
+        if !booting() && self.falls.iter().filter(|f| f.0 == port).count() == 4 {
+            self.falls.retain(|f| f.0 != port);
+            serial_println!("usb: port {} keeps coming off", port);
+            *crate::vm::NOTICE.lock() = Some(String::from("A USB device keeps coming off by itself. Try another port or cable"));
         }
     }
 
     // เทียบสิ่งที่ต่ออยู่จริงกับที่เรารู้จัก (งาน watch เรียก 5 ครั้งต่อวินาที)
     fn check_ports(&mut self, news: &mut Vec<News>) {
         self.poll_events();
+        self.mend();
         let now = now();
         for port in 1..=self.max_ports {
             let address = self.port_address(port);
@@ -805,7 +853,11 @@ impl Xhci {
                 if connected && !changed && !reset {
                     continue;
                 }
+                self.why = gone(connected, changed);
                 self.detach_tree(slot, news);
+                if changed {
+                    self.fell(port as u8);
+                }
             }
             let p = self.ports[port];
             // USB 3 เจรจาสายค้างกลางทาง (6 = Inactive, 10 = Compliance): มีของเสียบอยู่แต่บิต "ต่ออยู่" ไม่ขึ้น ต้องรีเซ็ตแบบแรง
@@ -839,7 +891,7 @@ impl Xhci {
         let slot = (event[3] >> 24) as u8;
         self.opening = slot;
         self.slot_ports[slot as usize] = place.root;
-        let mut device = Device { slot, place, speed, broken: false, drive: 0, identity: Vec::new(), ep0: Ring::new(), input: zeroed_box(), output: zeroed_box(), kind: Kind::Other };
+        let mut device = Device { slot, place, speed, broken: false, fault: 0, faults: 0, fault_at: 0, bad: 0, drive: 0, identity: Vec::new(), ep0: Ring::new(), input: zeroed_box(), output: zeroed_box(), kind: Kind::Other };
         self.dcbaa.0[slot as usize] = device.output.0.as_ptr() as u64;
         // ขนาด packet แรกของ endpoint 0 ตามความเร็ว (ความเร็ว 1 = Full, 2 = Low, 3 = High, 4+ = Super)
         let mut max_packet = match speed {
@@ -937,7 +989,7 @@ impl Xhci {
             let _ = self.control(&mut device, 0x21, 0x0B, 0, interface as u16, None);
             let _ = self.control(&mut device, 0x21, 0x0A, 0, interface as u16, None);
             let &(address, _, size, interval) = endpoints.iter().find(|e| e.0 & 0x80 != 0 && e.1 == 3)?;
-            let dci = (address & 0xF) * 2 + 1;
+            let dci = if trouble("halt") && protocol == 2 { 5 } else { (address & 0xF) * 2 + 1 };
             let ring = Ring::new();
             self.configure(&device, &[(dci, 7, size, interval, ring.address())], speed)?;
             let buffer: Box<Small> = zeroed_box();
@@ -1135,7 +1187,8 @@ impl Xhci {
         }) else {
             return false;
         };
-        let code = event[2] >> 24;
+        let noise = trouble("noise") && NOISE.fetch_add(1, Ordering::Relaxed) % 5 == 4;
+        let code = if noise { 4 } else { event[2] >> 24 };
         let length = 8usize.saturating_sub((event[2] & 0xFF_FFFF) as usize);
         let mut device = self.devices.swap_remove(index);
         if code == 1 || code == 13 {
@@ -1160,12 +1213,60 @@ impl Xhci {
             }
         }
         if code == 1 || code == 13 {
+            device.faults = 0;
             self.queue_report(&mut device);
         } else {
-            device.broken = true; // ขอรายงานต่อบนท่อที่หยุดแล้วไม่ได้ผล: ถอด หรือให้ watch เริ่มใหม่
+            device.fault = code; // ท่อหยุดแล้ว ต้องซ่อมก่อนขอรายงานต่อ (สั่งจากตรงนี้ไม่ได้: กำลังอ่าน event อยู่)
+            MEND.store(true, Ordering::Relaxed);
         }
         self.devices.push(device);
         true
+    }
+
+    // สัญญาณเพี้ยนครั้งเดียวไม่ใช่เหตุให้ทิ้งเมาส์: เปิดท่อเดิมแล้วขอรายงานต่อแบบที่ Linux ทำ
+    // (เคยถอดแล้วเปิดใหม่ทั้งตัวทุกครั้ง เมาส์บน Dell จึงหลุดวนจนใช้ไม่ได้)
+    fn mend(&mut self) {
+        while let Some(index) = self.devices.iter().position(|d| d.fault != 0) {
+            let mut device = self.devices.swap_remove(index);
+            let code = core::mem::replace(&mut device.fault, 0);
+            let now = now();
+            if now - device.fault_at > 100 {
+                device.faults = 0;
+            }
+            (device.faults, device.fault_at) = (device.faults + 1, now);
+            device.bad += 1;
+            if device.bad.is_power_of_two() {
+                serial_println!("usb: port {} sent a bad report (answer {}, {} so far), going on", device.place, code, device.bad);
+            }
+            device.broken = device.faults > MOST_FAULTS || self.mend_pipe(&mut device).is_none();
+            self.devices.push(device);
+        }
+    }
+
+    fn mend_pipe(&mut self, device: &mut Device) -> Option<()> {
+        let (Kind::Keyboard { dci, ring, .. } | Kind::Mouse { dci, ring, .. }) = &device.kind else { return Some(()) };
+        let (dci, at) = (*dci, ring.address() + (ring.index * 16) as u64 | ring.cycle as u64);
+        self.open_pipe(device, dci, at)?;
+        // ให้อุปกรณ์เริ่มนับ packet ใหม่พร้อมกับเรา ไม่งั้นรายงานถัดไป (อาจเป็น "ปล่อยปุ่ม") ถูกทิ้งเพราะเลขไม่ตรง
+        if self.control(device, 0x02, 1, 0, (dci / 2) as u16 | 0x80, None).is_none() {
+            let at = device.ep0.address() + (device.ep0.index * 16) as u64 | device.ep0.cycle as u64;
+            self.open_pipe(device, 1, at)?;
+        }
+        self.queue_report(device);
+        Some(())
+    }
+
+    // ท่อที่หยุดเพราะข้อผิดพลาด: ล้างสถานะ แล้วบอกว่าให้ทำต่อจากช่องไหนของวง (at รวมบิต cycle)
+    fn open_pipe(&mut self, device: &Device, dci: u8, at: u64) -> Option<()> {
+        let state = unsafe { read_volatile(device.output.0.as_ptr().add(dci as usize * self.ctx_size) as *const u32) } & 7;
+        let target = (dci as u32) << 16 | (device.slot as u32) << 24;
+        if state == 2 {
+            self.command([0, 0, 0, 14 << 10 | target])?; // Reset Endpoint
+        }
+        if state >= 2 {
+            self.command([at as u32, (at >> 32) as u32, 0, 16 << 10 | target])?; // Set TR Dequeue Pointer
+        }
+        Some(())
     }
 
     // ---------- อะแดปเตอร์ Bluetooth ----------
@@ -1616,6 +1717,14 @@ pub fn key_pressed() -> bool {
     INPUT.lock().drain(..).any(|i| matches!(i, Input::Scancode(code) if code < 0x80))
 }
 
+fn gone(connected: bool, changed: bool) -> &'static str {
+    match (connected, changed) {
+        (false, _) => "is empty now",
+        (true, true) => "came off for a moment (power or cable)",
+        _ => "does not answer properly, starting it again",
+    }
+}
+
 fn connected(status: u32) -> bool {
     status & PORT_CONNECTED != 0 && !asleep()
 }
@@ -1629,6 +1738,7 @@ fn most_tries() -> u8 {
 // KIND = slow (ทุกอย่างโผล่ช้า 1.5 วินาที), late (12 วินาที), never (ไม่โผล่เลยจนเข้า desktop),
 // big (ไดรฟ์ตอบความจุแบบเก่าว่าใหญ่เกิน พร้อมขนาด sector ผิด), liar (big และตอบแบบ (16) ไม่ได้),
 // fails (มีที่จริง 40 GB เขียน/อ่านเกินนั้นสายหลุด), wrap (เกินแล้ววนไปทับต้นไดรฟ์), lost (เกินแล้วหายเงียบ), crawl (เขียนช้าทุกครั้ง),
+// noise (รายงานของเมาส์/คีย์บอร์ดเพี้ยนทุกครั้งที่ห้า), halt (ท่อของเมาส์หยุดจริงทุกครั้ง), deaf (คำสั่งแรก ๆ ของตัวควบคุมไม่มีคำตอบ)
 // stuck (ไดรฟ์ไม่ตอบจนกว่ารูจะถูกรีเซ็ต), notready (ไดรฟ์บอกว่ายังไม่พร้อมอยู่ 9 วินาที)
 pub fn trouble(kind: &str) -> bool {
     static CHOSEN: SpinLock<Option<Vec<u8>>> = SpinLock::new(None);
@@ -1673,7 +1783,12 @@ pub fn watch() -> String {
         c.ports.iter_mut().for_each(|p| p.tries = 0); // ที่เปิดไม่ได้ตอนบูต ลองอีกรอบ
     }
     while count > 0 {
-        crate::tasks::sleep(20);
+        for _ in 0..10 {
+            crate::tasks::sleep(2);
+            if MEND.swap(false, Ordering::Relaxed) {
+                CONTROLLERS.lock().iter_mut().for_each(|c| c.mend());
+            }
+        }
         for i in 0..count {
             CONTROLLERS.lock()[i].check_ports(&mut news);
         }

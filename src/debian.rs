@@ -534,7 +534,8 @@ fn with_3d(command: &str) -> String {
     }
     let first = command.split_whitespace().next().unwrap_or("");
     let how = if has_mesa() { "--use-angle=gl-egl --ignore-gpu-blocklist" } else { "--enable-unsafe-swiftshader" };
-    format!("{} {} --disable-gpu-compositing{}", first, how, &command[first.len()..])
+    // ไม่ลบรอยหยัก: CPU ต้องวาดทุกจุดสี่รอบ วัดแล้วช้าลง 2-4 เท่า (โมเดล three.js ของผู้ใช้บน Dell)
+    format!("{} {} --disable-gpu-compositing --webgl-antialiasing-mode=none{}", first, how, &command[first.len()..])
 }
 
 // เป็นเบราว์เซอร์ที่ต้องช่วยเรื่อง 3D ไหม (ผู้ใช้เลือกเองแล้ว = ไม่ยุ่ง)

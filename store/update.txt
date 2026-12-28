@@ -1,11 +1,10 @@
 MyRustOS update
-version 0.3.0
-file myos-0.3.0.os
-size 5853683
-sha256 3a01b4b515edfb7462e435f37058ecbdf6b1922d9ca14e6a2ca335f8a442c472
-kernel 90936ea07458555f95afc6db9fe6fed52df9fcb71918225d550a90ed7274c161
+version 0.3.1
+file myos-0.3.1.os
+size 5870671
+sha256 97e9f5358dc0c9de322c6ba9f0072b6bd61d260e46f7a0b47c3273dbc24ff2b3
+kernel 8f56268d8287763ef21c0af177b25008b242aa5741deb4860d14dc40f5e7ba00
 programs cf68228f3d88bdd343ed5cf8d0c1b3533ecc7bf42a385eccdddd5421a47b3b59
-note 3D models on web pages (WebGL) in Brave
-note Web pages from Files open in Brave
-note Brave has its own icon
-note Microphone, brightness and notification history
+note USB mouse no longer drops out after one bad signal
+note 3D pages in Brave are faster
+note New command to try the Intel graphics driver: sudo gpu intel

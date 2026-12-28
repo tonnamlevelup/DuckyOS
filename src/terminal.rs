@@ -2571,8 +2571,18 @@ impl Terminal {
                     crate::compose::check_job()
                 })
             }
+            "gpu" if args.trim() == "intel" => {
+                if !tasks::cred().is_root() {
+                    return self.error("gpu intel: only root can do that (use sudo). Save your work first: the computer may freeze");
+                }
+                let path = self.path("gpu-test.txt");
+                self.start_job("gpu intel", move || crate::intel_gpu::test(&path));
+            }
             "gpu" if args.trim() == "test" => self.start_job("gpu test", crate::virgl::test),
             "gpu" => {
+                if crate::intel_gpu::is_here() {
+                    let _ = writeln!(self, "3D driver for this Intel card: being written. Try it: sudo gpu intel (save your work first)");
+                }
                 for card in crate::gpu::cards() {
                     let _ = writeln!(self, "{}", card.name());
                     for (label, value) in card.details() {
