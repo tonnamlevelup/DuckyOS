@@ -36,6 +36,10 @@ def main():
     programs = open(os.path.join(ROOT, "user", "out", "programs.pak"), "rb").read()
     if version.encode() not in kernel:
         sys.exit(f"iso/boot/kernel.bin is not version {version}: run build.ps1")
+    home = os.path.expanduser("~")
+    for what, data in (("the kernel", kernel), ("programs.pak", programs)):
+        if any(p.encode() in data for p in (home, home.replace("\\", "/"))):
+            sys.exit(f"{what} holds the name of your own folder ({home}): it must not be published, see $private in build.ps1")
     name = f"myos-{version}.os"
     target = os.path.join(out, name)
     if os.path.exists(target) and out == mkstore.STORE:

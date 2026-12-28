@@ -101,9 +101,9 @@ const START: usize = 64; // the partition does not begin at 0 and is not the las
 fn p16(d: &mut [u8], at: usize, v: usize) { d[at..at + 2].copy_from_slice(&(v as u16).to_le_bytes()) }
 fn p32(d: &mut [u8], at: usize, v: usize) { d[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes()) }
 
-// an empty volume: bits = 12, 16, 32 or 64 (exFAT)
-fn format(bits: u32) -> (Vec<u8>, usize) {
-    let sectors = match bits { 12 => 4000, 16 => 20_000, 32 => 80_000, _ => 20_000 };
+// an empty volume: bits = 12, 16, 32 or 64 (exFAT); its own sectors are unit x 512 bytes (8 = the 4096 of many USB SSDs)
+fn format(bits: u32, unit: usize) -> (Vec<u8>, usize) {
+    let sectors = match bits { 12 => 4000, 16 => 20_000 * if unit > 1 { 3 } else { 1 }, 32 => 80_000 * unit, _ => 20_000 };
     let mut d = vec![0u8; (START + sectors + 64) * 512];
     d[(START + sectors) * 512..].fill(0x5A); // a neighbour: must stay as it is
     d[510] = 0x55; d[511] = 0xAA;
@@ -127,14 +127,14 @@ fn format(bits: u32) -> (Vec<u8>, usize) {
         v[r + 32] = 0x81; p32(v, r + 32 + 20, 2); p32(v, r + 32 + 24, clusters.div_ceil(8));
         v[r + 64] = 0x82; p32(v, r + 64 + 4, sum as usize); p32(v, r + 64 + 20, 3); p32(v, r + 64 + 24, 256);
     } else {
-        let fat = match bits { 12 => 12, 16 => 80, _ => 620 };
-        p16(v, 11, 512); v[13] = if bits == 16 { 1 } else { 1 }; p16(v, 14, 32); v[16] = 2; v[21] = 0xF8;
-        p32(v, 32, sectors);
+        let fat = match (bits, unit) { (12, _) => 12, (16, 1) => 80, (16, _) => 4, (_, 1) => 620, _ => 80 };
+        p16(v, 11, 512 * unit); v[13] = 1; p16(v, 14, 32 / unit); v[16] = 2; v[21] = 0xF8;
+        p32(v, 32, sectors / unit);
         if bits == 32 {
             p32(v, 36, fat); p32(v, 44, 2); p16(v, 48, 1); v[82..90].copy_from_slice(b"FAT32   ");
-            p32(v, 512, 0x4161_5252); p32(v, 512 + 484, 0x6141_7272);
+            p32(v, 512 * unit, 0x4161_5252); p32(v, 512 * unit + 484, 0x6141_7272);
         } else { p16(v, 17, 512); p16(v, 22, fat); v[54..62].copy_from_slice(b"FAT16   "); }
-        for k in 0..2 { let f = (32 + k * fat) * 512; v[f..f + 12].fill(0xFF); }
+        for k in 0..2 { let f = (32 + k * fat * unit) * 512; v[f..f + 12].fill(0xFF); }
     }
     (d, sectors)
 }
@@ -179,9 +179,9 @@ fn main() {
     let seed: u64 = args.get(1).map_or(1, |a| a.parse().unwrap());
     std::panic::set_hook(Box::new(|_| {}));
     let mut bad = 0;
-    for bits in [12, 16, 32, 64] {
+    for (bits, unit) in [(12, 1), (16, 1), (32, 1), (64, 1), (16, 8), (32, 8)] {
         // a healthy volume with some folders and files
-        let (raw, sectors) = format(bits);
+        let (raw, sectors) = format(bits, unit);
         let d = disk(Arc::new(raw), sectors);
         fat::scan(&[d.clone()]);
         let first = fat::index_of(&fat::names().pop().expect("the healthy volume does not open")).unwrap();
@@ -237,7 +237,7 @@ fn main() {
             if let Some(p) = problem { bad += 1; if bad <= 12 { println!("  {bits} bit, round {round}: {p}"); } }
         }
         println!("{}: {rounds} damaged disks, {opened} still opened, slowest {slowest:.2} s, most {} MB read or written, biggest allocation {} KB",
-            if bits == 64 { "exFAT".into() } else { format!("FAT{bits}") }, most >> 11, memory >> 10);
+            if bits == 64 { "exFAT".into() } else if unit > 1 { format!("FAT{bits} with 4096-byte sectors") } else { format!("FAT{bits}") }, most >> 11, memory >> 10);
     }
     println!("{}", if bad == 0 { "good".into() } else { format!("{bad} PROBLEMS") });
     std::process::exit((bad > 0) as i32);

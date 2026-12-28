@@ -14,7 +14,9 @@ Set-Location $PSScriptRoot
 # ต้องทำก่อนเคอร์เนล เพราะ src/process.rs ฝังไฟล์ ELF พวกนี้ไว้ (include_bytes!)
 $lld = Join-Path (rustc --print sysroot) "lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe"
 # ไม่ใช้ relocation-model=static: โปรแกรมอยู่ที่ 64 TiB ที่อยู่แบบ 32 บิตเอื้อมไม่ถึง ใช้แบบอ้างอิงจาก rip (ค่าปกติ) แทน
-$env:RUSTFLAGS = '-C target-cpu=x86-64'
+# Rust ใส่ที่อยู่ของซอร์สในข้อความ panic: ชื่อโฟลเดอร์ของผู้ใช้ Windows ห้ามติดไปในไฟล์ที่แจก (tools/mkupdate.py ตรวจอีกชั้น)
+$private = "--remap-path-prefix=$($env:USERPROFILE)=home"
+$env:RUSTFLAGS = "-C target-cpu=x86-64 $private"
 Push-Location user
 cargo build --release --target x86_64-unknown-linux-gnu
 $code = $LASTEXITCODE
@@ -35,7 +37,7 @@ python tools\build_netsurf.py
 if ($LASTEXITCODE -ne 0) { throw "NetSurf build failed" }
 
 # --cfg getrandom_backend="custom" = ให้ไลบรารี getrandom ขอเลขสุ่มจากฟังก์ชันของเรา (random.rs) แทน Linux
-$env:RUSTFLAGS = '-C relocation-model=static -C no-redzone=yes -C target-cpu=x86-64 --cfg getrandom_backend="custom"'
+$env:RUSTFLAGS = '-C relocation-model=static -C no-redzone=yes -C target-cpu=x86-64 --cfg getrandom_backend="custom" ' + $private
 cargo build --release --target x86_64-unknown-linux-gnu
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
@@ -56,7 +58,7 @@ if ($LASTEXITCODE -ne 0) { throw "making os.iso failed" }
 
 # แผ่นสำหรับเครื่อง UEFI: ตัวบูต UEFI (uefi/ ฝังเคอร์เนลไว้ในตัว) + ภาพดิสก์ GPT (os-uefi.img)
 # ตัวบูตไม่ใช้ RUSTFLAGS ของเคอร์เนล
-$env:RUSTFLAGS = ''
+$env:RUSTFLAGS = $private
 Push-Location uefi
 cargo build --release --target x86_64-unknown-uefi
 $code = $LASTEXITCODE

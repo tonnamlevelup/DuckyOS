@@ -237,6 +237,9 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     // ดิสก์ FAT (USB stick, การ์ด SD ฯลฯ) ทุกอันขึ้นที่ /mnt แบบอ่านอย่างเดียว
     let disks = disk::DISKS.lock().clone();
     fat::scan(&disks);
+    if storage::EXPECTED.load(core::sync::atomic::Ordering::Relaxed) || wifi::available() {
+        wifi::look_on_disks();
+    }
     serial_println!("disks: done");
     bootlog::step(950, "Almost ready");
 

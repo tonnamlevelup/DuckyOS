@@ -239,11 +239,18 @@ impl Volume {
         let total = if u16_at(&b, 19) != 0 { u16_at(&b, 19) } else { u32_at(&b, 32) };
         let fat_sectors = if u16_at(&b, 22) != 0 { u16_at(&b, 22) } else { u32_at(&b, 36) };
         // เช็กว่าเป็นบูตเซกเตอร์ FAT จริง (ค่าต้องสมเหตุสมผล) ก่อนเชื่ออะไร
-        if bytes_per_sector != 512 || !cluster_sectors.is_power_of_two() || cluster_sectors > 128 || reserved == 0 || fats == 0 || fats > 4 || fat_sectors == 0 || total == 0 {
+        if !matches!(bytes_per_sector, 512 | 1024 | 2048 | 4096) || !cluster_sectors.is_power_of_two() || cluster_sectors > 128 || reserved == 0 || fats == 0 || fats > 4 || fat_sectors == 0 || total == 0 {
+            return None;
+        }
+        // ไดรฟ์ที่ sector ใหญ่กว่า 512 (SSD แบบ USB หลายตัว) นับทุกอย่างเป็น sector ของตัวเอง: แปลงเป็นหน่วย 512 ของเราตั้งแต่ตรงนี้
+        let unit = bytes_per_sector / 512;
+        let (cluster_sectors, reserved) = (cluster_sectors * unit, reserved * unit);
+        let (fat_sectors, total) = (fat_sectors.checked_mul(unit)?, total.checked_mul(unit)?);
+        if cluster_sectors > 512 {
             return None;
         }
         let total = total.min(sectors);
-        let root_sectors = (root_entries * 32 + 511) / 512;
+        let root_sectors = (root_entries * 32).div_ceil(bytes_per_sector) * unit;
         // เลขพวกนี้มาจากแผ่น: คิดด้วย 64 บิต ไม่งั้นคูณแล้วล้นกลายเป็นเลขเล็กที่ผ่านการตรวจ
         let data_start = reserved as u64 + fats as u64 * fat_sectors as u64 + root_sectors as u64;
         if data_start >= total as u64 {
@@ -292,7 +299,7 @@ impl Volume {
             root_cluster,
             data_start,
             clusters,
-            fsinfo: if fsinfo == 0 || fsinfo == 0xFFFF { 0 } else { fsinfo },
+            fsinfo: if fsinfo == 0 || fsinfo == 0xFFFF { 0 } else { fsinfo * unit },
             fsinfo_cleared: false,
             next_free: 2,
             cache: None,

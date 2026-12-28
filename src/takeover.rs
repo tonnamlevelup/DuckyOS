@@ -118,9 +118,34 @@ pub fn jump(kernel: &[u8], programs: &[u8], secret: Option<[u8; 64]>, before: im
         image[..kernel.len()].copy_from_slice(kernel);
         let pak = outside(programs.len().max(1), from, to)?;
         pak[..programs.len()].copy_from_slice(programs);
-        Some((image, pak, outside(INFO_SIZE, from, to)?, outside(4096 * 6, from, to)?, outside(4096 * 4, from, to)?))
+        // module อื่นที่ตัวบูตให้มา (ไฟล์ของการ์ด Wi-Fi) ต้องไปด้วย: ย้ายออกจากที่ที่กำลังจะโดนทับ
+        let mut others: Vec<(&'static mut [u8], usize, Vec<u8>)> = Vec::new();
+        let mut room = true;
+        multiboot::tags(BOOT_INFO.load(Ordering::Relaxed), |kind, tag, size| {
+            if kind != 3 || size <= 16 {
+                return;
+            }
+            // SAFETY: ข้อมูลบูตเดิม: ที่อยู่เริ่ม, ที่อยู่จบ, ชื่อ (จบด้วยศูนย์)
+            let body = unsafe { core::slice::from_raw_parts((tag + 8) as *const u8, size - 8) };
+            let (Some(start), Some(end)) = (num(body, 0, 4), num(body, 4, 4)) else { return };
+            if body[8..].starts_with(b"programs") || end <= start || end - start > 32 << 20 {
+                return;
+            }
+            let length = (end - start) as usize;
+            match outside(length, from, to) {
+                Some(place) => {
+                    place[..length].copy_from_slice(unsafe { core::slice::from_raw_parts(start as *const u8, length) });
+                    others.push((place, length, body[8..].to_vec()));
+                }
+                None => room = false,
+            }
+        });
+        if !room {
+            return None;
+        }
+        Some((image, pak, others, outside(INFO_SIZE, from, to)?, outside(4096 * 6, from, to)?, outside(4096 * 4, from, to)?))
     })();
-    let Some((image, pak, info, tables, page)) = prepared else { return "not enough memory" };
+    let Some((image, pak, others, info, tables, page)) = prepared else { return "not enough memory" };
 
     // ข้อมูลบูต: แท็กเดิมทั้งหมด ยกเว้น module
     let mut at = 8;
@@ -148,6 +173,14 @@ pub fn jump(kernel: &[u8], programs: &[u8], secret: Option<[u8; 64]>, before: im
     module.extend_from_slice(&(start + programs.len() as u32).to_le_bytes());
     module.extend_from_slice(b"programs\0");
     add(3, &module);
+    for (place, length, name) in &others {
+        let start = place.as_ptr() as u32;
+        let mut module = Vec::new();
+        module.extend_from_slice(&start.to_le_bytes());
+        module.extend_from_slice(&(start + *length as u32).to_le_bytes());
+        module.extend_from_slice(name);
+        add(3, &module);
+    }
     if let Some(key) = secret {
         add(TAG_SECRET, &key);
     }

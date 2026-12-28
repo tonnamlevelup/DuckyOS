@@ -1,0 +1,11 @@
+MyRustOS update
+version 0.3.0
+file myos-0.3.0.os
+size 5853683
+sha256 3a01b4b515edfb7462e435f37058ecbdf6b1922d9ca14e6a2ca335f8a442c472
+kernel 90936ea07458555f95afc6db9fe6fed52df9fcb71918225d550a90ed7274c161
+programs cf68228f3d88bdd343ed5cf8d0c1b3533ecc7bf42a385eccdddd5421a47b3b59
+note 3D models on web pages (WebGL) in Brave
+note Web pages from Files open in Brave
+note Brave has its own icon
+note Microphone, brightness and notification history

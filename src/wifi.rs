@@ -14,6 +14,7 @@ use crate::spin::SpinLock;
 use crate::wifi_fake::Router;
 use crate::wlan::{self, Batch, Mac, Network, News, Output, Security, Station};
 use crate::{fs, tasks};
+use sha2::{Digest, Sha256};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -72,15 +73,31 @@ pub fn init(info: usize) {
     });
 }
 
-fn firmware() -> Res<Firmware> {
-    let mut data = *FIRMWARE.lock();
-    if data.is_none() {
-        let _root = tasks::AsUser::root();
-        if let Ok(file) = fs::read_any("lib/firmware/iwlwifi-8265-36.ucode") {
-            data = Some(Vec::leak(file.to_vec()));
-            *FIRMWARE.lock() = data;
-        }
+// ตัวบูตไม่ได้ส่งไฟล์ของการ์ดมาให้: เกิดเมื่อรุ่นเก่า (0.2.0) ส่งเครื่องต่อให้รุ่นที่อัปเดต มันส่งมาแค่ชุดโปรแกรม
+// ไฟล์ยังอยู่ในพาร์ทิชันบูตของเรา จึงไปหยิบเอง รับเฉพาะไฟล์ที่ตรงกับตัวที่ไดรเวอร์รู้จัก (ใครก็เสียบแฟลชไดรฟ์ที่มีชื่อไฟล์นี้ได้)
+const KNOWN: &str = "1336afcd028ed094d1fe33893c84c273bb5711be52970040344a75a12f276d56";
+
+pub fn look_on_disks() {
+    if FIRMWARE.lock().is_some() {
+        return;
     }
+    let _root = tasks::AsUser::root();
+    let boot = crate::fat::names().into_iter().map(|n| (format!("mnt/{}/EFI/DuckyOS/WIFI.BIN", n), true));
+    for (path, check) in [(String::from("lib/firmware/iwlwifi-8265-36.ucode"), false)].into_iter().chain(boot) {
+        let Ok(file) = fs::read_any(&path) else { continue };
+        if check && Sha256::digest(&file[..]).iter().map(|b| format!("{:02x}", b)).collect::<String>() != KNOWN {
+            log(format!("{} is not the file this driver knows", path));
+            continue;
+        }
+        log(format!("firmware file taken from /{}", path));
+        *FIRMWARE.lock() = Some(Vec::leak(file.to_vec()));
+        return;
+    }
+}
+
+fn firmware() -> Res<Firmware> {
+    look_on_disks();
+    let data = *FIRMWARE.lock();
     let data = data.ok_or("the firmware file iwlwifi-8265-36.ucode is not on the boot disk (EFI/DuckyOS) or in /lib/firmware")?;
     let f = Firmware::parse(data).ok_or("the firmware file is damaged")?;
     log(f.about());
